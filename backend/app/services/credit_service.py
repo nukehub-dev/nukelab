@@ -15,6 +15,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
+from app.core.permissions import Permission
+from app.core.security import has_permission
 from app.core.time_utils import utc_today_start
 from app.models.credit_transaction import CreditTransaction
 from app.models.user import User
@@ -109,6 +111,8 @@ class CreditService:
         actor_id: str | None = None,
         server_id: str | None = None,
         meta: dict | None = None,
+        *,
+        commit: bool = True,
     ) -> CreditTransaction:
         """Create a credit transaction and update user balance.
 
@@ -124,12 +128,20 @@ class CreditService:
         amount, which may be less than requested; if the cap fully
         absorbs the grant, a 0-amount transaction is still recorded (for
         the daily-allowance idempotency marker and audit clarity).
+
+        ``commit=False`` flushes the ledger row and leaves the transaction
+        boundary to the caller, so a multi-field user update commits balance,
+        ledger and profile fields exactly once.
         """
 
         # Lock the user row for the duration of this transaction so
-        # concurrent credits/debits serialize on the row lock.
+        # concurrent credits/debits serialize on the row lock. Refresh the
+        # identity-mapped instance in case another writer won the lock first.
         result = await self.db.execute(
-            select(User).where(User.id == uuid.UUID(user_id)).with_for_update()
+            select(User)
+            .where(User.id == uuid.UUID(user_id))
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         user = result.scalar_one_or_none()
         if user is None:
@@ -195,8 +207,11 @@ class CreditService:
         )
 
         self.db.add(transaction)
-        await self.db.commit()
-        await self.db.refresh(transaction)
+        if commit:
+            await self.db.commit()
+            await self.db.refresh(transaction)
+        else:
+            await self.db.flush()
 
         return transaction
 
@@ -403,6 +418,92 @@ class CreditService:
             description=f"Admin deduction: {reason}",
             actor_id=actor_id,
             meta={"reason": reason, "source": "admin_panel"},
+        )
+
+    async def set_balance(
+        self,
+        user_id: str,
+        target_balance: int,
+        *,
+        actor: User,
+        reason: str,
+        source: str = "admin_panel",
+        meta: dict | None = None,
+        commit: bool = True,
+    ) -> CreditTransaction | None:
+        """Set a user's balance to an absolute value through the ledger.
+
+        The user row is locked before the current balance and active holds are
+        read, so an absolute admin change cannot overwrite a concurrent debit,
+        hold creation or settlement. The absolute target is converted to a
+        delta: increases need ``credits:grant`` and obey the max-balance cap;
+        decreases need ``credits:deduct`` and may only consume spendable
+        credits, never funds reserved by an active batch-job hold.
+        """
+        if (
+            isinstance(target_balance, bool)
+            or not isinstance(target_balance, int)
+            or target_balance < 0
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Credit balance must be a non-negative integer",
+            )
+
+        result = await self.db.execute(
+            select(User)
+            .where(User.id == uuid.UUID(user_id))
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        user = result.scalar_one_or_none()
+        if user is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"User {user_id} not found",
+            )
+
+        current_balance = int(user.nuke_balance or 0)
+        delta = target_balance - current_balance
+        if delta == 0:
+            return None
+
+        if delta > 0:
+            if not has_permission(actor, Permission.CREDITS_GRANT):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Insufficient permissions to grant credits",
+                )
+        else:
+            if not has_permission(actor, Permission.CREDITS_DEDUCT):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Insufficient permissions to deduct credits",
+                )
+            held = await CreditHoldService.held_total(self.db, user.id)
+            if current_balance - held + delta < 0:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Insufficient spendable credits. Current: {current_balance}, "
+                        f"Held: {held}, Requested balance: {target_balance}"
+                    ),
+                )
+
+        return await self._create_transaction(
+            user_id=user_id,
+            amount=delta,
+            transaction_type="admin_grant" if delta > 0 else "admin_deduct",
+            description=f"Admin balance adjustment: {reason}",
+            actor_id=str(actor.id),
+            meta={
+                "reason": reason,
+                "source": source,
+                "previous_balance": current_balance,
+                "requested_balance": target_balance,
+                **(meta or {}),
+            },
+            commit=commit,
         )
 
     async def check_sufficient_credits(self, user_id: str, required: int) -> bool:

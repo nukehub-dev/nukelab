@@ -32,6 +32,16 @@ class UserService:
         result = await self.db.execute(select(User).where(User.id == uuid.UUID(user_id)))
         return result.scalar_one_or_none()
 
+    async def _get_by_id_for_update(self, user_id: str) -> User | None:
+        """Load the user row under lock for a multi-field update."""
+        result = await self.db.execute(
+            select(User)
+            .where(User.id == uuid.UUID(user_id))
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return result.scalar_one_or_none()
+
     async def get_by_username(self, username: str) -> User | None:
         """Get user by username"""
         result = await self.db.execute(select(User).where(User.username == username))
@@ -182,8 +192,11 @@ class UserService:
     async def update_user(
         self, user_id: str, data: dict[str, Any], updated_by: User | None = None
     ) -> User:
-        """Update user"""
-        user = await self.get_by_id(user_id)
+        """Update user fields and any credit adjustment in one transaction."""
+        # Lock the row for the whole update so an absolute balance change and
+        # the accompanying profile fields commit atomically and cannot
+        # overwrite a concurrent debit, hold or settlement.
+        user = await self._get_by_id_for_update(user_id)
         if not user:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
@@ -197,6 +210,56 @@ class UserService:
             "preferences",
             "profile_visibility",
         ]
+
+        # Absolute admin balance changes go through the locked, hold-aware
+        # ledger path rather than writing nuke_balance directly. This runs
+        # before other field mutations because the credit service re-reads the
+        # locked row; the row lock stays held until this update's single commit
+        # and the credit service flushes without committing, so profile fields
+        # cannot persist beside a rejected or half-applied balance change.
+        if "nuke_balance" in data and data["nuke_balance"] is not None:
+            if updated_by is None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="An actor is required to update credits",
+                )
+            target_balance = data["nuke_balance"]
+            if (
+                isinstance(target_balance, bool)
+                or not isinstance(target_balance, int)
+                or target_balance < 0
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Credit balance must be a non-negative integer",
+                )
+            previous_balance = int(user.nuke_balance or 0)
+            if previous_balance != target_balance:
+                from app.services.credit_service import CreditService
+
+                transaction = await CreditService(self.db).set_balance(
+                    user_id=user_id,
+                    target_balance=target_balance,
+                    actor=updated_by,
+                    reason="admin user update",
+                    source="user_update",
+                    commit=False,
+                )
+                if transaction is not None:
+                    from app.services.activity_service import ActivityService
+
+                    ActivityService(self.db).record(
+                        action="credits.set_balance",
+                        target_type="user",
+                        target_id=user_id,
+                        actor_id=str(updated_by.id),
+                        details={
+                            "transaction_id": str(transaction.id),
+                            "previous_balance": previous_balance,
+                            "requested_balance": target_balance,
+                            "posted_balance": transaction.balance_after,
+                        },
+                    )
 
         # Only users with users:update permission can update role
         if "role" in data and updated_by:
@@ -228,19 +291,6 @@ class UserService:
             # Role changed: revoke outstanding access tokens so the old role
             # cannot be used to access resources.
             await token_revocation_service.revoke_user_tokens(sub=user.username)
-
-        # Only users with credits management permission can update credits
-        if "nuke_balance" in data and data["nuke_balance"] is not None and updated_by:
-            # Only enforce if credits are actually changing
-            if user.nuke_balance != data["nuke_balance"]:
-                if not has_permission(updated_by, Permission.CREDITS_GRANT) and not has_permission(
-                    updated_by, Permission.CREDITS_DEDUCT
-                ):
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail="Insufficient permissions to update credits",
-                    )
-                user.nuke_balance = data["nuke_balance"]
 
         if "daily_allowance" in data and data["daily_allowance"] is not None:
             if updated_by is None:

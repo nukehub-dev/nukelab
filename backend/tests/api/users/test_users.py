@@ -302,6 +302,71 @@ class TestUpdateUser:
         assert response.status_code == 404
 
 
+class TestUpdateUserCredits:
+    """Absolute admin balance updates through the hold-aware ledger path."""
+
+    @pytest.mark.asyncio
+    async def test_balance_update_cannot_dip_into_active_hold(
+        self, client, admin_token, db_session, test_user, monkeypatch
+    ):
+        from sqlalchemy import select
+
+        from app.config import settings
+        from app.models.credit_hold import CreditHold
+        from app.models.credit_transaction import CreditTransaction
+        from app.models.user import User
+        from app.services.credit_hold_service import HELD, CreditHoldService
+        from tests.services.test_batch_job_billing import make_resources, submit_job
+
+        monkeypatch.setattr(settings, "batch_jobs_submission_enabled", True)
+        monkeypatch.setattr(settings, "batch_jobs_allow_paid_plans", True)
+        resources = await make_resources(db_session, test_user, cost_per_hour=10)
+        detail = await submit_job(db_session, test_user, resources)
+        hold = await db_session.scalar(select(CreditHold).where(CreditHold.job_id == detail.id))
+        assert hold.amount == 5
+        assert await CreditHoldService.spendable_balance(db_session, test_user.id) == 95
+
+        rejected = await client.put(
+            f"/api/users/{test_user.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"first_name": "HalfApplied", "nuke_balance": 4},
+        )
+        assert rejected.status_code == 400
+
+        user = await db_session.get(User, test_user.id, populate_existing=True)
+        assert user.nuke_balance == 100
+        assert user.first_name == "Test"
+        assert await CreditHoldService.spendable_balance(db_session, test_user.id) == 95
+
+        allowed = await client.put(
+            f"/api/users/{test_user.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"nuke_balance": 5},
+        )
+        assert allowed.status_code == 200
+        assert allowed.json()["nuke_balance"] == 5
+
+        stored_hold = await db_session.get(CreditHold, hold.id, populate_existing=True)
+        assert stored_hold.state == HELD
+        assert await CreditHoldService.held_total(db_session, test_user.id) == 5
+        assert await CreditHoldService.spendable_balance(db_session, test_user.id) == 0
+        transactions = (
+            (
+                await db_session.execute(
+                    select(CreditTransaction).where(
+                        CreditTransaction.user_id == test_user.id,
+                        CreditTransaction.type == "admin_deduct",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(transactions) == 1
+        assert transactions[0].amount == -95
+        assert transactions[0].balance_after == 5
+
+
 class TestDeleteUser:
     """DELETE /{user_id} coverage."""
 
