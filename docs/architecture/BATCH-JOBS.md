@@ -133,6 +133,9 @@ the configured maximum.
 owner/key-hash index plus the canonical request fingerprint make retries safe:
 the same payload returns the original job with `replayed=true` and HTTP 200; a
 different payload with the same key returns 409. A new submission returns 202.
+The authoritative owner queue/active limit and the job insert share the admission
+lock, so concurrent paid or zero-cost submissions cannot both claim the last
+slot; a same-key replay is rechecked before a queue-full rejection.
 
 Billing is frozen from the plan snapshot at submission. A zero-cost plan creates
 no hold. A paid plan creates one `credit_holds` row for
@@ -155,6 +158,15 @@ platform. The same proof applies to an approved toolchain image. A missing
 artifact fails the queued job without reserving anything. A `preload_only`
 registry policy never pulls during this step.
 
+Also outside the lock, admission proves the exact selected volume: its declared
+cap and known usage fit the plan's disk allocation, and — when
+`BATCH_JOBS_REQUIRE_STORAGE_ENFORCEMENT=true` — the volume's `_data` path has a
+positive XFS project hard limit on the expected backing filesystem with project
+inheritance. Native quota queries never run under the admission lock. A capacity
+overflow fails `quota_exceeded`; missing or unprovable required enforcement
+leaves the job queued. Volume creation/update applies quota before committing the
+capacity row.
+
 Under the admission lock, admission rechecks:
 
 - job state, queue expiry, owner activity, current `jobs:write_own`, and cohort;
@@ -164,8 +176,10 @@ Under the admission lock, admission rechecks:
 - for a paid plan, one `held` authorization whose amount matches
   `authorized_credits` and a freshly locked user balance that still covers it;
 - owned private active volume and availability;
+- selected-volume identity, declared cap, known usage and enforcement policy
+  still match the pre-lock proof; otherwise the job remains queued;
 - per-owner active cap and the optional fleet cap (submission separately bounds
-  the queued count);
+  the queued count under the same admission lock);
 - shared allocatable CPU, memory, and disk pools;
 - user quota, including the plan's per-user slot count.
 
@@ -190,14 +204,19 @@ Queued cancellation, queue expiry, admission rejection, and pre-start failure
 release the hold at zero charge. A proof-backed terminal result settles one
 bounded observed interval:
 
-- `seconds = 0` when the start was never observed; otherwise
-  `(finished_at - started_at)` clamped to `[0, max_runtime_seconds]`.
-- `charge = 0` when `seconds == 0` or the rate is zero; otherwise
-  `min(authorized, max(1, ceil(rate × seconds / 3600)))`.
-- The unused authorization (`authorized - bounded charge`) is refunded. If the
-  user balance cannot cover the bounded charge, the captured charge is clamped
-  to the balance and the remainder is stored as unpaid debt — settlement never
-  raises and never rolls back the terminal result.
+- A proved pre-start outcome charges zero. A positively observed start charges
+  at least one credit even when the run lasted under one second.
+- Duration uses exact timestamps, not truncated whole seconds, and is clamped to
+  `[0, max_runtime_seconds]`; reconciliation lag cannot inflate the bill.
+- `charge = min(authorized, max(1, ceil(rate × seconds / 3600)))` for a started
+  paid job. The unused authorization is refunded.
+- A started job with missing, invalid or reverse-ordered timestamps raises
+  `settlement_evidence_untrusted` before any write. The fenced terminal
+  transaction rolls back and the reservation, guard and hold stay protected for
+  recovery; evidence is never coerced to zero.
+- A charge may consume only the balance not reserved by other active holds. The
+  captured charge is clamped to that spendable amount and any remainder is
+  stored as unpaid debt without raising.
 - A positive charge writes exactly one `batch_job_usage` transaction carrying
   job, rate, authorization, observed seconds, refund and unpaid metadata. A zero
   charge writes none.

@@ -293,6 +293,7 @@ async def test_admission_keeps_job_queued_when_required_storage_is_unenforced(
     assert job.state == "queued"
     assert job.reason_code == "storage_limits_unenforced"
     assert job.reservation_active is False
+    await db_session.refresh(test_user)
     detail = await BatchJobService(db_session).get(test_user, fixture.job_id)
     assert detail.reason_message == "Writable storage limits are not kernel-enforced on this host."
 
