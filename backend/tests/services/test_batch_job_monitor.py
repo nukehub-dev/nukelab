@@ -8,6 +8,7 @@ from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -664,3 +665,541 @@ async def test_recent_unresolved_create_is_not_absence_proof(committed_admitted_
     assert job.state == "recovery_required"
     assert job.reservation_active is True
     assert (await volume_operation(fixture.job_id)).state == "reserved"
+
+
+@pytest.mark.asyncio
+async def test_monitor_default_limit_counts_observation_errors(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    await promote(driver, fixture, status="running")
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        service = BatchJobMonitorService(db, driver)
+        report = await service.monitor()
+
+    assert report.scanned >= 1
+    assert report.as_dict()["observed"] >= 1
+
+    async def broken(_job_id, **_kwargs):
+        raise RuntimeError("observation deferred")
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        service = BatchJobMonitorService(db, driver)
+        service.observe_job = broken
+        failed = await service.monitor(limit=5)
+    assert failed.errors >= 1
+    assert failed.observed == 0
+
+
+@pytest.mark.asyncio
+async def test_monitor_requires_a_clean_session_but_rolls_back_open_transactions(
+    committed_admitted_job,
+):
+    from app.models.batch_job import BatchJob
+
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    await promote(driver, fixture, status="running")
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        db.add(
+            BatchJob(
+                user_id=fixture.owner_id,
+                name="dirty",
+                idempotency_key_hash=uuid.uuid4().hex * 2,
+                request_fingerprint=uuid.uuid4().hex * 2,
+                revision_id=fixture.revision_id,
+                plan_id=fixture.plan_id,
+                volume_id=fixture.volume_id,
+                argv=["true"],
+                max_runtime_seconds=60,
+                revision_snapshot={},
+                plan_snapshot={},
+                volume_snapshot={},
+                fencing_token=uuid.uuid4(),
+            )
+        )
+        with pytest.raises(RuntimeError, match="clean session"):
+            await BatchJobMonitorService(db, driver).monitor(limit=1)
+        await db.rollback()
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        await db.execute(select(1))
+        assert db.in_transaction()
+        report = await BatchJobMonitorService(db, driver).monitor(limit=1)
+    assert report.scanned >= 1
+
+
+@pytest.mark.asyncio
+async def test_observe_reports_missing_inactive_and_unobservable_rows(
+    committed_admitted_job,
+):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        service = BatchJobMonitorService(db, driver)
+        missing = await service.observe_job(uuid.uuid4())
+        assert missing.detail == "job_not_found"
+
+    await set_job(fixture.job_id, reservation_active=False)
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        inactive = await BatchJobMonitorService(db, driver).observe_job(fixture.job_id)
+    assert inactive.detail == "not_active"
+
+    await set_job(
+        fixture.job_id,
+        reservation_active=True,
+        state="recovery_required",
+        heartbeat_at=utc_now() - timedelta(days=1),
+    )
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        retained = await BatchJobMonitorService(db, driver).observe_job(fixture.job_id)
+    assert retained.action == "retained"
+    assert retained.detail == "recovery_required"
+
+
+@pytest.mark.asyncio
+async def test_monitor_daemon_unavailable_escalates_to_recovery(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+
+    async def unavailable(*args, **kwargs):
+        raise RuntimeError("daemon unavailable")
+
+    driver.get_container_info = unavailable
+    driver.get_container_by_name = unavailable
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        observation = await BatchJobMonitorService(db, driver).observe_job(fixture.job_id)
+
+    assert observation.action == "recovery_required"
+    job = await load_job(fixture.job_id)
+    assert job.state == "recovery_required"
+    assert job.reservation_active is True
+
+
+@pytest.mark.asyncio
+async def test_missing_runtime_with_settled_create_and_dead_executor_finalizes(
+    committed_admitted_job,
+):
+    from tests.services.test_batch_job_runtime import register_worker
+
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    editor = await set_job(
+        fixture.job_id,
+        state="starting",
+        create_requested_at=now - timedelta(seconds=settings.batch_jobs_stop_timeout_seconds + 5),
+        container_id=None,
+        heartbeat_at=now - timedelta(seconds=settings.batch_jobs_heartbeat_stale_seconds + 60),
+    )
+    await register_worker(editor.executor_id, state="stopped")
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        observation = await BatchJobMonitorService(db, driver).observe_job(fixture.job_id)
+
+    assert observation.action == "failed"
+    job = await load_job(fixture.job_id)
+    assert job.state == "failed"
+    assert job.reason_code == "runtime_unverifiable"
+    assert job.started_at is None
+    assert job.reservation_active is False
+    assert (await volume_operation(fixture.job_id)).state == "failed"
+
+
+@pytest.mark.asyncio
+async def test_created_recovery_row_with_dead_executor_is_resolved(
+    committed_admitted_job,
+):
+    from tests.services.test_batch_job_runtime import register_worker
+
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    editor = await set_job(
+        fixture.job_id,
+        state="recovery_required",
+        reason_code="runtime_unverifiable",
+        create_requested_at=now - timedelta(minutes=5),
+        container_id="created-only",
+        heartbeat_at=now - timedelta(seconds=settings.batch_jobs_heartbeat_stale_seconds + 60),
+    )
+    driver.add_job_container(editor, container_id="created-only", status="created")
+    await register_worker(editor.executor_id, state="stopped")
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        observation = await BatchJobMonitorService(db, driver).observe_job(
+            fixture.job_id, allow_recovery=True
+        )
+
+    assert observation.action == "failed"
+    assert driver.deleted[0] == ("created-only", False)
+    job = await load_job(fixture.job_id)
+    assert job.state == "failed"
+    assert job.reservation_active is False
+
+
+@pytest.mark.asyncio
+async def test_created_starting_row_with_dead_executor_is_resolved(
+    committed_admitted_job,
+):
+    from tests.services.test_batch_job_runtime import register_worker
+
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    editor = await set_job(
+        fixture.job_id,
+        state="starting",
+        create_requested_at=now - timedelta(minutes=5),
+        start_requested_at=now - timedelta(minutes=4),
+        container_id="created-only",
+        heartbeat_at=now - timedelta(seconds=settings.batch_jobs_heartbeat_stale_seconds + 60),
+    )
+    driver.add_job_container(editor, container_id="created-only", status="created")
+    await register_worker(editor.executor_id, state="stopped")
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        observation = await BatchJobMonitorService(db, driver).observe_job(fixture.job_id)
+
+    assert observation.action == "failed"
+    assert driver.started == []
+    job = await load_job(fixture.job_id)
+    assert job.state == "failed"
+    assert job.reservation_active is False
+
+
+@pytest.mark.asyncio
+async def test_running_recovery_row_honours_a_stop_request(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    editor = await set_job(
+        fixture.job_id,
+        state="recovery_required",
+        reason_code="runtime_unverifiable",
+        container_id="job-container",
+        stop_requested_at=now,
+        started_at=now - timedelta(minutes=1),
+        deadline_at=now + timedelta(minutes=5),
+        heartbeat_at=now - timedelta(seconds=settings.batch_jobs_heartbeat_stale_seconds + 60),
+    )
+    driver.add_job_container(
+        editor,
+        container_id="job-container",
+        status="running",
+        started_at=now - timedelta(minutes=1),
+    )
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        observation = await BatchJobMonitorService(db, driver).observe_job(
+            fixture.job_id, allow_recovery=True
+        )
+
+    assert observation.action == "cancelled"
+    assert driver.stopped and driver.stopped[0][0] == "job-container"
+    job = await load_job(fixture.job_id)
+    assert job.state == "cancelled"
+    assert job.reservation_active is False
+
+
+@pytest.mark.asyncio
+async def test_running_recovery_row_honours_a_passed_deadline(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    editor = await set_job(
+        fixture.job_id,
+        state="recovery_required",
+        reason_code="runtime_unverifiable",
+        container_id="job-container",
+        started_at=now - timedelta(minutes=20),
+        deadline_at=now - timedelta(seconds=1),
+        heartbeat_at=now - timedelta(seconds=settings.batch_jobs_heartbeat_stale_seconds + 60),
+    )
+    driver.add_job_container(
+        editor,
+        container_id="job-container",
+        status="running",
+        started_at=now - timedelta(minutes=20),
+    )
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        observation = await BatchJobMonitorService(db, driver).observe_job(
+            fixture.job_id, allow_recovery=True
+        )
+
+    assert observation.action == "timed_out"
+    job = await load_job(fixture.job_id)
+    assert job.state == "timed_out"
+    assert job.reason_code == "job_deadline_exceeded"
+
+
+@pytest.mark.asyncio
+async def test_running_recovery_row_without_action_is_retained(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    editor = await set_job(
+        fixture.job_id,
+        state="recovery_required",
+        reason_code="runtime_unverifiable",
+        container_id="job-container",
+        started_at=now - timedelta(minutes=1),
+        deadline_at=now + timedelta(minutes=5),
+        heartbeat_at=now - timedelta(seconds=settings.batch_jobs_heartbeat_stale_seconds + 60),
+    )
+    driver.add_job_container(
+        editor,
+        container_id="job-container",
+        status="running",
+        started_at=now - timedelta(minutes=1),
+    )
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        observation = await BatchJobMonitorService(db, driver).observe_job(
+            fixture.job_id, allow_recovery=True
+        )
+
+    assert observation.action == "retained"
+    assert observation.detail == "recovery_required"
+    assert (await load_job(fixture.job_id)).state == "recovery_required"
+
+
+@pytest.mark.asyncio
+async def test_running_deadline_is_derived_from_the_start_timestamp(
+    committed_admitted_job,
+):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    editor = await set_job(
+        fixture.job_id,
+        state="running",
+        container_id="job-container",
+        started_at=now - timedelta(hours=2),
+        deadline_at=None,
+    )
+    driver.add_job_container(
+        editor,
+        container_id="job-container",
+        status="running",
+        started_at=now - timedelta(hours=2),
+    )
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        observation = await BatchJobMonitorService(db, driver).observe_job(fixture.job_id)
+
+    assert observation.action == "timed_out"
+    job = await load_job(fixture.job_id)
+    assert job.state == "timed_out"
+    assert job.reason_code == "job_deadline_exceeded"
+
+
+@pytest.mark.asyncio
+async def test_recovery_conflict_keeps_an_unreleased_recovery_row(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    editor = await set_job(
+        fixture.job_id,
+        state="recovery_required",
+        reason_code="runtime_unverifiable",
+        container_id="job-container",
+        heartbeat_at=now - timedelta(seconds=settings.batch_jobs_heartbeat_stale_seconds + 60),
+    )
+    driver.add_job_container(
+        editor,
+        container_id="job-container",
+        status="running",
+        labels={"nukelab.job.fence": str(uuid.uuid4())},
+    )
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        observation = await BatchJobMonitorService(db, driver).observe_job(
+            fixture.job_id, allow_recovery=True
+        )
+
+    assert observation.action == "retained"
+    assert observation.detail == "runtime_unverifiable"
+    assert (await volume_operation(fixture.job_id)).state == "reserved"
+
+
+@pytest.mark.asyncio
+async def test_owned_claim_without_a_heartbeat_escalates(committed_admitted_job, monkeypatch):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    executor_id = uuid.uuid4()
+    await set_job(
+        fixture.job_id,
+        state="starting",
+        executor_id=executor_id,
+        heartbeat_at=None,
+    )
+    monkeypatch.setattr("app.services.batch_job_monitor.current_executor_id", lambda: executor_id)
+
+    async def unavailable(*args, **kwargs):
+        raise RuntimeError("daemon unavailable")
+
+    driver.get_container_info = unavailable
+    driver.get_container_by_name = unavailable
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        observation = await BatchJobMonitorService(db, driver).observe_job(fixture.job_id)
+
+    assert observation.action == "recovery_required"
+    assert (await load_job(fixture.job_id)).state == "recovery_required"
+
+
+def test_monitor_report_counts_every_observation_action():
+    from app.services.batch_job_monitor import JobObservation, MonitorReport, _count_observation
+
+    report = MonitorReport()
+    job_id = uuid.uuid4()
+    for action in ("running", "succeeded", "failed", "timed_out", "recovery_required"):
+        _count_observation(report, JobObservation(job_id=job_id, action=action))
+    for action in ("retained", "noop", "deferred", "other"):
+        _count_observation(report, JobObservation(job_id=job_id, action=action))
+    assert report.as_dict() == {
+        "scanned": 0,
+        "observed": 9,
+        "started": 1,
+        "finalized": 3,
+        "recovery_required": 1,
+        "retained": 3,
+        "errors": 0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_running_row_adopts_a_deterministic_name_identity(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    editor = await set_job(
+        fixture.job_id,
+        state="starting",
+        container_id="stale-identity",
+        create_requested_at=utc_now() - timedelta(minutes=5),
+        heartbeat_at=utc_now()
+        - timedelta(seconds=settings.batch_jobs_heartbeat_stale_seconds + 60),
+    )
+    driver.add_job_container(editor, container_id="renamed-runtime", status="created")
+    driver.names[editor.container_name] = "renamed-runtime"
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        observation = await BatchJobMonitorService(db, driver).observe_job(fixture.job_id)
+
+    assert observation.action == "running"
+    job = await load_job(fixture.job_id)
+    assert job.container_id == "renamed-runtime"
+    assert job.state == "running"
+
+
+@pytest.mark.asyncio
+async def test_unexpected_runtime_status_escalates_to_recovery(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    await promote(driver, fixture, status="paused")
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        observation = await BatchJobMonitorService(db, driver).observe_job(fixture.job_id)
+
+    assert observation.action == "recovery_required"
+    assert (await load_job(fixture.job_id)).state == "recovery_required"
+
+
+@pytest.mark.asyncio
+async def test_missing_runtime_on_a_recovery_row_is_retained(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    await set_job(
+        fixture.job_id,
+        state="recovery_required",
+        reason_code="runtime_unverifiable",
+        container_id="missing-runtime",
+        heartbeat_at=utc_now() - timedelta(days=1),
+    )
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        observation = await BatchJobMonitorService(db, driver).observe_job(
+            fixture.job_id, allow_recovery=True
+        )
+
+    assert observation.action == "retained"
+    assert observation.detail == "runtime_missing"
+    job = await load_job(fixture.job_id)
+    assert job.reservation_active is True
+    assert (await volume_operation(fixture.job_id)).state == "reserved"
+
+
+@pytest.mark.asyncio
+async def test_created_recovery_row_with_an_ambiguous_executor_is_retained(
+    committed_admitted_job,
+):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    editor = await set_job(
+        fixture.job_id,
+        state="recovery_required",
+        reason_code="runtime_unverifiable",
+        create_requested_at=utc_now() - timedelta(minutes=5),
+        container_id="created-only",
+        executor_id=None,
+        heartbeat_at=utc_now() - timedelta(days=1),
+    )
+    driver.add_job_container(editor, container_id="created-only", status="created")
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        observation = await BatchJobMonitorService(db, driver).observe_job(
+            fixture.job_id, allow_recovery=True
+        )
+
+    assert observation.action == "retained"
+    assert observation.detail == "created_unstarted"
+    assert driver.started == []
+    assert driver.deleted == []
+
+
+@pytest.mark.asyncio
+async def test_owned_live_create_claim_defers_recovery(committed_admitted_job, monkeypatch):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    executor_id = uuid.uuid4()
+    await set_job(
+        fixture.job_id,
+        state="starting",
+        executor_id=executor_id,
+        heartbeat_at=utc_now(),
+    )
+    monkeypatch.setattr("app.services.batch_job_monitor.current_executor_id", lambda: executor_id)
+
+    async def unavailable(*args, **kwargs):
+        raise RuntimeError("daemon unavailable")
+
+    driver.get_container_info = unavailable
+    driver.get_container_by_name = unavailable
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        observation = await BatchJobMonitorService(db, driver).observe_job(fixture.job_id)
+
+    assert observation.action == "deferred"
+    job = await load_job(fixture.job_id)
+    assert job.state == "starting"
+    assert job.reservation_active is True
+
+
+def test_deadline_helper_derives_from_the_start_timestamp():
+    from app.services.batch_job_monitor import _deadline_passed
+
+    now = utc_now()
+    snapshot = SimpleNamespace(
+        deadline_at=None,
+        started_at=now - timedelta(seconds=601),
+        max_runtime_seconds=600,
+    )
+    assert _deadline_passed(snapshot) is True
+    snapshot.started_at = now
+    assert _deadline_passed(snapshot) is False
+    snapshot.started_at = None
+    assert _deadline_passed(snapshot) is False

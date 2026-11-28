@@ -7,6 +7,7 @@ import uuid
 from datetime import datetime, timedelta
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -23,6 +24,7 @@ from tests.services.test_batch_job_runtime import (
 )
 from tests.services.test_batch_job_runtime import (
     load_job,
+    make_driver,
     set_job,
     volume_operation,
 )
@@ -501,3 +503,282 @@ async def test_inspect_does_not_adopt_an_unrecorded_container_id(committed_admit
     assert job.container_id is None
     assert job.state == "recovery_required"
     assert driver.deleted == []
+
+
+def test_reconcile_decision_contract_rejects_unsafe_codes_and_states():
+    from app.services.batch_job_reconciliation import BatchJobReconcileDecision
+
+    base = {
+        "job_id": uuid.uuid4(),
+        "state": "running",
+        "terminal_state": None,
+        "reason_code": "runtime_running",
+        "proof_source": "none",
+        "exit_code": None,
+        "runtime_state": "present",
+        "liveness": "ambiguous",
+    }
+    assert BatchJobReconcileDecision(**base).reason_code == "runtime_running"
+    for changes in (
+        {"state": "Bad State"},
+        {"reason_code": "Bad Code"},
+        {"proof_source": "Bad Code"},
+        {"terminal_state": "queued"},
+        {"runtime_state": "unknown"},
+        {"liveness": "unknown"},
+        {"terminal_state": "failed"},
+        {"release_proof": object()},
+    ):
+        with pytest.raises(ValueError):
+            BatchJobReconcileDecision(**{**base, **changes})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cursor_value",
+    [
+        "not-json",
+        "[]",
+        '{"version": 2, "created_at": "2026-01-01T00:00:00", "id": "' + str(uuid.uuid4()) + '"}',
+        '{"version": 1, "created_at": "2026-01-01T00:00:00", "id": "not-a-uuid"}',
+    ],
+)
+async def test_scan_ignores_a_malformed_durable_cursor(db_session, cursor_value):
+    async with db_session.begin():
+        setting = await db_session.get(SystemSetting, "batch_jobs_recovery_scan_cursor")
+        if setting is None:
+            db_session.add(
+                SystemSetting(
+                    key="batch_jobs_recovery_scan_cursor",
+                    value=cursor_value,
+                    updated_at=utc_now(),
+                )
+            )
+        else:
+            setting.value = cursor_value
+            setting.updated_at = utc_now()
+    report = await BatchJobReconciliationService(db_session, make_driver()).scan(limit=5)
+    assert report.scanned == 0
+
+
+@pytest.mark.asyncio
+async def test_scan_accepts_an_aware_durable_cursor(db_session):
+    import json
+    from datetime import UTC
+
+    value = json.dumps(
+        {
+            "version": 1,
+            "created_at": utc_now().replace(tzinfo=UTC).isoformat(),
+            "id": str(uuid.uuid4()),
+        }
+    )
+    async with db_session.begin():
+        setting = await db_session.get(SystemSetting, "batch_jobs_recovery_scan_cursor")
+        if setting is None:
+            db_session.add(
+                SystemSetting(
+                    key="batch_jobs_recovery_scan_cursor",
+                    value=value,
+                    updated_at=utc_now(),
+                )
+            )
+        else:
+            setting.value = value
+            setting.updated_at = utc_now()
+
+    report = await BatchJobReconciliationService(db_session, make_driver()).scan()
+    assert report.scanned == 0
+
+
+@pytest.mark.asyncio
+async def test_scan_requires_a_clean_session_but_rolls_back_open_transactions(
+    committed_admitted_job,
+):
+    from app.models.batch_job import BatchJob
+
+    fixture = committed_admitted_job
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        db.add(
+            BatchJob(
+                user_id=fixture.owner_id,
+                name="dirty",
+                idempotency_key_hash=uuid.uuid4().hex * 2,
+                request_fingerprint=uuid.uuid4().hex * 2,
+                revision_id=fixture.revision_id,
+                plan_id=fixture.plan_id,
+                volume_id=fixture.volume_id,
+                argv=["true"],
+                max_runtime_seconds=60,
+                revision_snapshot={},
+                plan_snapshot={},
+                volume_snapshot={},
+                fencing_token=uuid.uuid4(),
+            )
+        )
+        with pytest.raises(RuntimeError, match="clean session"):
+            await BatchJobReconciliationService(db, make_driver()).scan(limit=1)
+        await db.rollback()
+
+    await set_job(
+        fixture.job_id,
+        state="running",
+        container_id="job-container",
+        heartbeat_at=utc_now() - timedelta(days=1),
+    )
+    fixture.driver.add_job_container(
+        await load_job(fixture.job_id),
+        container_id="job-container",
+        status="running",
+    )
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        await db.execute(select(BatchJob.id).limit(1))
+        assert db.in_transaction()
+        report = await BatchJobReconciliationService(db, make_driver()).scan(limit=1)
+    assert report.scanned >= 1
+
+
+@pytest.mark.asyncio
+async def test_inspect_classifies_missing_terminal_and_unreservable_rows(
+    committed_admitted_job,
+):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        missing = await BatchJobReconciliationService(db, driver).inspect(uuid.uuid4())
+    assert missing.state == "unknown"
+    assert missing.reason_code == "job_not_found"
+
+    await set_job(fixture.job_id, state="succeeded", outcome_code="succeeded")
+    terminal = await inspect(fixture, driver)
+    assert terminal.state == "succeeded"
+    assert terminal.reason_code == "job_terminal"
+
+    await set_job(fixture.job_id, state="queued", reservation_active=False)
+    inactive = await inspect(fixture, driver)
+    assert inactive.state == "queued"
+    assert inactive.reason_code == "job_not_reconcilable"
+
+
+@pytest.mark.asyncio
+async def test_inspect_absent_checkpoint_with_ambiguous_executor_is_retained(
+    committed_admitted_job,
+):
+    fixture = committed_admitted_job
+    await set_job(
+        fixture.job_id,
+        state="recovery_required",
+        create_requested_at=utc_now() - timedelta(minutes=5),
+        container_id=None,
+        executor_id=None,
+        heartbeat_at=stale_heartbeat(),
+    )
+
+    decision = await inspect(fixture, fixture.driver)
+
+    assert decision.terminal_state is None
+    assert decision.reason_code == "runtime_unverifiable"
+    assert decision.runtime_state == "absent"
+    assert decision.liveness == "ambiguous"
+
+
+@pytest.mark.asyncio
+async def test_inspect_distinguishes_created_and_unexpected_runtime_states(
+    committed_admitted_job,
+):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    editor = await set_job(
+        fixture.job_id,
+        state="recovery_required",
+        container_id="job-container",
+        heartbeat_at=stale_heartbeat(),
+    )
+    driver.add_job_container(editor, container_id="job-container", status="created")
+
+    created = await inspect(fixture, driver)
+    assert created.reason_code == "runtime_not_started"
+    assert created.runtime_state == "present"
+
+    driver.containers["job-container"]["State"].update({"Status": "paused", "Running": False})
+    paused = await inspect(fixture, driver)
+    assert paused.terminal_state is None
+    assert paused.reason_code == "runtime_unverifiable"
+    assert paused.runtime_state == "present"
+
+
+@pytest.mark.asyncio
+async def test_scan_without_candidates_keeps_the_rotation_cursor(db_session):
+    async with db_session.begin():
+        setting = await db_session.get(SystemSetting, "batch_jobs_recovery_scan_cursor")
+        if setting is not None:
+            await db_session.delete(setting)
+
+    report = await BatchJobReconciliationService(db_session, make_driver()).scan()
+    assert report.scanned == 0
+    assert await db_session.get(SystemSetting, "batch_jobs_recovery_scan_cursor") is None
+
+
+@pytest.mark.asyncio
+async def test_scan_counts_observation_errors_and_continues(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    await stale_running(driver, fixture)
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        service = BatchJobReconciliationService(db, driver)
+
+        async def broken(_job_id, **_kwargs):
+            raise RuntimeError("observation deferred")
+
+        service.monitor.observe_job = broken
+        report = await service.scan(limit=5)
+    assert report.scanned >= 1
+    assert report.errors >= 1
+    assert report.observed == 0
+
+
+@pytest.mark.asyncio
+async def test_scan_counts_cleanup_errors_and_continues(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    await set_job(
+        fixture.job_id,
+        state="failed",
+        outcome_code="failed",
+        finished_at=utc_now(),
+        reservation_active=False,
+        cleanup_state="pending",
+    )
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        service = BatchJobReconciliationService(db, driver)
+        service.monitor.observe_job = lambda *args, **kwargs: _empty_observation(fixture)
+        service.finalizer.cleanup = _broken_cleanup
+        report = await service.scan(limit=5)
+    assert report.cleanup_retried >= 1
+    assert report.errors >= 1
+
+
+async def _empty_observation(fixture):
+    from app.services.batch_job_monitor import JobObservation
+
+    return JobObservation(job_id=fixture.job_id, action="retained")
+
+
+async def _broken_cleanup(_job_id):
+    raise RuntimeError("cleanup deferred")
+
+
+@pytest.mark.asyncio
+async def test_scan_survives_cursor_persistence_failure(committed_admitted_job, monkeypatch):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    await stale_running(driver, fixture)
+    import app.services.batch_job_reconciliation as reconciliation
+
+    def broken(_cursor):
+        raise RuntimeError("cursor encode failed")
+
+    monkeypatch.setattr(reconciliation, "_encode_cursor", broken)
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        report = await BatchJobReconciliationService(db, driver).scan(limit=5)
+    assert report.scanned >= 1

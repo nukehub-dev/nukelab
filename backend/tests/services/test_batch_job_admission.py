@@ -4,6 +4,7 @@
 """Batch job admission: artifact proof, policy rechecks, reservation and guard."""
 
 import asyncio
+import copy
 import uuid
 from datetime import timedelta
 from types import SimpleNamespace
@@ -11,10 +12,11 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import settings
+from app.container.driver import ContainerDriverError
 from app.core.time_utils import utc_now
 from app.models.batch_job import BatchJob, BatchJobLog
 from app.models.environment_revision import EnvironmentRevision
@@ -34,7 +36,9 @@ from app.services.batch_job_admission_service import (
 from app.services.batch_job_service import BatchJobService, JobError
 from app.services.operation_heartbeat import _TARGETS, operation_heartbeat
 from app.services.quota_service import QuotaService
+from app.services.registry_client import RegistryError
 from app.services.resource_pool_service import ResourcePoolService
+from app.services.volume_operation_service import VolumeOperationError
 from tests.conftest import test_engine
 
 IMAGE_ID = "sha256:" + "a" * 64
@@ -1194,3 +1198,836 @@ async def test_job_heartbeat_refreshes_starting_and_stops_on_recovery(committed_
     heartbeat_at = stopped.heartbeat_at
     await asyncio.sleep(0.15)
     assert (await _load_job(fixture.job_id)).heartbeat_at == heartbeat_at
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "identity_not_dict",
+        "identity_invalid",
+        "identity_missing",
+        "approved_identity_changed",
+        "toolchain_invalid",
+    ],
+)
+async def test_malformed_frozen_revision_evidence_fails_queued(db_session, test_user, mutation):
+    fixture = await _make_job(db_session, test_user)
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    snapshot = copy.deepcopy(job.revision_snapshot)
+    if mutation == "identity_not_dict":
+        snapshot["runtime_identity"] = "invalid"
+    elif mutation == "identity_invalid":
+        snapshot["runtime_identity"] = {"local_id": "not-a-digest"}
+    elif mutation == "identity_missing":
+        snapshot.pop("runtime_identity")
+    elif mutation == "approved_identity_changed":
+        await db_session.execute(
+            update(EnvironmentRevision)
+            .where(EnvironmentRevision.id == fixture.revision_id)
+            .values(runtime_identity=local_identity(OTHER_IMAGE_ID))
+        )
+    elif mutation == "toolchain_invalid":
+        await db_session.execute(
+            update(EnvironmentRevision)
+            .where(EnvironmentRevision.id == fixture.revision_id)
+            .values(toolchain_identity={"local_id": "not-a-digest"})
+        )
+    job.revision_snapshot = snapshot
+    await db_session.commit()
+
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == "failed"
+    assert job.reason_code == "revision_unavailable"
+    assert job.proof_class == "control_plane"
+    assert job.reservation_active is False
+
+
+@pytest.mark.parametrize(
+    "mutation,expected_reason",
+    [
+        ("snapshot_not_dict", "plan_changed"),
+        ("snapshot_conversion_error", "plan_changed"),
+        ("current_memory_invalid", "plan_changed"),
+        ("storage_plan_bytes_invalid", "plan_changed"),
+    ],
+)
+async def test_unusable_plan_accounting_fails_queued(
+    db_session, test_user, mutation, expected_reason
+):
+    fixture = await _make_job(db_session, test_user)
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    plan = await db_session.get(ServerPlan, fixture.plan_id, populate_existing=True)
+    if mutation == "snapshot_not_dict":
+        job.plan_snapshot = []
+    elif mutation == "snapshot_conversion_error":
+        job.plan_snapshot = {**job.plan_snapshot, "cpu": "garbage"}
+    elif mutation == "current_memory_invalid":
+        plan.memory_limit = "garbage"
+    elif mutation == "storage_plan_bytes_invalid":
+        plan.disk_limit = "1.5"
+        job.plan_snapshot = {**job.plan_snapshot, "disk_mib": 1}
+    await db_session.commit()
+
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == "failed"
+    assert job.reason_code == expected_reason
+    assert job.reservation_active is False
+
+
+async def _mutate_committed(db, model, row_id, **values):
+    row = await db.get(model, row_id, populate_existing=True)
+    for key, value in values.items():
+        setattr(row, key, value)
+    await db.commit()
+    return row
+
+
+@pytest.mark.parametrize(
+    "mutation,expected_state,expected_reason",
+    [
+        ("user_inactive", "failed", "permission_revoked"),
+        ("template_inactive", "failed", "revision_unavailable"),
+        ("plan_inactive", "failed", "plan_unavailable"),
+        ("plan_not_batch", "failed", "plan_unavailable"),
+        ("plan_gpu", "failed", "plan_unavailable"),
+        ("volume_shared", "failed", "volume_unavailable"),
+        ("volume_archived", "failed", "volume_unavailable"),
+        ("volume_restoring", "queued", "volume_busy"),
+    ],
+)
+async def test_policy_rechecks_fail_or_wait_under_the_lock(
+    db_session, test_user, mutation, expected_state, expected_reason
+):
+    fixture = await _make_job(db_session, test_user)
+    if mutation == "user_inactive":
+        await _mutate_committed(db_session, User, test_user.id, is_active=False)
+    elif mutation == "template_inactive":
+        await _mutate_committed(
+            db_session, EnvironmentTemplate, fixture.template_id, is_active=False
+        )
+    elif mutation == "plan_inactive":
+        await _mutate_committed(db_session, ServerPlan, fixture.plan_id, is_active=False)
+    elif mutation == "plan_not_batch":
+        await _mutate_committed(db_session, ServerPlan, fixture.plan_id, allow_batch_jobs=False)
+    elif mutation == "plan_gpu":
+        await _mutate_committed(db_session, ServerPlan, fixture.plan_id, gpu_limit=1)
+    elif mutation == "volume_shared":
+        await _mutate_committed(db_session, Volume, fixture.volume_id, visibility="shared")
+    elif mutation == "volume_archived":
+        await _mutate_committed(db_session, Volume, fixture.volume_id, status="archived")
+    elif mutation == "volume_restoring":
+        await _mutate_committed(db_session, Volume, fixture.volume_id, status="restoring")
+
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == expected_state
+    assert job.reason_code == expected_reason
+    assert job.reservation_active is False
+    assert (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(VolumeOperation)
+            .where(VolumeOperation.operation_id == fixture.job_id)
+        )
+        == 0
+    )
+
+
+async def _cancel_committed(job_id):
+    async with AsyncSession(test_engine) as db, db.begin():
+        job = await db.get(BatchJob, job_id, populate_existing=True, with_for_update=True)
+        job.state = "cancelled"
+        job.outcome_code = "cancelled"
+        job.reason_code = "request_cancelled"
+        job.reservation_active = False
+
+
+@pytest.mark.asyncio
+async def test_artifact_failure_after_cancellation_does_not_revoke_the_cancel(
+    committed_job_fixture,
+):
+    fixture = committed_job_fixture
+    driver = admission_driver(exists=False)
+
+    async def cancel_first(_image):
+        await _cancel_committed(fixture.job_id)
+        return False
+
+    driver.image_exists.side_effect = cancel_first
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        service = BatchJobAdmissionService(db, driver)
+        assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+        job = await db.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == "cancelled"
+    assert job.reason_code == "request_cancelled"
+
+
+@pytest.mark.asyncio
+async def test_admission_after_cancellation_returns_none_without_a_guard(
+    committed_job_fixture,
+):
+    fixture = committed_job_fixture
+    driver = admission_driver()
+
+    async def cancel_first(_image):
+        await _cancel_committed(fixture.job_id)
+        return local_identity()
+
+    driver.resolve_image.side_effect = cancel_first
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        service = BatchJobAdmissionService(db, driver)
+        assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+        job = await db.get(BatchJob, fixture.job_id, populate_existing=True)
+        guards = await db.scalar(
+            select(func.count())
+            .select_from(VolumeOperation)
+            .where(VolumeOperation.operation_id == fixture.job_id)
+        )
+    assert job.state == "cancelled"
+    assert guards == 0
+
+
+@pytest.mark.asyncio
+async def test_storage_probe_failure_defers_the_queued_job(db_session, test_user, monkeypatch):
+    fixture = await _make_job(db_session, test_user)
+
+    @staticmethod
+    def broken_probe(_volume, _plan):
+        raise RuntimeError("xfs probe failed")
+
+    monkeypatch.setattr(
+        "app.services.batch_job_admission_service.StorageCapabilityService.probe_selected_volume_for_plan",
+        broken_probe,
+    )
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == "queued"
+    assert job.reason_code == "storage_limits_unenforced"
+    assert job.reservation_active is False
+
+
+@pytest.mark.asyncio
+async def test_storage_deferral_after_cancellation_is_ignored(committed_job_fixture, monkeypatch):
+    fixture = committed_job_fixture
+    driver = admission_driver()
+
+    async def cancel_first(_image):
+        await _cancel_committed(fixture.job_id)
+        return local_identity()
+
+    driver.resolve_image.side_effect = cancel_first
+
+    @staticmethod
+    def broken_probe(_volume, _plan):
+        raise RuntimeError("xfs probe failed")
+
+    monkeypatch.setattr(
+        "app.services.batch_job_admission_service.StorageCapabilityService.probe_selected_volume_for_plan",
+        broken_probe,
+    )
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        service = BatchJobAdmissionService(db, driver)
+        assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+        job = await db.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == "cancelled"
+    assert job.reason_code == "request_cancelled"
+
+
+@pytest.mark.parametrize("missing", ["plan", "volume"])
+async def test_storage_proof_missing_references_fail_queued(committed_job_fixture, missing):
+    fixture = committed_job_fixture
+    driver = admission_driver()
+
+    async def remove_then_resolve(image):
+        async with AsyncSession(test_engine) as other, other.begin():
+            if missing == "plan":
+                await other.delete(await other.get(ServerPlan, fixture.plan_id))
+            else:
+                await other.delete(await other.get(Volume, fixture.volume_id))
+        return local_identity()
+
+    driver.resolve_image.side_effect = remove_then_resolve
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        service = BatchJobAdmissionService(db, driver)
+        assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+        job = await db.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == "failed"
+    assert job.reason_code == ("plan_unavailable" if missing == "plan" else "volume_unavailable")
+    assert job.proof_class == "control_plane"
+
+
+@pytest.mark.asyncio
+async def test_paid_plan_without_a_hold_fails_billing(db_session, test_user, monkeypatch):
+    fixture = await _make_job(db_session, test_user)
+    plan = await db_session.get(ServerPlan, fixture.plan_id, populate_existing=True)
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    plan.cost_per_hour = 1
+    job.plan_snapshot = {**job.plan_snapshot, "cost_per_hour": 1}
+    await db_session.commit()
+    monkeypatch.setattr(settings, "batch_jobs_allow_paid_plans", True)
+    monkeypatch.setattr(settings, "credits_enabled", True)
+
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == "failed"
+    assert job.reason_code == "billing_unavailable"
+    assert job.reservation_active is False
+
+
+@pytest.mark.asyncio
+async def test_guard_shape_mismatch_is_an_operation_conflict(db_session, test_user, monkeypatch):
+    fixture = await _make_job(db_session, test_user)
+
+    async def no_guards(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(
+        "app.services.batch_job_admission_service.acquire_volume_operations", no_guards
+    )
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    with pytest.raises(JobAdmissionError, match="operation_conflict"):
+        await service.admit(fixture.job_id, executor_id=uuid.uuid4())
+
+
+@pytest.mark.asyncio
+async def test_guard_volume_unavailable_fails_queued(db_session, test_user, monkeypatch):
+    fixture = await _make_job(db_session, test_user)
+
+    async def unavailable(*args, **kwargs):
+        raise VolumeOperationError("volume_unavailable")
+
+    monkeypatch.setattr(
+        "app.services.batch_job_admission_service.acquire_volume_operations", unavailable
+    )
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == "failed"
+    assert job.reason_code == "volume_unavailable"
+    assert job.reservation_active is False
+
+
+@pytest.mark.asyncio
+async def test_admission_requires_a_clean_session(db_session, test_user):
+    fixture = await _make_job(db_session, test_user)
+    db_session.add(
+        BatchJob(
+            user_id=test_user.id,
+            name="dirty",
+            idempotency_key_hash=uuid.uuid4().hex * 2,
+            request_fingerprint=uuid.uuid4().hex * 2,
+            revision_id=fixture.revision_id,
+            plan_id=fixture.plan_id,
+            volume_id=fixture.volume_id,
+            argv=["true"],
+            max_runtime_seconds=60,
+            revision_snapshot={},
+            plan_snapshot={},
+            volume_snapshot={},
+            fencing_token=uuid.uuid4(),
+        )
+    )
+    with pytest.raises(RuntimeError, match="clean session"):
+        await BatchJobAdmissionService(db_session, admission_driver()).admit(
+            fixture.job_id, executor_id=uuid.uuid4()
+        )
+
+
+@pytest.mark.asyncio
+async def test_release_terminal_reports_missing_conflict_and_inactive_rows(db_session, test_user):
+    fixture = await _make_job(db_session, test_user)
+    service = BatchJobAdmissionService(db_session, admission_driver())
+
+    assert (
+        await service.release_terminal(
+            uuid.uuid4(),
+            fencing_token=uuid.uuid4(),
+            state="failed",
+            outcome_code="failed",
+            executor_terminated=True,
+        )
+        is None
+    )
+
+    with pytest.raises(JobAdmissionError, match="operation_conflict"):
+        await service.release_terminal(
+            fixture.job_id,
+            fencing_token=uuid.uuid4(),
+            state="failed",
+            outcome_code="failed",
+            executor_terminated=True,
+        )
+
+    with pytest.raises(JobAdmissionError, match="job_not_active"):
+        await service.release_terminal(
+            fixture.job_id,
+            fencing_token=(await db_session.get(BatchJob, fixture.job_id)).fencing_token,
+            state="failed",
+            outcome_code="failed",
+            executor_terminated=True,
+        )
+
+    with pytest.raises(JobAdmissionError, match="invalid_operation"):
+        await service.release_terminal(
+            fixture.job_id,
+            fencing_token=(await db_session.get(BatchJob, fixture.job_id)).fencing_token,
+            state="starting",
+            outcome_code="failed",
+            executor_terminated=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_release_terminal_settles_a_terminal_row_with_a_live_reservation(
+    db_session, test_user
+):
+    fixture = await _make_job(db_session, test_user)
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    admission = await service.admit(fixture.job_id, executor_id=uuid.uuid4())
+    assert isinstance(admission, JobAdmission)
+
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    job.state = "succeeded"
+    job.outcome_code = "succeeded"
+    job.finished_at = utc_now()
+    job.result_recorded_at = job.finished_at
+    await db_session.commit()
+
+    released = await service.release_terminal(
+        fixture.job_id,
+        fencing_token=admission.fencing_token,
+        state="succeeded",
+        outcome_code="succeeded",
+        executor_terminated=True,
+    )
+    assert released is not None
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == "succeeded"
+    assert job.reservation_active is False
+    guard = await db_session.scalar(
+        select(VolumeOperation)
+        .where(VolumeOperation.operation_id == fixture.job_id)
+        .execution_options(populate_existing=True)
+    )
+    assert guard.state == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_release_terminal_without_a_volume_skips_the_guard(db_session, test_user):
+    fixture = await _make_job(db_session, test_user)
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    admission = await service.admit(fixture.job_id, executor_id=uuid.uuid4())
+    assert isinstance(admission, JobAdmission)
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    job.volume_id = None
+    await db_session.commit()
+
+    released = await service.release_terminal(
+        fixture.job_id,
+        fencing_token=admission.fencing_token,
+        state="succeeded",
+        outcome_code="succeeded",
+        executor_terminated=True,
+    )
+    assert released is not None
+    guard = await db_session.scalar(
+        select(VolumeOperation)
+        .where(VolumeOperation.operation_id == fixture.job_id)
+        .execution_options(populate_existing=True)
+    )
+    assert guard.state == "reserved"
+
+
+@pytest.mark.asyncio
+async def test_release_terminal_updates_an_existing_bounded_log(db_session, test_user):
+    fixture = await _make_job(db_session, test_user)
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    admission = await service.admit(fixture.job_id, executor_id=uuid.uuid4())
+    assert isinstance(admission, JobAdmission)
+    now = utc_now()
+    db_session.add(
+        BatchJobLog(
+            job_id=fixture.job_id,
+            text="old output",
+            encoding="utf-8",
+            truncated=False,
+            size_bytes=10,
+            captured_at=now,
+            expires_at=now + timedelta(days=1),
+        )
+    )
+    await db_session.commit()
+
+    released = await service.release_terminal(
+        fixture.job_id,
+        fencing_token=admission.fencing_token,
+        state="succeeded",
+        outcome_code="succeeded",
+        executor_terminated=True,
+        log_text="new output",
+        log_expires_at=now + timedelta(days=2),
+    )
+    assert released is not None
+    payload = await db_session.get(BatchJobLog, fixture.job_id, populate_existing=True)
+    assert payload.text == "new output"
+    assert payload.size_bytes == len(b"new output")
+    assert payload.expires_at == now + timedelta(days=2)
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.log_state == "available"
+    assert job.log_size_bytes == len(b"new output")
+
+
+@pytest.mark.asyncio
+async def test_mark_recovery_required_rejects_missing_and_stale_fences(db_session, test_user):
+    fixture = await _make_job(db_session, test_user)
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    assert (
+        await service.mark_recovery_required(
+            uuid.uuid4(),
+            fencing_token=uuid.uuid4(),
+            executor_id=uuid.uuid4(),
+        )
+        is False
+    )
+
+    admission = await service.admit(fixture.job_id, executor_id=uuid.uuid4())
+    assert isinstance(admission, JobAdmission)
+    with pytest.raises(JobAdmissionError, match="operation_conflict"):
+        await service.mark_recovery_required(
+            fixture.job_id,
+            fencing_token=uuid.uuid4(),
+            executor_id=uuid.uuid4(),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "registry_error,expected_reason,expected_proof",
+    [
+        (RegistryError("artifact_missing", "missing"), "artifact_missing", "artifact"),
+        (RegistryError("registry_unreachable", "unreachable"), "runtime_unverifiable", "runtime"),
+    ],
+)
+async def test_registry_proof_failures_are_classified(
+    db_session, test_user, registry_error, expected_reason, expected_proof
+):
+    fixture = await _make_job(db_session, test_user, registry_verified=True)
+    artifacts = SimpleNamespace(ensure_local=AsyncMock(side_effect=registry_error))
+    service = BatchJobAdmissionService(db_session, admission_driver(), artifacts=artifacts)
+
+    assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == "failed"
+    assert job.reason_code == expected_reason
+    assert job.proof_class == expected_proof
+
+
+@pytest.mark.asyncio
+async def test_registry_proof_local_identity_must_match_the_approval(db_session, test_user):
+    fixture = await _make_job(db_session, test_user, registry_verified=True)
+    local = ImageIdentity.model_validate({**verified_identity(), "local_id": OTHER_IMAGE_ID})
+    artifacts = SimpleNamespace(ensure_local=AsyncMock(return_value=local))
+    service = BatchJobAdmissionService(db_session, admission_driver(), artifacts=artifacts)
+
+    assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == "failed"
+    assert job.reason_code == "revision_unavailable"
+    assert job.proof_class == "control_plane"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "manifest_digest,expected_reason",
+    [(None, "revision_unavailable"), ("not-a-digest", "revision_unavailable")],
+)
+async def test_registry_proof_requires_a_complete_verified_identity(
+    db_session, test_user, manifest_digest, expected_reason
+):
+    fixture = await _make_job(db_session, test_user, registry_verified=True)
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    identity = {**verified_identity(), "manifest_digest": manifest_digest}
+    snapshot = copy.deepcopy(job.revision_snapshot)
+    snapshot["runtime_identity"] = identity
+    job.revision_snapshot = snapshot
+    await db_session.execute(
+        update(EnvironmentRevision)
+        .where(EnvironmentRevision.id == fixture.revision_id)
+        .values(runtime_identity=identity)
+    )
+    await db_session.commit()
+    artifacts = SimpleNamespace(ensure_local=AsyncMock(side_effect=AssertionError("unused")))
+    service = BatchJobAdmissionService(db_session, admission_driver(), artifacts=artifacts)
+
+    assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == "failed"
+    assert job.reason_code == expected_reason
+    assert artifacts.ensure_local.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_local_artifact_resolution_failures_are_bounded(db_session, test_user):
+    fixture = await _make_job(db_session, test_user)
+
+    async def resolve_raises(_image):
+        raise ContainerDriverError("image store unavailable")
+
+    driver = admission_driver()
+    driver.resolve_image.side_effect = resolve_raises
+    service = BatchJobAdmissionService(db_session, driver)
+    assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.reason_code == "artifact_missing"
+    assert job.proof_class == "artifact"
+
+
+@pytest.mark.asyncio
+async def test_local_artifact_resolution_never_accepts_a_verified_identity(
+    db_session,
+    test_user,
+):
+    fixture = await _make_job(db_session, test_user)
+    driver = admission_driver(
+        resolved_runtime={
+            **local_identity(),
+            "registry_verified": True,
+            "verified_reference": VERIFIED_REFERENCE,
+            "manifest_digest": VERIFIED_DIGEST,
+            "descriptor_media_type": "application/vnd.oci.image.manifest.v1+json",
+        }
+    )
+    service = BatchJobAdmissionService(db_session, driver)
+
+    assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.reason_code == "runtime_unverifiable"
+    assert job.proof_class == "runtime"
+
+
+@pytest.mark.asyncio
+async def test_capacity_overflow_fails_queued(db_session, test_user):
+    fixture = await _make_job(db_session, test_user)
+    volume = await db_session.get(Volume, fixture.volume_id, populate_existing=True)
+    volume.size_bytes = 3 * 1024**3
+    await db_session.commit()
+
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == "failed"
+    assert job.reason_code == "quota_exceeded"
+    assert job.proof_class == "control_plane"
+    assert job.reservation_active is False
+
+
+@pytest.mark.asyncio
+async def test_required_storage_enforcement_defers_a_queued_job(db_session, test_user, monkeypatch):
+    fixture = await _make_job(db_session, test_user)
+    volume = await db_session.get(Volume, fixture.volume_id, populate_existing=True)
+    volume.max_size_bytes = None
+    await db_session.commit()
+    monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", True)
+
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == "queued"
+    assert job.reason_code == "storage_limits_unenforced"
+    assert job.reservation_active is False
+
+
+@pytest.mark.asyncio
+async def test_template_snapshot_identity_must_match_the_approved_revision(db_session, test_user):
+    fixture = await _make_job(db_session, test_user)
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    job.revision_snapshot = {**job.revision_snapshot, "environment_id": str(uuid.uuid4())}
+    await db_session.commit()
+
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == "failed"
+    assert job.reason_code == "revision_unavailable"
+    assert job.reservation_active is False
+
+
+@pytest.mark.asyncio
+async def test_unavailable_environment_fails_the_admission(db_session, test_user):
+    fixture = await _make_job(db_session, test_user)
+    template = await db_session.get(
+        EnvironmentTemplate, fixture.template_id, populate_existing=True
+    )
+    template.is_public = False
+    await db_session.commit()
+
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == "failed"
+    assert job.reason_code == "revision_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_plan_visibility_is_rechecked_for_the_owner(db_session, test_user):
+    fixture = await _make_job(db_session, test_user)
+    plan = await db_session.get(ServerPlan, fixture.plan_id, populate_existing=True)
+    plan.is_public = False
+    plan.visible_to_roles = []
+    await db_session.commit()
+
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == "failed"
+    assert job.reason_code == "plan_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_revision_drift_after_the_proof_fails_the_admission(
+    committed_job_fixture,
+):
+    fixture = committed_job_fixture
+    driver = admission_driver()
+
+    async def change_revision_then_resolve(_image):
+        async with AsyncSession(test_engine) as other, other.begin():
+            await other.execute(
+                update(EnvironmentRevision)
+                .where(EnvironmentRevision.id == fixture.revision_id)
+                .values(runtime_identity=local_identity(OTHER_IMAGE_ID))
+            )
+        return local_identity()
+
+    driver.resolve_image.side_effect = change_revision_then_resolve
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        service = BatchJobAdmissionService(db, driver)
+        assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+        job = await db.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == "failed"
+    assert job.reason_code == "revision_unavailable"
+    assert job.proof_class == "control_plane"
+
+
+@pytest.mark.asyncio
+async def test_volume_cap_change_after_the_proof_waits_for_capacity(
+    committed_job_fixture, monkeypatch
+):
+    fixture = committed_job_fixture
+    driver = admission_driver()
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        service = BatchJobAdmissionService(db, driver)
+        original_load = service._load_storage_proof
+
+        async def change_after_proof(job_id):
+            proof = await original_load(job_id)
+            async with AsyncSession(test_engine) as other, other.begin():
+                volume = await other.get(Volume, fixture.volume_id, populate_existing=True)
+                volume.max_size_bytes = 2 * 1024**3
+            return proof
+
+        monkeypatch.setattr(service, "_load_storage_proof", change_after_proof)
+        assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+        job = await db.get(BatchJob, fixture.job_id, populate_existing=True)
+        guards = await db.scalar(
+            select(func.count())
+            .select_from(VolumeOperation)
+            .where(VolumeOperation.operation_id == fixture.job_id)
+        )
+    assert job.state == "queued"
+    assert job.reason_code == "waiting_capacity"
+    assert guards == 0
+
+
+@pytest.mark.asyncio
+async def test_unhandled_volume_operation_errors_propagate(db_session, test_user, monkeypatch):
+    fixture = await _make_job(db_session, test_user)
+
+    async def broken(*args, **kwargs):
+        raise VolumeOperationError("operation_conflict")
+
+    monkeypatch.setattr(
+        "app.services.batch_job_admission_service.acquire_volume_operations", broken
+    )
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    with pytest.raises(VolumeOperationError, match="operation_conflict"):
+        await service.admit(fixture.job_id, executor_id=uuid.uuid4())
+
+
+@pytest.mark.asyncio
+async def test_toolchain_mounts_fall_back_when_the_snapshot_omits_them(
+    db_session,
+    test_user,
+):
+    fixture = await _make_job(db_session, test_user, toolchain=True)
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    configuration = {
+        key: value
+        for key, value in job.revision_snapshot["configuration"].items()
+        if key != "tool_mounts"
+    }
+    job.revision_snapshot = {**job.revision_snapshot, "configuration": configuration}
+    await db_session.commit()
+
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    admission = await service.admit(fixture.job_id, executor_id=uuid.uuid4())
+    assert isinstance(admission, JobAdmission)
+    assert admission.toolchain_mounts == ["/opt/nuke"]
+
+
+@pytest.mark.asyncio
+async def test_deferral_never_revives_a_non_queued_job(db_session, test_user):
+    fixture = await _make_job(db_session, test_user)
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    job.state = "cancelled"
+    await db_session.commit()
+    recorded_reason = job.reason_code
+
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    assert await service._defer_queued(fixture.job_id, "storage_limits_unenforced") is False
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == "cancelled"
+    assert job.reason_code == recorded_reason
+
+
+@pytest.mark.asyncio
+async def test_terminal_release_requires_executor_termination_proof(db_session, test_user):
+    fixture = await _make_job(db_session, test_user)
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    admission = await service.admit(fixture.job_id, executor_id=uuid.uuid4())
+    assert isinstance(admission, JobAdmission)
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    job.state = "succeeded"
+    job.outcome_code = "succeeded"
+    job.finished_at = utc_now()
+    job.result_recorded_at = job.finished_at
+    await db_session.commit()
+
+    with pytest.raises(JobAdmissionError, match="executor_unconfirmed"):
+        await service.release_terminal(
+            fixture.job_id,
+            fencing_token=admission.fencing_token,
+            state="succeeded",
+            outcome_code="succeeded",
+            executor_terminated=False,
+        )
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.reservation_active is True

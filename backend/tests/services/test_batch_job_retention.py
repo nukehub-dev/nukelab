@@ -6,7 +6,7 @@
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.time_utils import utc_now
@@ -193,3 +193,100 @@ async def test_missing_job_without_payload_is_handled_gracefully():
         report = await purge_expired_logs(db, now=now)
     assert report == LogPurgeReport(scanned=0, deleted=0, errors=0)
     await cleanup_owner(fixture.owner_id)
+
+
+@pytest.mark.asyncio
+async def test_aware_cutoff_and_invalid_batch_limits_are_normalized():
+    now = utc_now()
+    fixture = await _terminal_job_with_log(expires_at=now - timedelta(minutes=1))
+    try:
+        from datetime import UTC
+
+        aware = now.replace(tzinfo=UTC)
+        async with AsyncSession(test_engine) as db:
+            limited = await purge_expired_logs(db, now=aware, limit=0)
+        assert limited == LogPurgeReport(scanned=0, deleted=0, errors=0)
+
+        async with AsyncSession(test_engine) as db:
+            purged = await purge_expired_logs(db, now=aware)
+        assert purged == LogPurgeReport(scanned=1, deleted=1, errors=0)
+        assert purged.as_dict() == {"scanned": 1, "deleted": 1, "errors": 0}
+    finally:
+        await cleanup_owner(fixture.owner_id)
+
+
+@pytest.mark.asyncio
+async def test_purge_requires_a_clean_session_but_rolls_back_open_transactions():
+    now = utc_now()
+    fixture = await _terminal_job_with_log(expires_at=now + timedelta(minutes=5))
+    try:
+        async with AsyncSession(test_engine, expire_on_commit=False) as db:
+            db.add(BatchJobLog(job_id=fixture.job_id, text="dirty", size_bytes=5))
+            with pytest.raises(RuntimeError, match="clean session"):
+                await purge_expired_logs(db, now=now)
+            await db.rollback()
+
+        async with AsyncSession(test_engine) as db:
+            await db.execute(select(BatchJob.id).limit(1))
+            assert db.in_transaction()
+            report = await purge_expired_logs(db, now=now)
+        assert report == LogPurgeReport(scanned=0, deleted=0, errors=0)
+    finally:
+        await cleanup_owner(fixture.owner_id)
+
+
+@pytest.mark.asyncio
+async def test_a_payload_that_disappears_after_selection_is_skipped(monkeypatch):
+    now = utc_now()
+    fixture = await _terminal_job_with_log(expires_at=now - timedelta(minutes=1))
+    try:
+        import app.services.batch_job_retention as retention
+
+        async def stale_candidate(_db, *, now, limit):
+            return [fixture.job_id]
+
+        async def missing_one(_db, _job_id, *, now):
+            return False
+
+        monkeypatch.setattr(retention, "_expired_candidates", stale_candidate)
+        monkeypatch.setattr(retention, "_purge_one", missing_one)
+        async with AsyncSession(test_engine) as db:
+            report = await purge_expired_logs(db, now=now)
+        assert report == LogPurgeReport(scanned=1, deleted=0, errors=0)
+        async with AsyncSession(test_engine) as db:
+            assert await db.get(BatchJobLog, fixture.job_id) is not None
+    finally:
+        await cleanup_owner(fixture.owner_id)
+
+
+@pytest.mark.asyncio
+async def test_row_failure_is_counted_and_the_batch_continues(monkeypatch):
+    now = utc_now()
+    fixture = await _terminal_job_with_log(expires_at=now - timedelta(minutes=1))
+    try:
+        import app.services.batch_job_retention as retention
+
+        async def broken(_db, _job_id, *, now):
+            raise RuntimeError("row lock failed")
+
+        monkeypatch.setattr(retention, "_purge_one", broken)
+        async with AsyncSession(test_engine) as db:
+            report = await purge_expired_logs(db, now=now)
+        assert report.scanned == 1
+        assert report.deleted == 0
+        assert report.errors == 1
+        async with AsyncSession(test_engine) as db:
+            assert await db.get(BatchJobLog, fixture.job_id) is not None
+    finally:
+        await cleanup_owner(fixture.owner_id)
+
+
+@pytest.mark.asyncio
+async def test_default_cutoff_uses_the_current_time():
+    fixture = await _terminal_job_with_log(expires_at=utc_now() - timedelta(minutes=1))
+    try:
+        async with AsyncSession(test_engine) as db:
+            report = await purge_expired_logs(db)
+        assert report == LogPurgeReport(scanned=1, deleted=1, errors=0)
+    finally:
+        await cleanup_owner(fixture.owner_id)
