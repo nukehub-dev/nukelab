@@ -11,6 +11,7 @@ without exposing host paths to API clients.
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass
 
 from app.config import settings
@@ -29,8 +30,68 @@ class StorageLimitCapability:
     reason_code: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class SelectedVolumeStorageProof:
+    """Capacity accounting and exact-volume kernel proof for one volume.
+
+    The snapshot fields (identity, declared cap, known usage, plan limit) are
+    compared again under the admission lock before taking the ``job_writer``
+    guard. Native quota checks run before the lock; a volume or policy change
+    invalidates this proof instead of being accepted against stale evidence.
+
+    Optional enforcement (the default) keeps the pilot's legacy behavior: a
+    volume with no declared cap is accounted at its known usage, matching the
+    interactive launch byte semantics, and is allowed without a project quota.
+    Required enforcement refuses that case because no positive hard limit can
+    be proven for the exact volume mounted at ``/work``.
+    """
+
+    volume_id: uuid.UUID
+    volume_name: str
+    plan_limit_bytes: int
+    declared_limit_bytes: int | None
+    known_usage_bytes: int
+    capacity_bytes: int
+    capacity_ok: bool
+    required: bool
+    enforced: bool
+    reason_code: str | None
+    project_id: int | None = None
+    hard_limit_bytes: int | None = None
+    mountpoint: str | None = None
+    backing_device: str | None = None
+
+    @property
+    def ready(self) -> bool:
+        """Whether capacity fits and required kernel proof has been obtained."""
+        return self.capacity_ok and (self.enforced or not self.required)
+
+    def matches(self, volume, *, plan_limit_bytes: int) -> bool:
+        """Return whether the selected volume and policy still match the proof."""
+        return (
+            self.volume_id == volume.id
+            and self.volume_name == volume.name
+            and self.declared_limit_bytes == volume.max_size_bytes
+            and self.known_usage_bytes == int(volume.size_bytes or 0)
+            and self.plan_limit_bytes == int(plan_limit_bytes)
+            and self.required == bool(settings.batch_jobs_require_storage_enforcement)
+        )
+
+
 class StorageCapabilityService:
     """Probe kernel enforcement truthfully; never advertise an unenforced limit."""
+
+    @staticmethod
+    def plan_storage_bytes(plan) -> int:
+        """Parse a plan disk limit with interactive-launch byte semantics."""
+        from app.services.volume_service import parse_size_bytes
+
+        return parse_size_bytes(str(plan.disk_limit))
+
+    @classmethod
+    def probe_selected_volume_for_plan(cls, volume, plan) -> SelectedVolumeStorageProof:
+        """Convenience wrapper that applies the plan's launch byte semantics."""
+        return cls.probe_selected_volume(volume, plan_limit_bytes=cls.plan_storage_bytes(plan))
 
     @staticmethod
     def probe() -> StorageLimitCapability:
@@ -56,5 +117,97 @@ class StorageCapabilityService:
             reason_code=None if result.available else result.reason,
         )
 
+    @staticmethod
+    def probe_selected_volume(volume, *, plan_limit_bytes: int) -> SelectedVolumeStorageProof:
+        """Validate a selected volume's cap/usage and prove its exact quota.
 
-__all__ = ["StorageCapabilityService", "StorageLimitCapability"]
+        This performs native quota queries, so callers must invoke it outside
+        the admission lock. Under the lock, re-read the volume and use
+        :meth:`SelectedVolumeStorageProof.matches` before taking the writer
+        guard. Derived capacity follows interactive launch semantics: a missing
+        declared cap falls back to known usage, and persisted usage above the
+        plan is rejected even when the declared cap fits.
+        """
+        required = bool(settings.batch_jobs_require_storage_enforcement)
+        declared = volume.max_size_bytes
+        usage = int(volume.size_bytes or 0)
+        plan = int(plan_limit_bytes)
+
+        def proof(
+            *,
+            capacity_bytes: int = 0,
+            capacity_ok: bool,
+            enforced: bool = False,
+            reason_code: str | None = None,
+            project_id: int | None = None,
+            hard_limit_bytes: int | None = None,
+            mountpoint: str | None = None,
+            backing_device: str | None = None,
+        ) -> SelectedVolumeStorageProof:
+            return SelectedVolumeStorageProof(
+                volume_id=volume.id,
+                volume_name=volume.name,
+                plan_limit_bytes=plan,
+                declared_limit_bytes=declared,
+                known_usage_bytes=usage,
+                capacity_bytes=capacity_bytes,
+                capacity_ok=capacity_ok,
+                required=required,
+                enforced=enforced,
+                reason_code=reason_code,
+                project_id=project_id,
+                hard_limit_bytes=hard_limit_bytes,
+                mountpoint=mountpoint,
+                backing_device=backing_device,
+            )
+
+        if plan <= 0 or usage < 0 or (declared is not None and declared < 0):
+            return proof(capacity_ok=False, reason_code="volume_capacity_exceeded")
+
+        if declared is None:
+            if usage > plan:
+                return proof(capacity_ok=False, reason_code="volume_capacity_exceeded")
+            if required:
+                return proof(capacity_ok=True, reason_code="volume_cap_missing")
+            # Legacy optional-mode volume: count known usage once, no proof.
+            return proof(capacity_bytes=usage, capacity_ok=True)
+
+        if usage > plan or declared > plan:
+            return proof(capacity_ok=False, reason_code="volume_capacity_exceeded")
+        capacity = max(usage, declared)
+
+        if not required:
+            # Kernel enforcement is optional: validate accounting only and do
+            # not add subprocess work to the default pilot admission path.
+            return proof(capacity_bytes=capacity, capacity_ok=True)
+
+        try:
+            quota = xfs_quota_service.probe_volume_quota(volume.name, expected_limit_bytes=declared)
+        except Exception as exc:
+            logger.warning(
+                "Selected volume storage probe failed",
+                extra={"error_class": type(exc).__name__},
+            )
+            return proof(
+                capacity_bytes=capacity,
+                capacity_ok=True,
+                reason_code="storage_probe_failed",
+            )
+
+        return proof(
+            capacity_bytes=capacity,
+            capacity_ok=True,
+            enforced=quota.enforced,
+            reason_code=None if quota.enforced else quota.reason,
+            project_id=quota.project_id,
+            hard_limit_bytes=quota.hard_limit_bytes,
+            mountpoint=quota.mountpoint,
+            backing_device=quota.device,
+        )
+
+
+__all__ = [
+    "SelectedVolumeStorageProof",
+    "StorageCapabilityService",
+    "StorageLimitCapability",
+]

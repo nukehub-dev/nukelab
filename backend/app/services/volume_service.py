@@ -109,6 +109,28 @@ def make_toolchain_volume_name(image: str, max_len: int = 240) -> str:
     return base + suffix
 
 
+def parse_size_bytes(value: str) -> int:
+    """Parse a human-readable size string into bytes.
+
+    Interactive launch validation and batch-job plan disk accounting share
+    these byte semantics.
+    """
+    value = value.lower()
+    multipliers = {
+        "b": 1,
+        "k": 1024,
+        "m": 1024**2,
+        "g": 1024**3,
+        "t": 1024**4,
+    }
+
+    for suffix, multiplier in multipliers.items():
+        if value.endswith(suffix):
+            return int(float(value[:-1]) * multiplier)
+
+    return int(value)
+
+
 class VolumeService:
     """Docker volume management with database tracking"""
 
@@ -187,20 +209,50 @@ class VolumeService:
             status="active",
         )
         self.db.add(volume)
-        await self.db.commit()
-        await self.db.refresh(volume)
+        # Apply the declared quota before the row can become visible to batch
+        # admission. Otherwise a job could select an active volume while its
+        # kernel limit was still being installed.
+        await self.db.flush()
 
         # Set XFS project quota if enabled and limit specified
         if max_size_bytes:
-            quota_ok = xfs_quota_service.set_quota(name, max_size_bytes)
+            quota_ok = self._set_volume_quota(name, max_size_bytes)
             if not quota_ok and settings.xfs_quota_enabled:
+                if settings.batch_jobs_require_storage_enforcement:
+                    await self.db.rollback()
+                    await self._discard_uncommitted_volume(container_client, name)
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail={"code": "volume_quota_unavailable"},
+                    )
                 logger.warning(
                     "XFS quota could not be set for volume %s; "
                     "falling back to periodic du-based enforcement",
                     name,
                 )
 
+        await self.db.commit()
+        await self.db.refresh(volume)
         return volume
+
+    @staticmethod
+    def _set_volume_quota(name: str, max_size_bytes: int, *, update: bool = False) -> bool:
+        """Install the volume quota, treating probe/command faults as failure."""
+        try:
+            if update:
+                return xfs_quota_service.update_quota(name, max_size_bytes)
+            return xfs_quota_service.set_quota(name, max_size_bytes)
+        except Exception:
+            logger.exception("XFS quota application failed for volume %s", name)
+            return False
+
+    @staticmethod
+    async def _discard_uncommitted_volume(container_client, name: str) -> None:
+        """Best-effort removal of a runtime volume whose DB row will not commit."""
+        try:
+            await container_client.delete_volume(name)
+        except ContainerDriverError:
+            logger.exception("Failed to remove uncommitted runtime volume %s", name)
 
     async def get_volume(self, volume_id: str) -> Volume | None:
         """Get volume by ID"""
@@ -376,9 +428,20 @@ class VolumeService:
         if visibility is not None:
             volume.visibility = visibility
         if max_size_bytes is not None:
+            quota_ok = self._set_volume_quota(volume.name, max_size_bytes, update=True)
+            if not quota_ok and settings.xfs_quota_enabled:
+                if settings.batch_jobs_require_storage_enforcement:
+                    # Never persist a cap that the kernel does not enforce.
+                    raise HTTPException(
+                        status_code=503,
+                        detail={"code": "volume_quota_unavailable"},
+                    )
+                logger.warning(
+                    "XFS quota could not be updated for volume %s; "
+                    "falling back to periodic du-based enforcement",
+                    volume.name,
+                )
             volume.max_size_bytes = max_size_bytes
-            # Update XFS project quota if enabled
-            xfs_quota_service.update_quota(volume.name, max_size_bytes)
         if status is not None:
             volume.status = status
 
@@ -650,20 +713,7 @@ class VolumeService:
 
     def _parse_memory(self, memory_str: str) -> int:
         """Parse memory string to bytes"""
-        memory_str = memory_str.lower()
-        multipliers = {
-            "b": 1,
-            "k": 1024,
-            "m": 1024**2,
-            "g": 1024**3,
-            "t": 1024**4,
-        }
-
-        for suffix, multiplier in multipliers.items():
-            if memory_str.endswith(suffix):
-                return int(float(memory_str[:-1]) * multiplier)
-
-        return int(memory_str)
+        return parse_size_bytes(memory_str)
 
     def _human_size(self, size_bytes: int) -> str:
         """Convert bytes to human readable string"""

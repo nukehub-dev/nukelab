@@ -42,6 +42,7 @@ from app.services.batch_job_service import BatchJobService, JobError
 from app.services.resource_pool_service import ResourcePoolService
 from app.services.server_launch_service import LaunchReservation, ServerLaunchService
 from app.services.server_launch_validation import normalize_launch_request
+from app.services.storage_capability_service import StorageCapabilityService
 from app.services.user_service import UserService
 from app.services.volume_mutation_service import volume_writer
 from app.services.volume_operation_service import (
@@ -51,6 +52,7 @@ from app.services.volume_operation_service import (
 )
 from app.services.volume_recovery_runtime import VolumeRecoveryRuntime
 from app.services.volume_service import VolumeService
+from app.services.xfs_quota_service import XfsVolumeQuotaProof, xfs_quota_service
 from tests.conftest import test_engine
 
 JOB_IMAGE_ID = "sha256:" + "a" * 64
@@ -975,3 +977,69 @@ async def test_finalize_replay_does_not_release_or_cleanup_twice(committed_race_
         ).all()
         assert len(guards) == 1
         assert guards[0].state == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_volume_cap_change_between_probe_and_lock_invalidates_proof(
+    committed_race_world, monkeypatch
+):
+    """A cap change after the native probe must not be admitted against stale proof."""
+    fixture = committed_race_world
+    volume_id = fixture.volume_ids[0]
+    plan_limit_bytes = 2 * 1024**3
+    monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", True)
+    monkeypatch.setattr(
+        xfs_quota_service,
+        "probe_volume_quota",
+        lambda _name, *, expected_limit_bytes=None: XfsVolumeQuotaProof(
+            enforced=True,
+            reason="enforced",
+            volume_name=str(volume_id),
+            mountpoint="/data",
+            device="/dev/sdb1",
+            project_id=10001,
+            inherits_project=True,
+            hard_limit_bytes=expected_limit_bytes,
+            used_bytes=0,
+        ),
+    )
+
+    async with AsyncSession(test_engine) as preflight:
+        volume = await preflight.get(Volume, volume_id)
+        proof = StorageCapabilityService.probe_selected_volume(
+            volume, plan_limit_bytes=plan_limit_bytes
+        )
+    assert proof.ready is True
+
+    async with AsyncSession(test_engine) as writer, writer.begin():
+        volume = await writer.get(Volume, volume_id, with_for_update=True)
+        volume.max_size_bytes = 1536 * 1024**2
+
+    async with AsyncSession(test_engine) as locked:
+        current = await locked.get(Volume, volume_id, populate_existing=True)
+        assert proof.matches(current, plan_limit_bytes=plan_limit_bytes) is False
+
+
+@pytest.mark.asyncio
+async def test_volume_usage_change_between_probe_and_lock_invalidates_proof(
+    committed_race_world, monkeypatch
+):
+    fixture = committed_race_world
+    volume_id = fixture.volume_ids[0]
+    plan_limit_bytes = 2 * 1024**3
+    monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", False)
+
+    async with AsyncSession(test_engine) as preflight:
+        volume = await preflight.get(Volume, volume_id)
+        proof = StorageCapabilityService.probe_selected_volume(
+            volume, plan_limit_bytes=plan_limit_bytes
+        )
+    assert proof.ready is True
+
+    async with AsyncSession(test_engine) as writer, writer.begin():
+        volume = await writer.get(Volume, volume_id, with_for_update=True)
+        volume.size_bytes = 1536 * 1024**2
+
+    async with AsyncSession(test_engine) as locked:
+        current = await locked.get(Volume, volume_id, populate_existing=True)
+        assert proof.matches(current, plan_limit_bytes=plan_limit_bytes) is False

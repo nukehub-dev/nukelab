@@ -20,6 +20,7 @@ Setup on host (replace /data/docker with your Docker data-root):
 
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -31,6 +32,10 @@ logger = get_logger(__name__)
 
 _DEFAULT_STORAGE_PATH = "/var/lib/docker/volumes"
 
+# XFS_XFLAG_PROJINHERIT: children created under the volume root inherit its
+# project ID and therefore its project quota.
+_XFS_PROJINHERIT_FLAG = 0x200
+
 
 @dataclass(frozen=True, slots=True)
 class XfsQuotaProbe:
@@ -39,6 +44,35 @@ class XfsQuotaProbe:
     available: bool
     reason: str
     path: str
+
+
+@dataclass(frozen=True, slots=True)
+class XfsVolumeQuotaProof:
+    """Read-only proof for one named volume's project quota.
+
+    ``enforced`` is true only after the exact volume path is shown to have the
+    deterministic project assignment, the project-inherit flag, and a positive
+    hard byte limit tied to that same project on the expected XFS mount.
+    """
+
+    enforced: bool
+    reason: str
+    volume_name: str
+    volume_path: str | None = None
+    mountpoint: str | None = None
+    device: str | None = None
+    project_id: int | None = None
+    inherits_project: bool = False
+    hard_limit_bytes: int | None = None
+    used_bytes: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _MountRecord:
+    mountpoint: str
+    device: str
+    fs_type: str
+    options: frozenset[str]
 
 
 class XfsQuotaService:
@@ -176,6 +210,295 @@ class XfsQuotaService:
         except (OSError, subprocess.SubprocessError):
             return False
         return result.returncode == 0
+
+    def probe_volume_quota(
+        self, volume_name: str, *, expected_limit_bytes: int | None = None
+    ) -> XfsVolumeQuotaProof:
+        """Prove the exact volume path is governed by its own project hard limit.
+
+        This is a read-only check. It verifies all of the links that make a
+        declared cap real for the container mount at ``/work``:
+
+        - the volume path exists on XFS with ``prjquota``/``pquota`` enabled;
+        - the path is on the same backing filesystem as the configured storage
+          path, when one is configured;
+        - the deterministic project ID is assigned to the path and the
+          project-inherit flag is set so new files count against it;
+        - the project quota report has a positive hard byte limit, matching the
+          declared volume cap when one is supplied.
+
+        A failed proof never mutates XFS state. Callers that require kernel
+        enforcement must refuse to start work without ``enforced=True``.
+        """
+        project_id = self._project_id(volume_name)
+        if not self.enabled:
+            return XfsVolumeQuotaProof(
+                False, "xfs_quota_disabled", volume_name, project_id=project_id
+            )
+
+        volume_path = self._get_volume_path(volume_name)
+        if not volume_path or not os.path.isdir(volume_path):
+            return XfsVolumeQuotaProof(
+                False,
+                "volume_path_unavailable",
+                volume_name,
+                volume_path=volume_path,
+                project_id=project_id,
+            )
+
+        if shutil.which("xfs_quota") is None:
+            return XfsVolumeQuotaProof(
+                False,
+                "xfs_quota_missing",
+                volume_name,
+                volume_path=volume_path,
+                project_id=project_id,
+            )
+        if shutil.which("xfs_io") is None:
+            return XfsVolumeQuotaProof(
+                False,
+                "xfs_io_missing",
+                volume_name,
+                volume_path=volume_path,
+                project_id=project_id,
+            )
+        if not self._is_xfs(volume_path):
+            return XfsVolumeQuotaProof(
+                False,
+                "storage_not_xfs",
+                volume_name,
+                volume_path=volume_path,
+                project_id=project_id,
+            )
+
+        mount = _mount_record(volume_path)
+        if mount is None or mount.fs_type != "xfs":
+            return XfsVolumeQuotaProof(
+                False,
+                "storage_not_xfs",
+                volume_name,
+                volume_path=volume_path,
+                project_id=project_id,
+            )
+
+        expected_mount = self._expected_mount_record()
+        if expected_mount is None:
+            return XfsVolumeQuotaProof(
+                False,
+                "storage_path_unavailable",
+                volume_name,
+                volume_path=volume_path,
+                mountpoint=mount.mountpoint,
+                device=mount.device,
+                project_id=project_id,
+            )
+        if mount.device != expected_mount.device:
+            # The selected volume is not on the operator's expected backing
+            # filesystem, so a quota observed there proves the wrong target.
+            return XfsVolumeQuotaProof(
+                False,
+                "storage_backing_mismatch",
+                volume_name,
+                volume_path=volume_path,
+                mountpoint=mount.mountpoint,
+                device=mount.device,
+                project_id=project_id,
+            )
+        if not {"prjquota", "pquota"} & expected_mount.options:
+            return XfsVolumeQuotaProof(
+                False,
+                "project_quota_not_enabled",
+                volume_name,
+                volume_path=volume_path,
+                mountpoint=mount.mountpoint,
+                device=mount.device,
+                project_id=project_id,
+            )
+        if not _has_effective_cap_sys_admin():
+            return XfsVolumeQuotaProof(
+                False,
+                "cap_sys_admin_missing",
+                volume_name,
+                volume_path=volume_path,
+                mountpoint=mount.mountpoint,
+                device=mount.device,
+                project_id=project_id,
+            )
+        if not self._xfs_quota_can_query(mount.mountpoint):
+            return XfsVolumeQuotaProof(
+                False,
+                "xfs_quota_unusable",
+                volume_name,
+                volume_path=volume_path,
+                mountpoint=mount.mountpoint,
+                device=mount.device,
+                project_id=project_id,
+            )
+        if not self._project_entry_matches(project_id, volume_path):
+            return XfsVolumeQuotaProof(
+                False,
+                "project_assignment_mismatch",
+                volume_name,
+                volume_path=volume_path,
+                mountpoint=mount.mountpoint,
+                device=mount.device,
+                project_id=project_id,
+            )
+
+        identity = self._read_project_identity(volume_path)
+        if identity is None:
+            return XfsVolumeQuotaProof(
+                False,
+                "project_assignment_unreadable",
+                volume_name,
+                volume_path=volume_path,
+                mountpoint=mount.mountpoint,
+                device=mount.device,
+                project_id=project_id,
+            )
+        observed_project_id, inherits_project = identity
+        if observed_project_id != project_id:
+            return XfsVolumeQuotaProof(
+                False,
+                "project_assignment_mismatch",
+                volume_name,
+                volume_path=volume_path,
+                mountpoint=mount.mountpoint,
+                device=mount.device,
+                project_id=project_id,
+                inherits_project=inherits_project,
+            )
+        if not inherits_project:
+            return XfsVolumeQuotaProof(
+                False,
+                "project_inheritance_missing",
+                volume_name,
+                volume_path=volume_path,
+                mountpoint=mount.mountpoint,
+                device=mount.device,
+                project_id=project_id,
+            )
+
+        usage = self._read_project_quota(project_id, mount.mountpoint)
+        if usage is None:
+            return XfsVolumeQuotaProof(
+                False,
+                "quota_report_unavailable",
+                volume_name,
+                volume_path=volume_path,
+                mountpoint=mount.mountpoint,
+                device=mount.device,
+                project_id=project_id,
+                inherits_project=True,
+            )
+        used_bytes, hard_limit_bytes = usage
+        if hard_limit_bytes <= 0:
+            return XfsVolumeQuotaProof(
+                False,
+                "quota_hard_limit_missing",
+                volume_name,
+                volume_path=volume_path,
+                mountpoint=mount.mountpoint,
+                device=mount.device,
+                project_id=project_id,
+                inherits_project=True,
+                hard_limit_bytes=hard_limit_bytes,
+                used_bytes=used_bytes,
+            )
+        if expected_limit_bytes is not None and hard_limit_bytes != expected_limit_bytes:
+            return XfsVolumeQuotaProof(
+                False,
+                "quota_limit_mismatch",
+                volume_name,
+                volume_path=volume_path,
+                mountpoint=mount.mountpoint,
+                device=mount.device,
+                project_id=project_id,
+                inherits_project=True,
+                hard_limit_bytes=hard_limit_bytes,
+                used_bytes=used_bytes,
+            )
+
+        return XfsVolumeQuotaProof(
+            True,
+            "enforced",
+            volume_name,
+            volume_path=volume_path,
+            mountpoint=mount.mountpoint,
+            device=mount.device,
+            project_id=project_id,
+            inherits_project=True,
+            hard_limit_bytes=hard_limit_bytes,
+            used_bytes=used_bytes,
+        )
+
+    def _expected_mount_record(self) -> _MountRecord | None:
+        """Resolve the operator's expected backing filesystem, if configured."""
+        configured = settings.volume_storage_path
+        if not configured:
+            return None
+        if not os.path.isdir(configured):
+            return None
+        return _mount_record(configured)
+
+    def _project_entry_matches(self, project_id: int, volume_path: str) -> bool:
+        """Return whether the custom projects file maps the ID to this path."""
+        expected = f"{project_id}:{volume_path}"
+        try:
+            with open(self.projects_file, encoding="utf-8") as projects:
+                return any(line.strip() == expected for line in projects)
+        except OSError:
+            return False
+
+    @staticmethod
+    def _read_project_identity(volume_path: str) -> tuple[int, bool] | None:
+        """Read the directory's project ID and inherit flag with xfs_io."""
+        try:
+            result = subprocess.run(
+                ["xfs_io", "-c", "stat", volume_path],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            return None
+        project_match = re.search(r"fsxattr\.projid\s*=\s*(\d+)", result.stdout)
+        flags_match = re.search(r"fsxattr\.xflags\s*=\s*(0x[0-9a-fA-F]+|\d+)", result.stdout)
+        if project_match is None or flags_match is None:
+            return None
+        try:
+            project_id = int(project_match.group(1))
+            xflags = int(flags_match.group(1), 0)
+        except ValueError:
+            return None
+        return project_id, bool(xflags & _XFS_PROJINHERIT_FLAG)
+
+    def _read_project_quota(self, project_id: int, mountpoint: str) -> tuple[int, int] | None:
+        """Return (used bytes, hard limit bytes) for one project, read-only."""
+        try:
+            result = self._run_xfs_quota(
+                f"report -p -b -N -L {project_id} -U {project_id}",
+                mountpoint=mountpoint,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            return None
+        for line in result.stdout.splitlines():
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            raw_id = parts[0].lstrip("#")
+            if raw_id.isdigit() and int(raw_id) != project_id:
+                continue
+            used = _parse_quota_value(parts[1])
+            hard = _parse_quota_value(parts[3])
+            if used is None or hard is None:
+                continue
+            return used, hard
+        return None
 
     def _get_volume_path(self, volume_name: str) -> str | None:
         """Resolve the host filesystem path for a named volume."""
@@ -443,6 +766,31 @@ def _existing_ancestor(path: str) -> str | None:
             return None
         current = parent
     return current
+
+
+def _mount_record(path: str) -> _MountRecord | None:
+    """Return the containing mount's device, type and options (read-only)."""
+    try:
+        target = os.path.realpath(path)
+        record: _MountRecord | None = None
+        with open("/proc/self/mounts", encoding="utf-8") as mounts:
+            for line in mounts:
+                fields = line.split()
+                if len(fields) < 4:
+                    continue
+                mountpoint = os.path.realpath(_unescape_mount(fields[1]))
+                if target != mountpoint and not target.startswith(mountpoint.rstrip("/") + "/"):
+                    continue
+                if record is None or len(mountpoint) >= len(record.mountpoint):
+                    record = _MountRecord(
+                        mountpoint=mountpoint,
+                        device=fields[0],
+                        fs_type=fields[2],
+                        options=frozenset(fields[3].split(",")),
+                    )
+        return record
+    except OSError:
+        return None
 
 
 def _unescape_mount(value: str) -> str:
