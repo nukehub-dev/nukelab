@@ -3,17 +3,36 @@
 
 """Tests for PlanService business logic."""
 
+import asyncio
 import uuid as uuid_mod
+from types import SimpleNamespace
 
 import pytest
+import pytest_asyncio
 from fastapi import HTTPException
-from sqlalchemy import and_, select
+from sqlalchemy import and_, delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.environment_revision import EnvironmentRevision
+from app.models.environment_template import EnvironmentTemplate
 from app.models.plan_access import UserPlanAccess, WorkspacePlanAccess
+from app.models.resource_quota import ResourceQuota
 from app.models.server import Server
 from app.models.server_plan import ServerPlan
+from app.models.server_queue import ServerQueue
 from app.models.shared_workspace import SharedWorkspace, WorkspaceMember
+from app.models.user import User
+from app.models.volume import Volume
+from app.models.volume_operation import VolumeOperation
+from app.schemas.server_queue import QueuedServerResponse
 from app.services.plan_service import PlanService
+from app.services.server_launch_service import (
+    LaunchError,
+    LaunchReservation,
+    ServerLaunchService,
+)
+from app.services.server_launch_validation import normalize_launch_request
+from tests.conftest import test_engine
 
 
 class TestPlanServiceGetById:
@@ -766,3 +785,333 @@ class TestPlanServiceWorkspaceAccess:
         workspaces = await service.list_plan_workspaces(str(plan.id))
         assert len(workspaces) == 1
         assert workspaces[0]["workspace_name"] == "WS"
+
+
+# ── Plan availability and server reservation concurrency ───────────────────
+
+IMAGE_ID = "sha256:" + "a" * 64
+
+
+@pytest_asyncio.fixture
+async def committed_plan_launch_world():
+    """Committed plans/environment/owner for independent reservation sessions."""
+    marker = uuid_mod.uuid4().hex
+    owner_id, plan_id, fallback_id, environment_id, revision_id = (
+        uuid_mod.uuid4(),
+        uuid_mod.uuid4(),
+        uuid_mod.uuid4(),
+        uuid_mod.uuid4(),
+        uuid_mod.uuid4(),
+    )
+    async with AsyncSession(test_engine) as db, db.begin():
+        db.add(
+            User(
+                id=owner_id,
+                username=f"plan_{marker}",
+                email=f"{marker}@example.test",
+                role="user",
+                is_active=True,
+                nuke_balance=100,
+            )
+        )
+        db.add(
+            ServerPlan(
+                id=plan_id,
+                name=f"concurrent-plan-{marker}",
+                slug=f"concurrent-plan-{marker}",
+                cpu_limit=1.0,
+                memory_limit="1g",
+                disk_limit="2g",
+                gpu_limit=0,
+                cost_per_hour=0,
+                max_servers_per_user=5,
+                allow_servers=True,
+                allow_batch_jobs=True,
+                is_active=True,
+                is_public=True,
+                visible_to_roles=["user"],
+            )
+        )
+        db.add(
+            ServerPlan(
+                id=fallback_id,
+                name=f"concurrent-fallback-{marker}",
+                slug=f"concurrent-fallback-{marker}",
+                cpu_limit=1.0,
+                memory_limit="1g",
+                disk_limit="2g",
+                gpu_limit=0,
+                cost_per_hour=0,
+                max_servers_per_user=5,
+                allow_servers=True,
+                allow_batch_jobs=True,
+                is_active=True,
+                is_public=True,
+                visible_to_roles=["user"],
+            )
+        )
+        db.add(
+            EnvironmentTemplate(
+                id=environment_id,
+                name=f"concurrent-env-{marker}",
+                slug=f"concurrent-env-{marker}",
+                image="approved:latest",
+                is_active=True,
+                is_public=True,
+            )
+        )
+        await db.flush()
+        db.add(
+            EnvironmentRevision(
+                id=revision_id,
+                template_id=environment_id,
+                fingerprint=uuid_mod.uuid4().hex * 2,
+                template_fingerprint=uuid_mod.uuid4().hex * 2,
+                configuration={},
+                runtime_identity={
+                    "requested_reference": "approved:latest",
+                    "local_id": IMAGE_ID,
+                    "repository_digests": [],
+                    "os": "linux",
+                    "architecture": "amd64",
+                    "registry_verified": False,
+                },
+            )
+        )
+        db.add(
+            ResourceQuota(
+                user_id=owner_id,
+                max_cpu_total=8,
+                max_memory_total="16g",
+                max_disk_total="100g",
+                max_servers_total=5,
+                max_gpu_total=0,
+            )
+        )
+    world = SimpleNamespace(
+        owner_id=owner_id,
+        username=f"plan_{marker}",
+        plan_id=plan_id,
+        fallback_id=fallback_id,
+        environment_id=environment_id,
+        revision_id=revision_id,
+    )
+    try:
+        yield world
+    finally:
+        async with AsyncSession(test_engine) as cleanup, cleanup.begin():
+            await cleanup.execute(delete(ServerQueue).where(ServerQueue.user_id == owner_id))
+            await cleanup.execute(
+                delete(VolumeOperation).where(VolumeOperation.owner_id == owner_id)
+            )
+            await cleanup.execute(delete(Server).where(Server.user_id == owner_id))
+            await cleanup.execute(delete(Volume).where(Volume.owner_id == owner_id))
+            await cleanup.execute(delete(ResourceQuota).where(ResourceQuota.user_id == owner_id))
+            await cleanup.execute(
+                delete(EnvironmentRevision).where(
+                    EnvironmentRevision.template_id == world.environment_id
+                )
+            )
+            await cleanup.execute(
+                delete(EnvironmentTemplate).where(EnvironmentTemplate.id == world.environment_id)
+            )
+            for plan_id in (world.plan_id, world.fallback_id):
+                await cleanup.execute(delete(ServerPlan).where(ServerPlan.id == plan_id))
+            await cleanup.execute(delete(User).where(User.id == owner_id))
+
+
+def launch_request(world, *, name="concurrent-launch"):
+    return normalize_launch_request(
+        {
+            "name": name,
+            "plan_id": str(world.plan_id),
+            "environment_id": str(world.environment_id),
+            "volume_mounts": [
+                {
+                    "volume_id": "",
+                    "mount_path": f"/home/{world.username}",
+                    "mode": "read_write",
+                    "max_size_bytes": 1024**3,
+                }
+            ],
+        },
+        username=world.username,
+    )
+
+
+async def run_reservation(world, request, holder, *, queue_id=None):
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        holder["session"] = db
+        try:
+            return await ServerLaunchService(db, SimpleNamespace()).reserve(
+                world.owner_id,
+                request,
+                world.revision_id,
+                queue_id=queue_id,
+            )
+        except LaunchError as exc:
+            return exc
+
+
+async def run_disable(world, holder):
+    async with AsyncSession(test_engine) as db:
+        holder["session"] = db
+        try:
+            await PlanService(db).update_plan(str(world.plan_id), allow_servers=False)
+            return "disabled"
+        except HTTPException as exc:
+            return exc
+
+
+class TestPlanAvailabilityConcurrency:
+    @pytest.mark.asyncio
+    async def test_disable_waits_and_wins_against_reservation(
+        self, committed_plan_launch_world, monkeypatch
+    ):
+        import app.services.server_launch_service as launch_module
+
+        world = committed_plan_launch_world
+        request = launch_request(world)
+        disable_db: dict[str, AsyncSession] = {}
+        reserve_db: dict[str, AsyncSession] = {}
+        disable_commit_ready = asyncio.Event()
+        reserve_at_lock = asyncio.Event()
+        real_acquire = launch_module.acquire_admission_lock
+        real_commit = AsyncSession.commit
+
+        async def acquire(db):
+            if db is reserve_db.get("session"):
+                reserve_at_lock.set()
+            await real_acquire(db)
+
+        async def commit(session):
+            if session is disable_db.get("session"):
+                disable_commit_ready.set()
+                await asyncio.wait_for(reserve_at_lock.wait(), timeout=5)
+            await real_commit(session)
+
+        monkeypatch.setattr(launch_module, "acquire_admission_lock", acquire)
+        monkeypatch.setattr(AsyncSession, "commit", commit)
+
+        disable_task = asyncio.create_task(run_disable(world, disable_db))
+        await asyncio.wait_for(disable_commit_ready.wait(), timeout=5)
+        reserve_task = asyncio.create_task(run_reservation(world, request, reserve_db))
+        try:
+            disabled, reservation = await asyncio.wait_for(
+                asyncio.gather(disable_task, reserve_task), timeout=10
+            )
+        finally:
+            disable_db.clear()
+            reserve_db.clear()
+
+        assert disabled == "disabled"
+        assert isinstance(reservation, LaunchError)
+        assert reservation.code == "configuration_changed"
+
+        async with AsyncSession(test_engine) as verify:
+            plan = await verify.get(ServerPlan, world.plan_id, populate_existing=True)
+            fallback = await verify.get(ServerPlan, world.fallback_id, populate_existing=True)
+            servers = (
+                await verify.scalars(select(Server).where(Server.user_id == world.owner_id))
+            ).all()
+        assert plan.allow_servers is False
+        assert plan.allow_batch_jobs is True
+        assert servers == []
+        # The last-usable-plan guard and the untouched catalog entry survive.
+        assert fallback.is_active is True
+        assert fallback.is_public is True
+        assert fallback.allow_servers is True
+        assert fallback.allow_batch_jobs is True
+
+    @pytest.mark.asyncio
+    async def test_reservation_wins_and_disable_is_refused(
+        self, committed_plan_launch_world, monkeypatch
+    ):
+        import app.services.plan_service as plan_module
+
+        world = committed_plan_launch_world
+        request = launch_request(world)
+        disable_db: dict[str, AsyncSession] = {}
+        reserve_db: dict[str, AsyncSession] = {}
+        reservation_in_lock = asyncio.Event()
+        release_reservation = asyncio.Event()
+        disable_at_lock = asyncio.Event()
+        real_policy = ServerLaunchService._policy
+        real_acquire = plan_module.acquire_admission_lock
+
+        async def policy(self, owner_id, request):
+            if self.db is reserve_db.get("session") and not reservation_in_lock.is_set():
+                reservation_in_lock.set()
+                await asyncio.wait_for(release_reservation.wait(), timeout=5)
+            return await real_policy(self, owner_id, request)
+
+        async def acquire(db):
+            if db is disable_db.get("session"):
+                disable_at_lock.set()
+            await real_acquire(db)
+
+        monkeypatch.setattr(ServerLaunchService, "_policy", policy)
+        monkeypatch.setattr(plan_module, "acquire_admission_lock", acquire)
+
+        reserve_task = asyncio.create_task(run_reservation(world, request, reserve_db))
+        await asyncio.wait_for(reservation_in_lock.wait(), timeout=5)
+        disable_task = asyncio.create_task(run_disable(world, disable_db))
+        await asyncio.wait_for(disable_at_lock.wait(), timeout=5)
+        release_reservation.set()
+        try:
+            reservation, refused = await asyncio.wait_for(
+                asyncio.gather(reserve_task, disable_task), timeout=10
+            )
+        finally:
+            disable_db.clear()
+            reserve_db.clear()
+
+        assert isinstance(reservation, LaunchReservation)
+        assert isinstance(refused, HTTPException)
+        assert refused.status_code == 409
+        assert "servers use this plan" in str(refused.detail)
+
+        async with AsyncSession(test_engine) as verify:
+            plan = await verify.get(ServerPlan, world.plan_id, populate_existing=True)
+            fallback = await verify.get(ServerPlan, world.fallback_id, populate_existing=True)
+            servers = (
+                await verify.scalars(select(Server).where(Server.user_id == world.owner_id))
+            ).all()
+        assert plan.allow_servers is True
+        assert plan.allow_batch_jobs is True
+        assert len(servers) == 1
+        assert servers[0].plan_id == world.plan_id
+        assert servers[0].status == "starting"
+        assert fallback.allow_servers is True
+        assert fallback.allow_batch_jobs is True
+
+    @pytest.mark.asyncio
+    async def test_queued_launch_rechecks_disabled_plan_under_admission(
+        self, committed_plan_launch_world, monkeypatch
+    ):
+        from app.config import settings
+
+        world = committed_plan_launch_world
+        request = launch_request(world)
+        monkeypatch.setattr(settings, "resource_pool_cpu", 0.1)
+
+        queued_holder: dict[str, AsyncSession] = {}
+        queued = await run_reservation(world, request, queued_holder)
+        assert isinstance(queued, QueuedServerResponse)
+        queued_holder.clear()
+
+        assert await run_disable(world, {}) == "disabled"
+
+        dispatch_holder: dict[str, AsyncSession] = {}
+        refused = await run_reservation(world, request, dispatch_holder, queue_id=queued.queue_id)
+        dispatch_holder.clear()
+        assert isinstance(refused, LaunchError)
+        assert refused.code == "configuration_changed"
+
+        async with AsyncSession(test_engine) as verify:
+            servers = (
+                await verify.scalars(select(Server).where(Server.user_id == world.owner_id))
+            ).all()
+            queue = await verify.get(ServerQueue, queued.queue_id, populate_existing=True)
+        assert servers == []
+        assert queue.status == "pending"

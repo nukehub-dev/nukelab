@@ -3,20 +3,25 @@
 
 """Batch job submission, idempotency, limits, listing and log contracts."""
 
+import asyncio
 import json
 import uuid
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import pytest_asyncio
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import select
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.core.time_utils import utc_now
 from app.db.base import Base
 from app.models.batch_job import BatchJob, BatchJobLog
+from app.models.credit_hold import CreditHold
 from app.models.environment_revision import EnvironmentRevision
 from app.models.environment_template import EnvironmentTemplate
 from app.models.server_plan import ServerPlan
@@ -24,6 +29,8 @@ from app.models.user import User
 from app.models.volume import Volume
 from app.schemas.batch_job import BatchJobSubmitRequest
 from app.services.batch_job_service import BatchJobService, JobError
+from app.services.credit_hold_service import HELD
+from tests.conftest import test_engine
 
 IMAGE_REFERENCE = "registry.example.test/pilot@sha256:" + "b" * 64
 
@@ -875,8 +882,6 @@ async def test_log_states_pending_available_truncated_expired_and_unavailable(
 
 
 def test_model_registration_and_migration_head():
-    from app.models.credit_hold import CreditHold
-
     assert BatchJob.__tablename__ == "batch_jobs"
     assert BatchJobLog.__tablename__ == "batch_job_logs"
     assert CreditHold.__tablename__ == "credit_holds"
@@ -891,3 +896,232 @@ def test_model_registration_and_migration_head():
     assert script.get_heads() == ["a3b8c1d4e5f6"]
     assert script.get_revision("a3b8c1d4e5f6").down_revision == "f1a2b3c4d5e6"
     assert script.get_revision("f1a2b3c4d5e6").down_revision == "e2c7a9f4d6b1"
+
+
+# ── Submission concurrency ─────────────────────────────────────────────────
+
+
+@pytest_asyncio.fixture
+async def committed_submission_world():
+    """Committed inputs visible to independent submission sessions."""
+    marker = uuid.uuid4().hex
+    owner_id = uuid.uuid4()
+    async with AsyncSession(test_engine, expire_on_commit=False) as seed, seed.begin():
+        owner = User(
+            id=owner_id,
+            username=f"submit_{marker}",
+            email=f"{marker}@example.test",
+            role="user",
+            is_active=True,
+            nuke_balance=100,
+        )
+        seed.add(owner)
+        await seed.flush()
+        template, revision = await make_environment(seed)
+        zero_plan = await make_plan(seed, cost_per_hour=0)
+        paid_plan = await make_plan(seed, cost_per_hour=5)
+        volume = await make_volume(seed, owner)
+    world = SimpleNamespace(
+        owner_id=owner_id,
+        template_id=template.id,
+        revision_id=revision.id,
+        zero_plan_id=zero_plan.id,
+        paid_plan_id=paid_plan.id,
+        volume_id=volume.id,
+    )
+    try:
+        yield world
+    finally:
+        async with AsyncSession(test_engine) as cleanup, cleanup.begin():
+            await cleanup.execute(delete(CreditHold).where(CreditHold.user_id == owner_id))
+            await cleanup.execute(delete(BatchJob).where(BatchJob.user_id == owner_id))
+            await cleanup.execute(delete(Volume).where(Volume.owner_id == owner_id))
+            await cleanup.execute(
+                delete(EnvironmentRevision).where(
+                    EnvironmentRevision.template_id == world.template_id
+                )
+            )
+            await cleanup.execute(
+                delete(EnvironmentTemplate).where(EnvironmentTemplate.id == world.template_id)
+            )
+            for plan_id in (world.zero_plan_id, world.paid_plan_id):
+                await cleanup.execute(delete(ServerPlan).where(ServerPlan.id == plan_id))
+            await cleanup.execute(delete(User).where(User.id == owner_id))
+
+
+def world_submit_request(world, plan_id, *, name):
+    return BatchJobSubmitRequest(
+        name=name,
+        revision_id=world.revision_id,
+        plan_id=plan_id,
+        volume_id=world.volume_id,
+        argv=["python", "-c", "print('ok')"],
+        max_runtime_seconds=600,
+    )
+
+
+async def run_two_locked_submissions(monkeypatch, world, first, second):
+    """Start two distinct-session submissions and force which one commits first.
+
+    The first submission pauses immediately before commit while still holding the
+    admission lock. The second then performs its idempotency lookup against the
+    uncommitted state and blocks on the same lock. Releasing the first gives a
+    deterministic commit order without mocking the service transaction boundary.
+    """
+    import app.services.batch_job_service as batch_job_module
+
+    first_db: dict[str, AsyncSession] = {}
+    second_db: dict[str, AsyncSession] = {}
+    first_commit_ready = asyncio.Event()
+    second_waiting = asyncio.Event()
+    real_acquire = batch_job_module.acquire_admission_lock
+    real_commit = AsyncSession.commit
+
+    async def acquire(db):
+        if db is second_db.get("session"):
+            second_waiting.set()
+        await real_acquire(db)
+
+    async def commit(session):
+        if session is first_db.get("session") and not first_commit_ready.is_set():
+            first_commit_ready.set()
+            await asyncio.wait_for(second_waiting.wait(), timeout=5)
+        await real_commit(session)
+
+    monkeypatch.setattr(batch_job_module, "acquire_admission_lock", acquire)
+    monkeypatch.setattr(AsyncSession, "commit", commit)
+
+    async def run(spec, holder):
+        async with AsyncSession(test_engine, expire_on_commit=False) as db:
+            holder["session"] = db
+            owner = await db.get(User, world.owner_id)
+            try:
+                return await BatchJobService(db).submit(owner, spec["key"], spec["request"])
+            except JobError as exc:
+                return exc
+
+    first_task = asyncio.create_task(run(first, first_db))
+    await asyncio.wait_for(first_commit_ready.wait(), timeout=5)
+    second_task = asyncio.create_task(run(second, second_db))
+    try:
+        return await asyncio.wait_for(
+            asyncio.gather(first_task, second_task),
+            timeout=10,
+        )
+    finally:
+        first_db.clear()
+        second_db.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("winner", ["zero_cost", "paid"])
+async def test_last_queue_slot_serializes_paid_and_zero_cost_submissions(
+    committed_submission_world, monkeypatch, winner
+):
+    world = committed_submission_world
+    monkeypatch.setattr(settings, "batch_jobs_submission_enabled", True)
+    monkeypatch.setattr(settings, "batch_jobs_max_queued_per_owner", 1)
+    monkeypatch.setattr(settings, "batch_jobs_max_active_per_owner", 5)
+    monkeypatch.setattr(settings, "batch_jobs_allow_paid_plans", True)
+    monkeypatch.setattr(settings, "credits_enabled", True)
+    monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", False)
+
+    zero_cost = {
+        "key": "zero-cost-slot",
+        "request": world_submit_request(world, world.zero_plan_id, name="Zero-cost last slot"),
+    }
+    paid = {
+        "key": "paid-slot",
+        "request": world_submit_request(world, world.paid_plan_id, name="Paid last slot"),
+    }
+    first, second = (zero_cost, paid) if winner == "zero_cost" else (paid, zero_cost)
+
+    accepted, refused = await run_two_locked_submissions(monkeypatch, world, first, second)
+
+    assert accepted.state == "queued"
+    assert isinstance(refused, JobError)
+    assert refused.code == "job_limit_reached"
+    assert refused.status_code == 429
+
+    async with AsyncSession(test_engine) as verify:
+        jobs = (
+            await verify.scalars(select(BatchJob).where(BatchJob.user_id == world.owner_id))
+        ).all()
+        holds = (
+            await verify.scalars(select(CreditHold).where(CreditHold.user_id == world.owner_id))
+        ).all()
+        balance = await verify.scalar(select(User.nuke_balance).where(User.id == world.owner_id))
+
+    assert len(jobs) == 1
+    assert jobs[0].id == accepted.id
+    assert all(hold.job_id == jobs[0].id for hold in holds)
+    expected_held = accepted.billing.authorized if winner == "paid" else 0
+    assert sum(int(hold.amount) for hold in holds) == expected_held
+    if winner == "paid":
+        assert jobs[0].billing_mode == "paid"
+        assert jobs[0].billing_state == HELD
+        assert len(holds) == 1
+        assert holds[0].state == HELD
+    else:
+        assert jobs[0].billing_mode == "zero_cost"
+        assert holds == []
+    assert int(balance) == 100
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plan_kind", ["zero_cost", "paid"])
+async def test_same_key_replay_returns_accepted_job_at_full_queue(
+    committed_submission_world, monkeypatch, plan_kind
+):
+    world = committed_submission_world
+    monkeypatch.setattr(settings, "batch_jobs_submission_enabled", True)
+    monkeypatch.setattr(settings, "batch_jobs_max_queued_per_owner", 1)
+    monkeypatch.setattr(settings, "batch_jobs_max_active_per_owner", 5)
+    monkeypatch.setattr(settings, "batch_jobs_allow_paid_plans", True)
+    monkeypatch.setattr(settings, "credits_enabled", True)
+    monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", False)
+
+    plan_id = world.zero_plan_id if plan_kind == "zero_cost" else world.paid_plan_id
+    spec = {
+        "key": "same-key-at-limit",
+        "request": world_submit_request(world, plan_id, name="Replay at limit"),
+    }
+
+    original, replay = await run_two_locked_submissions(monkeypatch, world, spec, spec)
+
+    assert original.replayed is False
+    assert replay.replayed is True
+    assert replay.id == original.id
+
+    # A distinct key cannot claim a second slot after the replay.
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        owner = await db.get(User, world.owner_id)
+        try:
+            await BatchJobService(db).submit(
+                owner,
+                "distinct-key-at-limit",
+                world_submit_request(world, plan_id, name="Distinct at limit"),
+            )
+        except JobError as exc:
+            assert exc.code == "job_limit_reached"
+            assert exc.status_code == 429
+        else:  # pragma: no cover - guards the assertion above
+            raise AssertionError("distinct submission claimed a full queue slot")
+
+    async with AsyncSession(test_engine) as verify:
+        jobs = (
+            await verify.scalars(select(BatchJob).where(BatchJob.user_id == world.owner_id))
+        ).all()
+        holds = (
+            await verify.scalars(select(CreditHold).where(CreditHold.user_id == world.owner_id))
+        ).all()
+
+    assert len(jobs) == 1
+    assert jobs[0].id == original.id
+    if plan_kind == "paid":
+        assert jobs[0].billing_state == HELD
+        assert len(holds) == 1
+        assert holds[0].state == HELD
+        assert holds[0].amount == original.billing.authorized
+    else:
+        assert holds == []

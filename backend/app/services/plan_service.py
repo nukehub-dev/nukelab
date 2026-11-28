@@ -19,6 +19,7 @@ from app.core.roles import get_role_permissions
 from app.models.plan_access import UserPlanAccess, WorkspacePlanAccess
 from app.models.server_plan import ServerPlan
 from app.models.shared_workspace import WorkspaceMember
+from app.services.admission_service import acquire_admission_lock
 
 
 class PlanService:
@@ -223,12 +224,31 @@ class PlanService:
     async def _has_other_user_usable_plan(self, plan_id: str | uuid.UUID) -> bool:
         """Return True when another active plan is public or visible to users."""
         result = await self.db.execute(
-            select(ServerPlan).where(
+            select(ServerPlan)
+            .where(
                 ServerPlan.is_active.is_(True),
                 ServerPlan.id != self._as_uuid(plan_id),
             )
+            .execution_options(populate_existing=True)
         )
         return any(self._is_user_usable(plan) for plan in result.scalars().all())
+
+    async def _locked_plan(self, plan_id: str | uuid.UUID) -> ServerPlan | None:
+        """Read one plan fresh under the shared admission lock.
+
+        Availability changes and server reservations share the admission lock.
+        The fresh plan and server reads under it decide whether a disable or a
+        reservation wins; never rely on a plan read from before the lock.
+        """
+        if not self.db.in_transaction():
+            await self.db.begin()
+        await acquire_admission_lock(self.db)
+        plan_uuid = self._as_uuid(plan_id)
+        return await self.db.scalar(
+            select(ServerPlan)
+            .where(ServerPlan.id == plan_uuid)
+            .execution_options(populate_existing=True)
+        )
 
     async def _ensure_plan_remains_usable(
         self,
@@ -279,9 +299,9 @@ class PlanService:
             )
 
     async def update_plan(self, plan_id: str, **updates) -> ServerPlan:
-        """Update server plan"""
+        """Update a plan; availability changes serialize with server reservation."""
 
-        plan = await self.get_by_id(plan_id)
+        plan = await self._locked_plan(plan_id)
         if not plan:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan not found")
 
@@ -343,8 +363,8 @@ class PlanService:
         return await self.update_plan(plan_id, is_active=True)
 
     async def delete_plan(self, plan_id: str) -> None:
-        """Permanently delete plan"""
-        plan = await self.get_by_id(plan_id)
+        """Permanently delete a plan; serialize with server reservation."""
+        plan = await self._locked_plan(plan_id)
         if not plan:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan not found")
 

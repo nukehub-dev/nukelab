@@ -422,7 +422,6 @@ class BatchJobService:
         revision = await self._require_revision(user, request.revision_id)
         plan = await self._require_plan(user, request.plan_id)
         volume = await self._require_volume(user, request.volume_id)
-        await self._enforce_owner_limits(user.id)
 
         template = await self.db.get(EnvironmentTemplate, revision.template_id)
         if template is None or not template.is_active:
@@ -462,18 +461,27 @@ class BatchJobService:
             created_at=now,
             updated_at=now,
         )
-        if billing_mode == "paid":
-            # Serialize paid balance reservation with interactive launch/queue
-            # reservation. Lock order is admission -> user -> hold; the job row
-            # and hold commit together so a failed hold leaves no job.
-            if not self.db.in_transaction():
-                await self.db.begin()
-            await acquire_admission_lock(self.db)
+        # The owner queue limits and the same-key replay are authoritative only
+        # after the shared admission lock. Keep the storage probe and immutable
+        # validation outside the lock, then re-read mutable state here so two
+        # submissions cannot both claim the last queue slot. Both paid and
+        # zero-cost paths take the same lock.
+        if not self.db.in_transaction():
+            await self.db.begin()
+        await acquire_admission_lock(self.db)
+        existing = await self._find_by_idempotency(user.id, key_hash)
+        if existing is not None:
+            # A replay may arrive while its original submission still holds the
+            # lock. Return the accepted job instead of rejecting a full queue.
+            return await self._replay(existing, fingerprint)
+        await self._enforce_owner_limits(user.id)
         self.db.add(job)
         try:
             await self.db.flush()
             if billing_mode == "paid":
                 try:
+                    # Lock order stays admission -> user -> hold; the hold and
+                    # job commit together, so a refused submission leaves neither.
                     await CreditHoldService.create_hold(
                         self.db,
                         user_id=user.id,
