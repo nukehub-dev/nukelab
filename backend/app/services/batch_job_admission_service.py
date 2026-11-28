@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.container.driver import ContainerDriver, ContainerDriverError
+from app.core.logging import get_logger
 from app.core.permissions import Permission
 from app.core.security import has_permission
 from app.core.time_utils import utc_now
@@ -54,7 +55,10 @@ from app.services.quota_service import QuotaService
 from app.services.registry_artifact_service import RegistryArtifactService
 from app.services.registry_client import RegistryError, VerifiedImage
 from app.services.resource_pool_service import ResourcePoolService
-from app.services.storage_capability_service import StorageCapabilityService
+from app.services.storage_capability_service import (
+    SelectedVolumeStorageProof,
+    StorageCapabilityService,
+)
 from app.services.volume_operation_service import (
     ACTIVE_STATES as ACTIVE_VOLUME_STATES,
 )
@@ -71,6 +75,8 @@ _OUTCOME_STATES = frozenset({"succeeded", "failed", "cancelled", "timed_out", "e
 _POLICY_PROOF = "control_plane"
 _ARTIFACT_PROOF = "artifact"
 _RUNTIME_PROOF = "runtime"
+
+logger = get_logger(__name__)
 
 
 class JobAdmissionError(ValueError):
@@ -231,6 +237,45 @@ class BatchJobAdmissionService:
             .with_for_update()
             .execution_options(populate_existing=True)
         )
+
+    async def _load_storage_proof(self, job_id: uuid.UUID) -> SelectedVolumeStorageProof | None:
+        """Probe the selected volume outside the admission lock.
+
+        The proof snapshots the exact volume identity/capacity/usage, the plan
+        disk allocation, and the enforcement policy. Native XFS queries must
+        stay outside the shared lock; admission re-reads the volume and compares
+        the snapshot under the lock before taking the writer guard.
+        """
+        await self._clean_session()
+        job = await self.db.scalar(
+            select(BatchJob).where(BatchJob.id == job_id).execution_options(populate_existing=True)
+        )
+        if job is None or job.state != "queued":
+            await self.db.rollback()
+            return None
+        plan = await self.db.scalar(
+            select(ServerPlan)
+            .where(ServerPlan.id == job.plan_id)
+            .execution_options(populate_existing=True)
+        )
+        volume = await self.db.scalar(
+            select(Volume)
+            .where(Volume.id == job.volume_id)
+            .execution_options(populate_existing=True)
+        )
+        if plan is None:
+            await self.db.rollback()
+            raise _ProofFailure("plan_unavailable", _POLICY_PROOF)
+        if volume is None:
+            await self.db.rollback()
+            raise _ProofFailure("volume_unavailable", _POLICY_PROOF)
+        try:
+            proof = StorageCapabilityService.probe_selected_volume_for_plan(volume, plan)
+        except (TypeError, ValueError) as exc:
+            await self.db.rollback()
+            raise _ProofFailure("plan_changed", _POLICY_PROOF) from exc
+        await self.db.rollback()
+        return proof
 
     async def _load_proof_input(self, job_id: uuid.UUID) -> _ProofInput | None:
         """Read the frozen submission snapshot and immutable revision metadata."""
@@ -406,15 +451,9 @@ class BatchJobAdmissionService:
         self, job_id: uuid.UUID, *, executor_id: uuid.UUID | None
     ) -> JobAdmission | None:
         """Prove artifacts, then reserve capacity, quota and the volume writer."""
-        # Host probing is read-only and deliberately outside every admission
-        # lock. When the operator requires enforcement, a job must never start
-        # against a writable limit the storage layer cannot uphold.
-        if settings.batch_jobs_require_storage_enforcement:
-            storage = StorageCapabilityService.probe()
-            if not storage.enforced:
-                await self._defer_queued(job_id, "storage_limits_unenforced")
-                return None
-
+        # Storage probing is read-only and deliberately outside every admission
+        # lock. Host-level capability remains an operator preflight; admission
+        # proves the exact selected volume's quota below.
         try:
             proof = await self._load_proof_input(job_id)
         except _ProofFailure as failure:
@@ -427,6 +466,35 @@ class BatchJobAdmissionService:
             runtime, toolchain = await self._prove_artifacts(proof)
         except _ProofFailure as failure:
             await self._fail_queued(job_id, failure.reason, failure.proof_class)
+            return None
+
+        try:
+            storage_proof = await self._load_storage_proof(job_id)
+        except _ProofFailure as failure:
+            await self._fail_queued(job_id, failure.reason, failure.proof_class)
+            return None
+        except Exception as exc:
+            logger.warning(
+                "Batch job selected-volume storage proof failed",
+                extra={"job_id": str(job_id), "error_class": type(exc).__name__},
+            )
+            await self._defer_queued(job_id, "storage_limits_unenforced")
+            return None
+        if storage_proof is None:
+            return None
+        selected_storage = storage_proof
+        if not selected_storage.capacity_ok:
+            await self._fail_queued(job_id, "quota_exceeded", _POLICY_PROOF)
+            return None
+        if selected_storage.required and not selected_storage.enforced:
+            logger.info(
+                "Batch job selected-volume storage enforcement unavailable",
+                extra={
+                    "job_id": str(job_id),
+                    "reason_code": selected_storage.reason_code or "storage_limits_unenforced",
+                },
+            )
+            await self._defer_queued(job_id, "storage_limits_unenforced")
             return None
 
         await self._clean_session()
@@ -583,6 +651,18 @@ class BatchJobAdmissionService:
                 return None
             if volume.status != "active":
                 await self._fail_job(job, "volume_unavailable", _POLICY_PROOF, now)
+                return None
+
+            locked_plan_bytes = StorageCapabilityService.plan_storage_bytes(plan)
+            if not selected_storage.matches(volume, plan_limit_bytes=locked_plan_bytes):
+                # The volume or plan changed after the native proof. Retry from
+                # a fresh preflight rather than accepting stale evidence.
+                job.reason_code = "waiting_capacity"
+                job.updated_at = now
+                return None
+            if not selected_storage.ready:
+                job.reason_code = "storage_limits_unenforced"
+                job.updated_at = now
                 return None
 
             owner_active = int(
@@ -849,29 +929,24 @@ class BatchJobAdmissionService:
             job.log_expires_at = log_expires_at
 
     async def _settle_billing(self, job: BatchJob, *, finished_at: datetime) -> None:
-        """Settle the hold from the bounded observed interval; never preempts result."""
-        rate = int(job.billing_rate_per_hour or 0)
-        authorized = int(job.authorized_credits or 0)
-        observed_seconds = 0
-        if job.started_at is not None and finished_at > job.started_at:
-            elapsed = int((finished_at - job.started_at).total_seconds())
-            observed_seconds = max(0, min(elapsed, int(job.max_runtime_seconds or 0)))
-        if observed_seconds > 0 and rate > 0:
-            charge = min(authorized, max(1, -(-(rate * observed_seconds) // 3600)))
-        else:
-            charge = 0
-        settlement = await CreditHoldService.settle(
+        """Settle the hold from start proof and exact observed timestamps.
+
+        Untrusted timestamp evidence raises before any write. The caller's
+        fenced transaction rolls back, leaving the reservation, guard and hold
+        protected for recovery instead of coercing the charge to zero.
+        """
+        settlement = await CreditHoldService.settle_batch_job(
             self.db,
             job_id=job.id,
-            charge=charge,
-            description=(
-                f"Batch job usage: '{job.name}' ({observed_seconds}s at {rate} NUKE/hour)"
-            ),
+            rate_per_hour=int(job.billing_rate_per_hour or 0),
+            max_runtime_seconds=int(job.max_runtime_seconds or 0),
+            proof_of_start=job.started_at is not None,
+            started_at=job.started_at,
+            finished_at=finished_at,
+            description=f"Batch job usage: '{job.name}'",
             meta={
                 "job_id": str(job.id),
-                "rate_per_hour": rate,
-                "authorized_credits": authorized,
-                "observed_seconds": observed_seconds,
+                "authorized_credits": int(job.authorized_credits or 0),
             },
         )
         if settlement.state == "none":

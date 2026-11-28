@@ -16,6 +16,7 @@ from app.services import xfs_quota_service as xfs_module
 from app.services.batch_job_admission_service import BatchJobAdmissionService
 from app.services.batch_job_service import BatchJobService, JobError
 from app.services.storage_capability_service import (
+    SelectedVolumeStorageProof,
     StorageCapabilityService,
 )
 from app.services.xfs_quota_service import (
@@ -38,6 +39,52 @@ def _probe(available: bool, reason: str = "storage_unavailable") -> XfsQuotaProb
 
 def _patch_probe(monkeypatch, probe: XfsQuotaProbe) -> None:
     monkeypatch.setattr(xfs_quota_service, "probe_configured_storage", lambda: probe)
+
+
+def _selected_storage_proof(
+    volume,
+    plan,
+    *,
+    capacity_ok: bool = True,
+    enforced: bool = True,
+    stale_name: bool = False,
+) -> SelectedVolumeStorageProof:
+    plan_limit = StorageCapabilityService.plan_storage_bytes(plan)
+    declared = volume.max_size_bytes
+    usage = int(volume.size_bytes or 0)
+    required = bool(settings.batch_jobs_require_storage_enforcement)
+    return SelectedVolumeStorageProof(
+        volume_id=volume.id,
+        volume_name=f"{volume.name}-stale" if stale_name else volume.name,
+        plan_limit_bytes=plan_limit,
+        declared_limit_bytes=declared,
+        known_usage_bytes=usage,
+        capacity_bytes=max(usage, int(declared or 0)),
+        capacity_ok=capacity_ok,
+        required=required,
+        enforced=enforced,
+        reason_code=None if enforced else "storage_not_xfs",
+    )
+
+
+def _patch_selected_proof(
+    monkeypatch,
+    *,
+    capacity_ok: bool = True,
+    enforced: bool = True,
+    stale_name: bool = False,
+) -> None:
+    monkeypatch.setattr(
+        StorageCapabilityService,
+        "probe_selected_volume_for_plan",
+        lambda volume, plan: _selected_storage_proof(
+            volume,
+            plan,
+            capacity_ok=capacity_ok,
+            enforced=enforced,
+            stale_name=stale_name,
+        ),
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -250,9 +297,62 @@ async def test_admission_keeps_job_queued_when_required_storage_is_unenforced(
     assert detail.reason_message == "Writable storage limits are not kernel-enforced on this host."
 
     _patch_probe(monkeypatch, _probe(True, reason="enforced"))
+    _patch_selected_proof(monkeypatch)
     admission = await service.admit(fixture.job_id, executor_id=uuid.uuid4())
     assert admission is not None
     assert admission.job_id == fixture.job_id
+
+
+@pytest.mark.asyncio
+async def test_admission_defers_when_selected_volume_quota_is_unproven(
+    db_session, test_user, monkeypatch
+):
+    fixture = await _make_job(db_session, test_user)
+    monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", True)
+    _patch_probe(monkeypatch, _probe(True, reason="enforced"))
+    _patch_selected_proof(monkeypatch, enforced=False)
+
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == "queued"
+    assert job.reason_code == "storage_limits_unenforced"
+    assert job.reservation_active is False
+
+
+@pytest.mark.asyncio
+async def test_admission_fails_when_selected_volume_capacity_exceeds_plan(
+    db_session, test_user, monkeypatch
+):
+    fixture = await _make_job(db_session, test_user)
+    _patch_selected_proof(monkeypatch, capacity_ok=False)
+
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == "failed"
+    assert job.reason_code == "quota_exceeded"
+    assert job.reservation_active is False
+
+
+@pytest.mark.asyncio
+async def test_admission_retries_when_selected_volume_changes_after_proof(
+    db_session, test_user, monkeypatch
+):
+    fixture = await _make_job(db_session, test_user)
+    monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", True)
+    _patch_probe(monkeypatch, _probe(True, reason="enforced"))
+    _patch_selected_proof(monkeypatch, stale_name=True)
+
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == "queued"
+    assert job.reason_code == "waiting_capacity"
+    assert job.reservation_active is False
 
 
 def test_storage_capability_probe_returns_sanitized_reason(monkeypatch):
