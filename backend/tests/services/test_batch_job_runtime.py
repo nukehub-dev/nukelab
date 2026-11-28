@@ -1202,6 +1202,66 @@ async def test_start_failure_after_create_removes_object_and_journals_zero_usage
 
 
 @pytest.mark.asyncio
+async def test_live_owning_executor_settles_cancel_claimed_before_create(
+    runtime_harness, monkeypatch
+):
+    harness, fixture = runtime_harness
+    driver = harness.driver
+    executor_id = uuid.uuid4()
+    await register_worker(executor_id, state="running")
+    monkeypatch.setattr("app.services.batch_job_runtime.current_executor_id", lambda: executor_id)
+    monkeypatch.setattr("app.services.batch_job_finalizer.current_executor_id", lambda: executor_id)
+    original_prepare = harness.service._prepare
+
+    async def prepare_then_cancel(snapshot):
+        result = await original_prepare(snapshot)
+        await set_job(
+            fixture.job_id,
+            state="cancelling",
+            stop_requested_at=utc_now(),
+        )
+        return result
+
+    monkeypatch.setattr(harness.service, "_prepare", prepare_then_cancel)
+    result = await harness.service.start(fixture.job_id)
+
+    assert result.action == "cancelled"
+    assert driver.created == []
+    assert driver.started == []
+    job = await load_job(fixture.job_id)
+    assert job.state == "cancelled"
+    assert job.started_at is None
+    assert job.reservation_active is False
+    assert job.charged_credits == 0
+    assert (await volume_operation(fixture.job_id)).state == "failed"
+
+
+@pytest.mark.asyncio
+async def test_live_owning_executor_settles_definitive_start_failure(runtime_harness, monkeypatch):
+    harness, fixture = runtime_harness
+    driver = harness.driver
+    executor_id = uuid.uuid4()
+    await register_worker(executor_id, state="running")
+    monkeypatch.setattr("app.services.batch_job_runtime.current_executor_id", lambda: executor_id)
+    monkeypatch.setattr("app.services.batch_job_finalizer.current_executor_id", lambda: executor_id)
+    driver.start_side_effect = ContainerDriverError("missing", status=404)
+
+    result = await harness.service.start(fixture.job_id)
+
+    assert result.action == "failed"
+    assert len(driver.created) == 1
+    assert driver.started == []
+    assert driver.deleted[0][1] is False
+    job = await load_job(fixture.job_id)
+    assert job.state == "failed"
+    assert job.reason_code == "runtime_unverifiable"
+    assert job.started_at is None
+    assert job.reservation_active is False
+    assert job.charged_credits == 0
+    assert (await volume_operation(fixture.job_id)).state == "failed"
+
+
+@pytest.mark.asyncio
 async def test_claim_change_between_inspect_and_finalize_retains_reservation(
     committed_admitted_job,
 ):

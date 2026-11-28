@@ -64,7 +64,11 @@ class JobReleaseProof:
     ``exited``: the exact recorded container exited, with its daemon finish
     timestamp and exit code.
     ``absent``: the exact recorded/checkpointed runtime is absent and the
-    executor claim is resolved (not live).
+    executor claim is resolved (not live). ``claim_owned`` marks evidence
+    observed by the same live fenced executor, which attests that it issued no
+    create/start after cancellation or a definitive start failure; the
+    finalizer accepts that witness only while the process still holds the row's
+    executor claim.
     """
 
     kind: ReleaseKind
@@ -80,6 +84,7 @@ class JobReleaseProof:
     exit_code: int | None = None
     finished_at: datetime | None = None
     stop_applied: bool = False
+    claim_owned: bool = False
 
     def __post_init__(self) -> None:
         if self.kind not in ("no_runtime", "removed", "exited", "absent"):
@@ -90,6 +95,8 @@ class JobReleaseProof:
             raise ValueError("Release proof requires an observation time")
         if not self.helper_absent:
             raise ValueError("Release proof requires the preparation helper to be absent")
+        if self.claim_owned and self.executor_id is None:
+            raise ValueError("Owned-claim proof requires an executor identity")
         if self.kind == "no_runtime":
             if (
                 self.container_id is not None
@@ -482,6 +489,15 @@ class BatchJobFinalizer:
         # cannot release a reservation behind the proof.
         if proof.liveness != "stopped":
             return False
+        if proof.claim_owned:
+            # The finalizer is running in the same process that built the
+            # observation. Accept this only while that process still owns the
+            # fenced claim; a handoff or restart invalidates the witness.
+            return (
+                proof.executor_id is not None
+                and job.executor_id == proof.executor_id
+                and current_executor_id() == proof.executor_id
+            )
         if job.executor_id is None:
             return True
         heartbeat = await self.db.get(WorkerHeartbeat, job.executor_id, populate_existing=True)

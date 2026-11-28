@@ -1561,6 +1561,9 @@ class BatchJobRuntimeService:
                 return None
         else:
             return None
+        claim_owned = (
+            snapshot.executor_id is not None and snapshot.executor_id == current_executor_id()
+        )
         return JobReleaseProof(
             kind=kind,
             observed_at=utc_now(),
@@ -1575,6 +1578,7 @@ class BatchJobRuntimeService:
             exit_code=exit_code,
             finished_at=finished_at,
             stop_applied=stop_applied,
+            claim_owned=claim_owned,
         )
 
     async def mark_recovery(self, snapshot: JobStateSnapshot, *, reason: str) -> RuntimeStartResult:

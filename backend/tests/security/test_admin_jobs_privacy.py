@@ -31,6 +31,7 @@ from app.models.server_plan import ServerPlan
 from app.models.user import User
 from app.models.volume import Volume
 from app.models.volume_operation import VolumeOperation
+from app.models.worker_heartbeat import WorkerHeartbeat
 from tests.services.test_batch_job_runtime import BatchJobDriver
 
 pytestmark = pytest.mark.asyncio
@@ -394,6 +395,16 @@ async def test_reconcile_response_and_audit_never_disclose_payloads(
     )
     job.volume_fencing_token = guard.fencing_token
     db_session.add(guard)
+    db_session.add(
+        WorkerHeartbeat(
+            executor_id=job.executor_id,
+            hostname="privacy-test",
+            pid=1,
+            schema_version="test",
+            state="stopped",
+            heartbeat_at=now,
+        )
+    )
     job_id = job.id
     volume_id = volume.id
     revision_id = revision.id
@@ -442,16 +453,19 @@ async def test_reconcile_response_and_audit_never_disclose_payloads(
             .order_by(ActivityLog.created_at, ActivityLog.id)
         )
     ).all()
-    assert len(logs) == 1
-    entry = logs[0]
-    assert entry.action == "jobs.reconcile_applied"
-    assert entry.target_type == "batch_job"
-    assert entry.target_id == job_id
-    assert entry.actor_id == admin_id
-    assert set(entry.details) <= AUDIT_KEYS
-    audit_text = json.dumps(entry.details)
-    for value in forbidden:
-        assert value not in audit_text
+    assert [entry.action for entry in logs] == [
+        "jobs.reconcile",
+        "jobs.reconcile_applied",
+    ]
+    assert [entry.details["applied"] for entry in logs] == [False, True]
+    for entry in logs:
+        assert entry.target_type == "batch_job"
+        assert entry.target_id == job_id
+        assert entry.actor_id == admin_id
+        assert set(entry.details) <= AUDIT_KEYS
+        audit_text = json.dumps(entry.details)
+        for value in forbidden:
+            assert value not in audit_text
 
 
 async def test_cancel_response_and_audit_never_disclose_payloads(
