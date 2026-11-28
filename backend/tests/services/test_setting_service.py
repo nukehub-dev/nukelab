@@ -258,3 +258,124 @@ class TestSettingServiceCreditSettings:
             await service.get_daily_allowance_login_window_hours()
             == settings.credits_daily_allowance_login_window_hours
         )
+
+
+class TestSettingServiceCreditConfiguration:
+    @pytest.mark.asyncio
+    async def test_load_into_config_applies_valid_credit_values_only(self, db_session, monkeypatch):
+        monkeypatch.setattr(settings, "credits_daily_allowance", 1)
+        monkeypatch.setattr(settings, "credits_initial_balance", 2)
+        monkeypatch.setattr(settings, "credits_max_balance", 3)
+        monkeypatch.setattr(settings, "credits_daily_allowance_login_window_hours", 4)
+        db_session.add_all(
+            [
+                SystemSetting(key="daily_allowance_default", value="7"),
+                SystemSetting(key="credits_initial_balance", value="invalid"),
+                SystemSetting(key="credits_max_balance", value="invalid"),
+                SystemSetting(key="credits_daily_allowance_login_window_hours", value="invalid"),
+            ]
+        )
+        await db_session.commit()
+
+        await SettingService(db_session).load_into_config()
+
+        assert settings.credits_daily_allowance == 7
+        assert settings.credits_initial_balance == 2
+        assert settings.credits_max_balance == 3
+        assert settings.credits_daily_allowance_login_window_hours == 4
+
+    @pytest.mark.asyncio
+    async def test_invalid_database_values_fall_back_to_config(self, db_session, monkeypatch):
+        monkeypatch.setattr(settings, "credits_daily_allowance", 11)
+        monkeypatch.setattr(settings, "credits_initial_balance", 12)
+        monkeypatch.setattr(settings, "credits_max_balance", 13)
+        monkeypatch.setattr(settings, "credits_daily_allowance_login_window_hours", 14)
+        db_session.add_all(
+            [
+                SystemSetting(key="credits_daily_allowance", value="invalid"),
+                SystemSetting(key="credits_initial_balance", value="invalid"),
+                SystemSetting(key="credits_max_balance", value="invalid"),
+                SystemSetting(key="credits_daily_allowance_login_window_hours", value="invalid"),
+                SystemSetting(key="credits_auto_approve_max", value="invalid"),
+                SystemSetting(key="credits_request_cooldown_hours", value="invalid"),
+            ]
+        )
+        await db_session.commit()
+        service = SettingService(db_session)
+
+        assert await service.get_daily_allowance() == 11
+        assert await service.get_initial_balance() == 12
+        assert await service.get_max_balance() == 13
+        assert await service.get_daily_allowance_login_window_hours() == 14
+        assert await service.get_auto_approve_max() == 0
+        assert await service.get_request_cooldown_hours() == 0
+
+    @pytest.mark.asyncio
+    async def test_daily_allowance_uses_the_legacy_key_when_the_primary_is_invalid(
+        self, db_session, monkeypatch
+    ):
+        monkeypatch.setattr(settings, "credits_daily_allowance", 11)
+        db_session.add_all(
+            [
+                SystemSetting(key="credits_daily_allowance", value="invalid"),
+                SystemSetting(key="daily_allowance_default", value="6"),
+            ]
+        )
+        await db_session.commit()
+
+        assert await SettingService(db_session).get_daily_allowance() == 6
+
+    @pytest.mark.asyncio
+    async def test_setters_persist_and_refresh_credit_config(self, db_session, monkeypatch):
+        service = SettingService(db_session)
+        monkeypatch.setattr(settings, "credits_daily_allowance", 0)
+        monkeypatch.setattr(settings, "credits_initial_balance", 0)
+        monkeypatch.setattr(settings, "credits_max_balance", 0)
+        monkeypatch.setattr(settings, "credits_daily_allowance_login_window_hours", 0)
+
+        await service.set_daily_allowance(20)
+        await service.set_initial_balance(30)
+        await service.set_max_balance(40)
+        await service.set_daily_allowance_login_window_hours(5)
+        await service.set_auto_approve_max(6)
+        await service.set_request_cooldown_hours(7)
+
+        assert settings.credits_daily_allowance == 20
+        assert settings.credits_initial_balance == 30
+        assert settings.credits_max_balance == 40
+        assert settings.credits_daily_allowance_login_window_hours == 5
+        assert await service.get_daily_allowance() == 20
+        assert await service.get_initial_balance() == 30
+        assert await service.get_max_balance() == 40
+        assert await service.get_daily_allowance_login_window_hours() == 5
+        assert await service.get_auto_approve_max() == 6
+        assert await service.get_request_cooldown_hours() == 7
+
+    @pytest.mark.asyncio
+    async def test_quota_defaults_ignore_invalid_values_and_unknown_keys(self, db_session):
+        db_session.add_all(
+            [
+                SystemSetting(key="quota_default_max_cpu_total", value="invalid"),
+                SystemSetting(key="quota_default_max_gpu_total", value="invalid"),
+            ]
+        )
+        await db_session.commit()
+        service = SettingService(db_session)
+
+        defaults = await service.get_quota_defaults()
+        assert defaults["max_cpu_total"] == 8.0
+        assert defaults["max_gpu_total"] == 0
+
+        await service.set_quota_defaults(
+            {
+                "max_cpu_total": 4.0,
+                "max_gpu_total": 2,
+                "max_memory_total": "8g",
+                "unknown_key": 1,
+            }
+        )
+        defaults = await service.get_quota_defaults()
+        assert defaults["max_cpu_total"] == 4.0
+        assert defaults["max_gpu_total"] == 2
+        assert defaults["max_memory_total"] == "8g"
+        assert await service.get("quota_default_unknown_key") is None

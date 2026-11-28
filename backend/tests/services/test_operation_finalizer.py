@@ -7,10 +7,11 @@ import asyncio
 import copy
 import uuid
 from dataclasses import dataclass, replace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.time_utils import utc_now
@@ -33,8 +34,10 @@ from app.models.worker_heartbeat import WorkerHeartbeat
 from app.schemas.environment_manifest import ImageIdentity
 from app.services.operation_finalizer import (
     OperationFinalizer,
+    _bounded_reason,
     _generation_matches,
     _matches_approved,
+    _VolumeSnapshot,
 )
 from app.services.operation_reconciliation import (
     PROOF_LAUNCH_RUNTIME,
@@ -47,6 +50,7 @@ from app.services.operation_reconciliation import (
     RuntimeState,
     TerminalState,
 )
+from app.services.server_launch_service import LaunchError
 from app.services.server_launch_validation import normalize_launch_request
 from tests.conftest import test_engine
 
@@ -1640,3 +1644,718 @@ async def test_launch_proof_checks_every_runtime_identity_source(db_session, tes
     driver.ready = True
     driver.images.pop(LOCAL_ID)
     assert await finalizer._launch_proof(snapshot, decision) is None
+
+
+def test_bounded_reason_and_queue_link_helpers():
+    operation = SimpleNamespace(server_id=uuid.uuid4())
+    assert _bounded_reason("runtime_absent", maximum=64) == "runtime_absent"
+    assert _bounded_reason("", maximum=64) == "recovery_required"
+    assert _bounded_reason("x" * 65, maximum=64) == "recovery_required"
+    assert _bounded_reason(None, maximum=64) == "recovery_required"
+
+    assert OperationFinalizer._queue_link_matches(None, operation, None) is False
+    queue = SimpleNamespace(server_id=uuid.uuid4(), claim_token=None)
+    assert OperationFinalizer._queue_link_matches(queue, operation, None) is False
+    queue.server_id = None
+    assert OperationFinalizer._queue_link_matches(queue, operation, uuid.uuid4()) is True
+    claim = uuid.uuid4()
+    queue.claim_token = claim
+    assert OperationFinalizer._queue_link_matches(queue, operation, claim) is True
+    assert OperationFinalizer._queue_link_matches(queue, operation, uuid.uuid4()) is False
+
+
+def test_approved_identity_requires_complete_verification_proof():
+    observed = ImageIdentity.model_validate(verified_identity())
+
+    missing_reference = ImageIdentity.model_construct(
+        **(verified_identity() | {"verified_reference": None})
+    )
+    assert _matches_approved(missing_reference, observed) is False
+
+    missing_digest = ImageIdentity.model_construct(
+        **(verified_identity() | {"manifest_digest": None})
+    )
+    assert _matches_approved(missing_digest, observed) is False
+
+    canonical_mismatch = ImageIdentity.model_construct(
+        **(verified_identity() | {"manifest_digest": "sha256:" + "f" * 64})
+    )
+    assert _matches_approved(canonical_mismatch, observed) is False
+
+
+@pytest.mark.asyncio
+async def test_finalize_requires_a_clean_session_and_survives_rollback_failure(
+    db_session, monkeypatch
+):
+    from app.models.system_setting import SystemSetting
+
+    finalizer = OperationFinalizer(db_session, FakeDriver())
+    db_session.add(SystemSetting(key=f"pending-{uuid.uuid4().hex}", value="x"))
+
+    assert await finalizer.finalize(_decision()) is False
+
+    async def broken_rollback():
+        raise RuntimeError("rollback failed")
+
+    monkeypatch.setattr(db_session, "rollback", broken_rollback)
+    await finalizer._safe_rollback()
+
+
+@pytest.mark.asyncio
+async def test_finalize_degrades_when_the_recovery_fallback_also_fails(
+    db_session, test_user, monkeypatch
+):
+    fixture = await add_launch(db_session, test_user)
+    finalizer = OperationFinalizer(db_session, FakeDriver())
+    decision = _decision(operation_id=fixture.operation_id)
+    monkeypatch.setattr(
+        finalizer, "_finalize_launch", AsyncMock(side_effect=RuntimeError("write failed"))
+    )
+    monkeypatch.setattr(
+        finalizer,
+        "_degrade_to_recovery_required",
+        AsyncMock(side_effect=RuntimeError("degrade failed")),
+    )
+
+    assert await finalizer.finalize(decision) is False
+
+
+@pytest.mark.asyncio
+async def test_volume_failure_degrades_without_releasing_the_reservation(
+    db_session, test_user, monkeypatch
+):
+    fixture = await add_backup(db_session, test_user)
+    finalizer = OperationFinalizer(db_session, FakeDriver())
+    decision = _decision(
+        kind=OperationKind.BACKUP,
+        operation_id=fixture.backup_id,
+        liveness=Liveness.STOPPED,
+        proof_source=PROOF_RUNTIME_INSPECTION,
+        runtime_state=RuntimeState.ABSENT,
+        terminal_state=TerminalState.FAILED,
+        reason_code="helper_absent",
+    )
+    monkeypatch.setattr(
+        finalizer, "_finalize_volume", AsyncMock(side_effect=RuntimeError("write failed"))
+    )
+
+    assert await finalizer.finalize(decision) is False
+
+    backup = await db_session.get(VolumeBackup, fixture.backup_id, populate_existing=True)
+    assert backup.status == "recovery_required"
+    assert backup.reserved_bytes == 1000
+    assert backup.reason_code == "recovery_required"
+
+
+@pytest.mark.asyncio
+async def test_launch_finalize_rejects_missing_fence_and_unsupported_decisions(
+    db_session, test_user, monkeypatch
+):
+    predecessor = f"container-{uuid.uuid4().hex}"
+    fixture = await add_launch(
+        db_session,
+        test_user,
+        action="stop",
+        executor_state="stopped",
+        previous_container_id=predecessor,
+        server_status="stopping",
+    )
+    finalizer = OperationFinalizer(db_session, FakeDriver())
+    snapshot = await finalizer._load_launch(fixture.operation_id)
+    monkeypatch.setattr(
+        finalizer,
+        "_load_launch",
+        AsyncMock(return_value=replace(snapshot, fencing_token=None)),
+    )
+
+    assert await finalizer.finalize(_decision(operation_id=fixture.operation_id)) is False
+
+    finalizer = OperationFinalizer(db_session, FakeDriver())
+    failure = _decision(
+        operation_id=fixture.operation_id,
+        liveness=Liveness.STOPPED,
+        proof_source=PROOF_RUNTIME_INSPECTION,
+        runtime_state=RuntimeState.ABSENT,
+        terminal_state=TerminalState.FAILED,
+        reason_code="runtime_absent",
+    )
+    assert await finalizer.finalize(failure) is False
+    assert await finalizer.finalize(replace(failure, terminal_state=object())) is False
+
+
+@pytest.mark.asyncio
+async def test_launch_proof_rejects_incomplete_runtime_identity(db_session, test_user, monkeypatch):
+    fixture = await add_launch(db_session, test_user)
+    container_id = f"container-{uuid.uuid4().hex}"
+    driver = FakeDriver()
+    driver.images[LOCAL_ID] = local_identity()
+    driver.containers[container_id] = container_info(
+        container_id,
+        server_id=fixture.server_id,
+        launch_id=fixture.operation_id,
+    )
+    finalizer = OperationFinalizer(db_session, driver)
+    snapshot = await finalizer._load_launch(fixture.operation_id)
+    decision = _decision(operation_id=fixture.operation_id, detail={"container_id": container_id})
+    assert await finalizer._launch_proof(snapshot, decision) is not None
+
+    driver.containers[container_id] = {
+        **container_info(container_id, server_id=fixture.server_id, launch_id=fixture.operation_id),
+        "Config": {},
+    }
+    assert await finalizer._launch_proof(snapshot, decision) is None
+
+    mismatched = container_info(
+        container_id,
+        server_id=uuid.uuid4(),
+        launch_id=fixture.operation_id,
+    )
+    driver.containers[container_id] = mismatched
+    assert await finalizer._launch_proof(snapshot, decision) is None
+
+    labeled = container_info(
+        container_id,
+        server_id=fixture.server_id,
+        launch_id=fixture.operation_id,
+    )
+    labeled["Config"]["Labels"]["nukelab.user.id"] = str(uuid.uuid4())
+    driver.containers[container_id] = labeled
+    assert await finalizer._launch_proof(snapshot, decision) is None
+
+    driver.containers[container_id] = container_info(
+        container_id,
+        server_id=fixture.server_id,
+        launch_id=fixture.operation_id,
+        image=None,
+    )
+    assert await finalizer._launch_proof(snapshot, decision) is None
+
+    other_id = "sha256:" + "e" * 64
+    driver.images["other:latest"] = local_identity(local_id=other_id)
+    driver.containers[container_id] = container_info(
+        container_id,
+        server_id=fixture.server_id,
+        launch_id=fixture.operation_id,
+        image="other:latest",
+    )
+    assert await finalizer._launch_proof(snapshot, decision) is None
+
+    driver.containers[container_id] = container_info(
+        container_id,
+        server_id=fixture.server_id,
+        launch_id=fixture.operation_id,
+    )
+    original_ready = driver.wait_for_container_ready
+    calls = {"count": 0}
+
+    async def fail_public_probe(*args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise RuntimeError("public route unavailable")
+        return await original_ready(*args, **kwargs)
+
+    monkeypatch.setattr(driver, "wait_for_container_ready", fail_public_probe)
+    assert await finalizer._launch_proof(snapshot, decision) is None
+    assert calls["count"] == 2
+
+    calls["count"] = 0
+
+    async def reject_public_probe(*args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            return False
+        return await original_ready(*args, **kwargs)
+
+    monkeypatch.setattr(driver, "wait_for_container_ready", reject_public_probe)
+    assert await finalizer._launch_proof(snapshot, decision) is None
+    assert calls["count"] == 2
+
+    await db_session.execute(
+        update(EnvironmentRevision)
+        .where(EnvironmentRevision.id == fixture.revision_id)
+        .values(runtime_identity={"invalid": True})
+        .execution_options(synchronize_session=False)
+    )
+    await db_session.commit()
+    assert await finalizer._launch_proof(snapshot, decision) is None
+
+
+@pytest.mark.asyncio
+async def test_launch_proof_requires_a_matching_toolchain_identity(db_session, test_user):
+    fixture = await add_launch(db_session, test_user)
+    toolchain_id = "sha256:" + "9" * 64
+    await db_session.execute(
+        update(EnvironmentRevision)
+        .where(EnvironmentRevision.id == fixture.revision_id)
+        .values(toolchain_identity=local_identity(local_id=toolchain_id))
+        .execution_options(synchronize_session=False)
+    )
+    await db_session.commit()
+
+    container_id = f"container-{uuid.uuid4().hex}"
+    driver = FakeDriver()
+    driver.images[LOCAL_ID] = local_identity()
+    driver.images[toolchain_id] = local_identity(local_id=toolchain_id)
+    driver.containers[container_id] = container_info(
+        container_id,
+        server_id=fixture.server_id,
+        launch_id=fixture.operation_id,
+    )
+    finalizer = OperationFinalizer(db_session, driver)
+    snapshot = await finalizer._load_launch(fixture.operation_id)
+    decision = _decision(operation_id=fixture.operation_id, detail={"container_id": container_id})
+    assert await finalizer._launch_proof(snapshot, decision) is not None
+
+    driver.images[toolchain_id] = local_identity(local_id="sha256:" + "8" * 64)
+    assert await finalizer._launch_proof(snapshot, decision) is None
+
+    driver.images.pop(toolchain_id)
+    assert await finalizer._launch_proof(snapshot, decision) is None
+
+
+@pytest.mark.asyncio
+async def test_launch_success_rechecks_the_expected_fence_under_lock(db_session, test_user):
+    fixture = await add_launch(db_session, test_user)
+    container_id = f"container-{uuid.uuid4().hex}"
+    driver = FakeDriver()
+    driver.images[LOCAL_ID] = local_identity()
+    driver.containers[container_id] = container_info(
+        container_id,
+        server_id=fixture.server_id,
+        launch_id=fixture.operation_id,
+    )
+    finalizer = OperationFinalizer(db_session, driver)
+    snapshot = await finalizer._load_launch(fixture.operation_id)
+    decision = _decision(operation_id=fixture.operation_id, detail={"container_id": container_id})
+
+    assert await finalizer._finalize_launch_success(snapshot, decision, uuid.uuid4()) is False
+
+    operation = await db_session.get(
+        ServerLaunchOperation, fixture.operation_id, populate_existing=True
+    )
+    assert operation.state == "executing"
+    assert operation.finished_at is None
+
+
+@pytest.mark.asyncio
+async def test_launch_failure_rechecks_late_claims_and_identity(db_session, test_user):
+    fixture = await add_launch(db_session, test_user, executor_state="stopped")
+    finalizer = OperationFinalizer(db_session, FakeDriver())
+    snapshot = await finalizer._load_launch(fixture.operation_id)
+    decision = _decision(
+        operation_id=fixture.operation_id,
+        liveness=Liveness.STOPPED,
+        proof_source=PROOF_RUNTIME_INSPECTION,
+        runtime_state=RuntimeState.ABSENT,
+        terminal_state=TerminalState.FAILED,
+        reason_code="runtime_absent",
+    )
+
+    late_claim = replace(decision, proof_source="prepared_unclaimed")
+    assert await finalizer._finalize_launch_failure(snapshot, late_claim, None) is False
+
+    assert await finalizer._finalize_launch_failure(snapshot, decision, uuid.uuid4()) is False
+
+    assert (
+        await finalizer._finalize_launch_failure(
+            replace(snapshot, server_id=uuid.uuid4()), decision, None
+        )
+        is False
+    )
+
+    server = await db_session.get(Server, fixture.server_id, populate_existing=True)
+    server.status = "restarting"
+    await db_session.commit()
+    assert await finalizer._finalize_launch_failure(snapshot, decision, None) is False
+
+    operation = await db_session.get(
+        ServerLaunchOperation, fixture.operation_id, populate_existing=True
+    )
+    operation.state = "succeeded"
+    await db_session.commit()
+    assert await finalizer._finalize_launch_failure(snapshot, decision, None) is False
+
+
+@pytest.mark.asyncio
+async def test_launch_finalization_rolls_back_when_finish_operation_conflicts(
+    db_session, test_user, monkeypatch
+):
+    fixture = await add_launch(db_session, test_user, executor_state="stopped")
+    driver = FakeDriver()
+    decision = await inspect(db_session, driver, "launch", fixture.operation_id)
+    assert decision.terminal_state is TerminalState.FAILED
+    finalizer = OperationFinalizer(db_session, driver)
+
+    async def missing(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("app.services.operation_finalizer.finish_operation", missing)
+    assert await finalizer.finalize(decision) is False
+
+    operation = await db_session.get(
+        ServerLaunchOperation, fixture.operation_id, populate_existing=True
+    )
+    server = await db_session.get(Server, fixture.server_id, populate_existing=True)
+    assert operation.state == "executing"
+    assert server.status == "starting"
+
+
+@pytest.mark.asyncio
+async def test_launch_recovery_rechecks_state_links_and_fence(db_session, test_user, monkeypatch):
+    fixture = await add_launch(db_session, test_user, executor_state="stopped")
+    queue = await db_session.get(ServerQueue, fixture.queue_id, populate_existing=True)
+    queue.server_id = None
+    queue.reason_code = None
+    await db_session.commit()
+
+    finalizer = OperationFinalizer(db_session, FakeDriver())
+    snapshot = await finalizer._load_launch(fixture.operation_id)
+    decision = _decision(
+        operation_id=fixture.operation_id,
+        liveness=Liveness.AMBIGUOUS,
+        proof_source=PROOF_RUNTIME_INSPECTION,
+        runtime_state=RuntimeState.AMBIGUOUS,
+        terminal_state=TerminalState.RECOVERY_REQUIRED,
+        reason_code="multiple_runtime_containers",
+    )
+
+    assert await finalizer._finalize_launch_recovery(snapshot, decision, uuid.uuid4()) is False
+    assert await finalizer._finalize_launch_recovery(snapshot, decision, None) is True
+
+    queue = await db_session.get(ServerQueue, fixture.queue_id, populate_existing=True)
+    assert queue.server_id == fixture.server_id
+    assert queue.reason_code == "recovery_required"
+
+    operation = await db_session.get(
+        ServerLaunchOperation, fixture.operation_id, populate_existing=True
+    )
+    operation.state = "uncertain"
+    await db_session.commit()
+    assert await finalizer._finalize_launch_recovery(snapshot, decision, None) is False
+
+    operation.state = "succeeded"
+    await db_session.commit()
+    assert await finalizer._finalize_launch_recovery(snapshot, decision, None) is False
+
+    operation.state = "executing"
+    await db_session.commit()
+
+    async def missing(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("app.services.operation_finalizer.finish_operation", missing)
+    with pytest.raises(LaunchError):
+        await finalizer._finalize_launch_recovery(snapshot, decision, None)
+
+
+@pytest.mark.asyncio
+async def test_launch_failure_links_a_queue_without_a_server_id(db_session, test_user):
+    fixture = await add_launch(db_session, test_user, executor_state="stopped")
+    queue = await db_session.get(ServerQueue, fixture.queue_id, populate_existing=True)
+    queue.server_id = None
+    await db_session.commit()
+
+    driver = FakeDriver()
+    decision = await inspect(db_session, driver, "launch", fixture.operation_id)
+    assert decision.terminal_state is TerminalState.FAILED
+    assert await OperationFinalizer(db_session, driver).finalize(decision) is True
+
+    queue = await db_session.get(ServerQueue, fixture.queue_id, populate_existing=True)
+    assert queue.server_id == fixture.server_id
+    assert queue.status == "failed"
+    assert queue.reason_code == "runtime_absent"
+
+
+@pytest.mark.asyncio
+async def test_fail_create_queue_ignores_non_create_operations(db_session):
+    finalizer = OperationFinalizer(db_session, FakeDriver())
+    await finalizer._fail_create_queue(SimpleNamespace(action="start"), "runtime_absent")
+
+
+@pytest.mark.asyncio
+async def test_termination_success_rechecks_runtime_identity_and_fence(
+    db_session, test_user, monkeypatch
+):
+    predecessor = f"container-{uuid.uuid4().hex}"
+    fixture = await add_launch(
+        db_session,
+        test_user,
+        action="stop",
+        executor_state="stopped",
+        previous_container_id=predecessor,
+        server_status="stopping",
+    )
+    finalizer = OperationFinalizer(db_session, FakeDriver())
+    snapshot = await finalizer._load_launch(fixture.operation_id)
+    decision = _decision(
+        operation_id=fixture.operation_id,
+        liveness=Liveness.STOPPED,
+        proof_source=PROOF_RUNTIME_INSPECTION,
+        runtime_state=RuntimeState.ABSENT,
+        terminal_state=TerminalState.SUCCEEDED,
+        reason_code="runtime_absent",
+    )
+
+    assert (
+        await finalizer._finalize_termination_success(
+            snapshot, replace(decision, runtime_state=RuntimeState.PRESENT), None
+        )
+        is False
+    )
+    assert await finalizer._finalize_termination_success(snapshot, decision, uuid.uuid4()) is False
+    assert (
+        await finalizer._finalize_termination_success(
+            replace(snapshot, server_id=uuid.uuid4()), decision, None
+        )
+        is False
+    )
+
+    server = await db_session.get(Server, fixture.server_id, populate_existing=True)
+    server.status = "running"
+    await db_session.commit()
+    assert await finalizer._finalize_termination_success(snapshot, decision, None) is False
+
+    server.status = "stopping"
+    server.container_id = "different-container"
+    await db_session.commit()
+    assert await finalizer._finalize_termination_success(snapshot, decision, None) is False
+
+    server.container_id = predecessor
+    await db_session.commit()
+    operation = await db_session.get(
+        ServerLaunchOperation, fixture.operation_id, populate_existing=True
+    )
+    operation.state = "succeeded"
+    await db_session.commit()
+    assert await finalizer._finalize_termination_success(snapshot, decision, None) is False
+
+    operation.state = "executing"
+    await db_session.commit()
+
+    async def missing(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("app.services.operation_finalizer.finish_operation", missing)
+    with pytest.raises(LaunchError):
+        await finalizer._finalize_termination_success(snapshot, decision, None)
+
+
+@pytest.mark.asyncio
+async def test_volume_finalize_rejects_missing_identity_and_incomplete_proof(db_session, test_user):
+    fixture = await add_backup(db_session, test_user)
+    finalizer = OperationFinalizer(db_session, FakeDriver())
+    decision = _decision(
+        kind=OperationKind.BACKUP,
+        operation_id=fixture.backup_id,
+        liveness=Liveness.STOPPED,
+        proof_source=PROOF_RUNTIME_INSPECTION,
+        runtime_state=RuntimeState.ABSENT,
+        terminal_state=TerminalState.FAILED,
+        reason_code="helper_absent",
+    )
+
+    assert (
+        await finalizer.finalize(
+            _decision(
+                kind=OperationKind.RESTORE,
+                operation_id=uuid.uuid4(),
+                liveness=Liveness.STOPPED,
+                proof_source=PROOF_RUNTIME_INSPECTION,
+                runtime_state=RuntimeState.ABSENT,
+                terminal_state=TerminalState.FAILED,
+                reason_code="helper_absent",
+            )
+        )
+        is False
+    )
+
+    backup = await db_session.get(VolumeBackup, fixture.backup_id, populate_existing=True)
+    backup.fencing_token = None
+    await db_session.commit()
+    assert await finalizer.finalize(decision) is False
+
+    backup.fencing_token = fixture.fencing_token
+    await db_session.commit()
+    assert await finalizer.finalize(decision, expected_fence=uuid.uuid4()) is False
+
+    assert (
+        await finalizer.finalize(
+            replace(
+                decision,
+                terminal_state=TerminalState.SUCCEEDED,
+                runtime_state=RuntimeState.ABSENT,
+            )
+        )
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_volume_hook_failure_keeps_the_operator_visible_row(db_session, test_user):
+    fixture = await add_backup(db_session, test_user)
+    driver = FakeDriver()
+    hooks = RecordingVolumeHooks(db_session, complete_backup=False)
+    finalizer = OperationFinalizer(db_session, driver, volume_hooks=hooks)
+    decision = _decision(
+        kind=OperationKind.BACKUP,
+        operation_id=fixture.backup_id,
+        liveness=Liveness.STOPPED,
+        proof_source=PROOF_RUNTIME_INSPECTION,
+        runtime_state=RuntimeState.ABSENT,
+        terminal_state=TerminalState.FAILED,
+        reason_code="helper_absent",
+    )
+
+    assert await finalizer.finalize(decision) is False
+
+    backup = await db_session.get(VolumeBackup, fixture.backup_id, populate_existing=True)
+    assert backup.status == "in_progress"
+    assert backup.reserved_bytes == 1000
+    assert hooks.calls == [
+        ("backup", fixture.backup_id, fixture.fencing_token, TerminalState.FAILED)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_restore_hook_receives_the_recovery_required_observation(db_session, test_user):
+    fixture = await add_restore(db_session, test_user, executor_state="stopped")
+    driver = FakeDriver()
+    artifacts = FakeArtifactInspector(metadata=None)
+    decision = await inspect(db_session, driver, "restore", fixture.restore_id, artifacts)
+    assert decision.terminal_state is TerminalState.FAILED
+    hooks = RecordingVolumeHooks(db_session)
+    finalizer = OperationFinalizer(db_session, driver, volume_hooks=hooks)
+
+    assert await finalizer.finalize(decision) is True
+
+    restore = await db_session.get(VolumeRestore, fixture.restore_id, populate_existing=True)
+    assert restore.status == "recovery_required"
+    assert restore.reserved_bytes == 1000
+    assert hooks.calls == [
+        ("restore", fixture.restore_id, fixture.fencing_token, TerminalState.RECOVERY_REQUIRED)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_volume_transition_rechecks_row_identity_and_fence(db_session, test_user):
+    fixture = await add_backup(db_session, test_user)
+    finalizer = OperationFinalizer(db_session, FakeDriver())
+    snapshot = await finalizer._load_volume(OperationKind.BACKUP, fixture.backup_id)
+    decision = _decision(
+        kind=OperationKind.BACKUP,
+        operation_id=fixture.backup_id,
+        liveness=Liveness.STOPPED,
+        proof_source=PROOF_RUNTIME_INSPECTION,
+        runtime_state=RuntimeState.ABSENT,
+        terminal_state=TerminalState.FAILED,
+        reason_code="helper_absent",
+    )
+
+    assert (
+        await finalizer._apply_volume_transition(
+            snapshot, TerminalState.FAILED, decision, uuid.uuid4()
+        )
+        is False
+    )
+
+    backup = await db_session.get(VolumeBackup, fixture.backup_id, populate_existing=True)
+    backup.status = "completed"
+    await db_session.commit()
+    assert (
+        await finalizer._apply_volume_transition(snapshot, TerminalState.FAILED, decision, None)
+        is False
+    )
+
+
+def test_effective_volume_state_rejects_incomplete_proof():
+    snapshot = _VolumeSnapshot(
+        kind=OperationKind.BACKUP,
+        id=uuid.uuid4(),
+        status="in_progress",
+        fencing_token=uuid.uuid4(),
+        reserved_bytes=0,
+        source_volume_id=None,
+        destination_volume_id=None,
+        backup_id=None,
+    )
+    decision = _decision(kind=OperationKind.BACKUP, liveness=Liveness.STOPPED)
+
+    assert (
+        OperationFinalizer._effective_volume_state(
+            replace(
+                decision, terminal_state=TerminalState.SUCCEEDED, runtime_state=RuntimeState.ABSENT
+            ),
+            snapshot,
+        )
+        is None
+    )
+    assert (
+        OperationFinalizer._effective_volume_state(
+            replace(
+                decision,
+                terminal_state=TerminalState.SUCCEEDED,
+                runtime_state=RuntimeState.PRESENT,
+                proof_source=PROOF_RUNTIME_INSPECTION,
+            ),
+            snapshot,
+        )
+        is None
+    )
+    assert (
+        OperationFinalizer._effective_volume_state(
+            replace(
+                decision, terminal_state=TerminalState.FAILED, runtime_state=RuntimeState.PRESENT
+            ),
+            snapshot,
+        )
+        is None
+    )
+    assert (
+        OperationFinalizer._effective_volume_state(
+            replace(decision, terminal_state=object()), snapshot
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("destination_status", "expected_destination", "expected_restore", "reserved_bytes"),
+    [
+        ("active", "active", "recovery_required", 1000),
+        ("restoring", "restore_failed", "failed", 0),
+    ],
+)
+async def test_restore_failure_never_downgrades_a_completed_destination(
+    db_session,
+    test_user,
+    destination_status,
+    expected_destination,
+    expected_restore,
+    reserved_bytes,
+):
+    fixture = await add_restore(db_session, test_user, destination_status=destination_status)
+    finalizer = OperationFinalizer(db_session, FakeDriver())
+    snapshot = await finalizer._load_volume(OperationKind.RESTORE, fixture.restore_id)
+    decision = _decision(
+        kind=OperationKind.RESTORE,
+        operation_id=fixture.restore_id,
+        liveness=Liveness.STOPPED,
+        proof_source=PROOF_RUNTIME_INSPECTION,
+        runtime_state=RuntimeState.ABSENT,
+        terminal_state=TerminalState.FAILED,
+        reason_code="helper_failed",
+    )
+
+    assert (
+        await finalizer._apply_volume_transition(snapshot, TerminalState.FAILED, decision, None)
+        is True
+    )
+
+    restore = await db_session.get(VolumeRestore, fixture.restore_id, populate_existing=True)
+    destination = await db_session.get(
+        Volume, fixture.destination_volume_id, populate_existing=True
+    )
+    assert restore.status == expected_restore
+    assert restore.reserved_bytes == reserved_bytes
+    assert destination.status == expected_destination

@@ -218,3 +218,165 @@ async def test_previously_loaded_operation_is_refreshed(db_session, test_user):
             executor_terminated=True,
         )
     assert row.state == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_invalid_kind_and_empty_volume_sets_are_rejected():
+    db = session()
+    with pytest.raises(VolumeOperationError, match="invalid_operation"):
+        await acquire_volume_operations(
+            db,
+            volume_ids=[uuid.uuid4()],
+            owner_id=uuid.uuid4(),
+            operation_id=uuid.uuid4(),
+            kind="unknown",
+        )
+
+    db = session()
+    with pytest.raises(VolumeOperationError, match="invalid_operation"):
+        await acquire_volume_operations(
+            db,
+            volume_ids=[],
+            owner_id=uuid.uuid4(),
+            operation_id=uuid.uuid4(),
+            kind="writer",
+        )
+    db.flush.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_missing_volume_and_conflicting_redelivery_are_rejected():
+    id_ = uuid.uuid4()
+    db = session(result([Volume(id=id_)]))
+    with pytest.raises(VolumeOperationError, match="volume_unavailable"):
+        await acquire_volume_operations(
+            db,
+            volume_ids=[id_, uuid.uuid4()],
+            owner_id=uuid.uuid4(),
+            operation_id=uuid.uuid4(),
+            kind="writer",
+        )
+
+    existing = VolumeOperation(
+        volume_id=id_,
+        operation_id=uuid.uuid4(),
+        owner_id=uuid.uuid4(),
+        kind="backup",
+        state="reserved",
+    )
+    db = session(result([Volume(id=id_)]), result([existing]))
+    with pytest.raises(VolumeOperationError, match="operation_conflict"):
+        await acquire_volume_operations(
+            db,
+            volume_ids=[id_],
+            owner_id=uuid.uuid4(),
+            operation_id=existing.operation_id,
+            kind="backup",
+        )
+    db.flush.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_transition_rejects_unsupported_states_and_same_state_is_idempotent():
+    id_, operation, token = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    existing = VolumeOperation(
+        volume_id=id_,
+        operation_id=operation,
+        fencing_token=token,
+        kind="backup",
+        state="running",
+        helper_identity="helper-1",
+    )
+    db = session(
+        result([]),
+        result([existing]),
+        result([]),
+        result([]),
+        result([existing]),
+    )
+    with pytest.raises(VolumeOperationError, match="invalid_operation"):
+        await transition_volume_operation(
+            db,
+            volume_id=id_,
+            operation_id=operation,
+            fencing_token=token,
+            state="unknown",
+        )
+
+    assert (
+        await transition_volume_operation(
+            db,
+            volume_id=id_,
+            operation_id=operation,
+            fencing_token=token,
+            state="running",
+        )
+        is existing
+    )
+    db.flush.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("active_state", ["running", "recovery_required"])
+async def test_terminal_rows_cannot_move_back_to_reserved_or_running(active_state):
+    id_, operation, token = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    existing = VolumeOperation(
+        volume_id=id_,
+        operation_id=operation,
+        fencing_token=token,
+        kind="backup",
+        state=active_state,
+    )
+    db = session(result([]), result([existing]))
+    requested = "reserved" if active_state == "running" else "running"
+    with pytest.raises(VolumeOperationError, match="operation_conflict"):
+        await transition_volume_operation(
+            db,
+            volume_id=id_,
+            operation_id=operation,
+            fencing_token=token,
+            state=requested,
+            executor_terminated=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_helper_identity_is_fenced_on_transition():
+    id_, operation, token = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    existing = VolumeOperation(
+        volume_id=id_,
+        operation_id=operation,
+        fencing_token=token,
+        kind="backup",
+        state="running",
+        helper_identity="helper-1",
+    )
+    db = session(
+        result([]),
+        result([existing]),
+        result([]),
+        result([]),
+        result([existing]),
+    )
+    with pytest.raises(VolumeOperationError, match="operation_conflict"):
+        await transition_volume_operation(
+            db,
+            volume_id=id_,
+            operation_id=operation,
+            fencing_token=token,
+            state="failed",
+            executor_terminated=True,
+            helper_identity="helper-2",
+        )
+    assert existing.helper_identity == "helper-1"
+
+    row = await transition_volume_operation(
+        db,
+        volume_id=id_,
+        operation_id=operation,
+        fencing_token=token,
+        state="succeeded",
+        executor_terminated=True,
+        helper_identity="helper-1",
+    )
+    assert row.state == "succeeded"

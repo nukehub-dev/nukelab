@@ -684,3 +684,93 @@ class TestSystemMetricsCollectorEdgeCases:
                                                         result = await collector.collect()
 
         assert result["cpu_percent"] == 10.0
+
+
+def _patch_system_runtime(monkeypatch, *, disk_io=None, net_io=None):
+    import psutil
+
+    from app.services import system_metrics_collector as module
+
+    monkeypatch.setattr(psutil, "cpu_percent", lambda interval=None: 10.0)
+    monkeypatch.setattr(psutil, "cpu_count", lambda: 2)
+    monkeypatch.setattr(psutil, "getloadavg", lambda: (0.0, 0.0, 0.0))
+    monkeypatch.setattr(
+        psutil,
+        "virtual_memory",
+        lambda: mock.Mock(used=1, total=2, percent=50.0, available=1),
+    )
+    monkeypatch.setattr(psutil, "disk_usage", lambda path: mock.Mock(used=1, total=2))
+    monkeypatch.setattr(psutil, "disk_io_counters", lambda: disk_io)
+    monkeypatch.setattr(psutil, "net_io_counters", lambda: net_io)
+
+    async def no_client():
+        raise RuntimeError("no docker")
+
+    monkeypatch.setattr(module, "get_fresh_container_client", no_client)
+    monkeypatch.setattr(
+        "sqlalchemy.ext.asyncio.create_async_engine", lambda *args, **kwargs: mock.AsyncMock()
+    )
+    monkeypatch.setattr("sqlalchemy.orm.sessionmaker", lambda *args, **kwargs: _mock_session)
+    monkeypatch.setattr("asyncio.sleep", mock.AsyncMock())
+
+
+class TestSystemMetricsCacheAndConnectionBranches:
+    @pytest.fixture(autouse=True)
+    def cleanup_cache_files(self):
+        for f in ["/tmp/nukelab_disk_cache.json", "/tmp/nukelab_network_cache.json"]:
+            if os.path.exists(f):
+                os.remove(f)
+        yield
+        for f in ["/tmp/nukelab_disk_cache.json", "/tmp/nukelab_network_cache.json"]:
+            if os.path.exists(f):
+                os.remove(f)
+
+    @pytest.mark.asyncio
+    async def test_unreadable_cache_files_fall_back_to_zero_rates(self, monkeypatch):
+        collector = SystemMetricsCollector()
+        _patch_system_runtime(monkeypatch)
+        for name in ("nukelab_disk_cache.json", "nukelab_network_cache.json"):
+            with open(os.path.join("/tmp", name), "w") as handle:
+                handle.write("not-json")
+
+        result = await collector.collect()
+
+        assert result["disk_read_bytes"] == 0
+        assert result["network_rx_bytes"] == 0
+
+    @pytest.mark.asyncio
+    async def test_invalid_cache_timestamps_are_ignored(self, monkeypatch):
+        collector = SystemMetricsCollector()
+        _patch_system_runtime(
+            monkeypatch,
+            disk_io=mock.Mock(read_bytes=100, write_bytes=200),
+            net_io=mock.Mock(bytes_recv=100, bytes_sent=200),
+        )
+        for name in ("nukelab_disk_cache.json", "nukelab_network_cache.json"):
+            with open(os.path.join("/tmp", name), "w") as handle:
+                json.dump({"timestamp": "not-a-timestamp"}, handle)
+
+        result = await collector.collect()
+
+        assert result["disk_read_bytes"] == 0
+        assert result["network_tx_bytes"] == 0
+
+    @pytest.mark.asyncio
+    async def test_pgbouncer_settings_use_a_null_pool(self, monkeypatch):
+        from app.config import settings
+
+        collector = SystemMetricsCollector()
+        _patch_system_runtime(monkeypatch)
+        monkeypatch.setattr(settings, "database_pgbouncer_url", "postgresql+asyncpg://pool")
+
+        with mock.patch(
+            "sqlalchemy.ext.asyncio.create_async_engine",
+            return_value=mock.AsyncMock(),
+        ) as create_engine:
+            result = await collector.collect()
+
+        assert result["cpu_percent"] == 10.0
+        kwargs = create_engine.call_args.kwargs
+        assert kwargs["poolclass"].__name__ == "NullPool"
+        assert kwargs["connect_args"]["statement_cache_size"] == 0
+        assert callable(kwargs["connect_args"]["prepared_statement_name_func"])

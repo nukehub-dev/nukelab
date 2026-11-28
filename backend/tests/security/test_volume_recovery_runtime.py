@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2023-2026 NukeHub Developers
 # SPDX-License-Identifier: BSD-2-Clause
 
+import asyncio
 import hashlib
 import os
 from unittest.mock import AsyncMock
@@ -518,3 +519,340 @@ def test_completion_exposes_only_verified_numeric_metadata(runtime, monkeypatch)
 def test_runtime_limits_reject_invalid_or_unbounded_values(runtime, maximum):
     with pytest.raises(RuntimeRecoveryError, match="invalid_operation"):
         runtime._limits(maximum)
+
+
+def test_available_bytes_sanitizes_disk_errors(runtime, monkeypatch):
+    from app.services import volume_recovery_runtime as module
+
+    monkeypatch.setattr(module.shutil, "disk_usage", lambda path: (_ for _ in ()).throw(OSError()))
+    with pytest.raises(RuntimeRecoveryError, match="storage_unavailable") as caught:
+        runtime.available_bytes()
+    assert caught.value.executor_terminated
+
+
+@pytest.mark.asyncio
+async def test_check_helper_requires_a_pinned_local_identity(runtime):
+    runtime.driver.resolve_image.return_value = {"local_id": "not-a-digest"}
+    with pytest.raises(RuntimeRecoveryError, match="helper_unavailable"):
+        await runtime.check_helper()
+
+    runtime.driver.resolve_image.side_effect = RuntimeError("offline")
+    with pytest.raises(RuntimeRecoveryError, match="helper_unavailable"):
+        await runtime.check_helper()
+
+
+@pytest.mark.asyncio
+async def test_assert_detached_rejects_unbounded_container_listing(runtime):
+    runtime.driver.list_containers.return_value = None
+    with pytest.raises(RuntimeRecoveryError, match="runtime_inspection_unavailable"):
+        await runtime.assert_detached("source")
+
+    runtime.driver.list_containers.return_value = [None]
+    with pytest.raises(RuntimeRecoveryError, match="runtime_inspection_unavailable"):
+        await runtime.assert_detached("source")
+
+    runtime.driver.list_containers.return_value = [{"Id": 1}]
+    with pytest.raises(RuntimeRecoveryError, match="runtime_inspection_unavailable"):
+        await runtime.assert_detached("source")
+
+
+@pytest.mark.asyncio
+async def test_capture_rejects_invalid_volume_names(runtime):
+    ids = operation()
+    with pytest.raises(RuntimeRecoveryError, match="invalid_operation"):
+        await runtime.capture(ids[0], ids[1], "invalid name", ids[2], max_logical_bytes=1024)
+
+
+@pytest.mark.asyncio
+async def test_capture_rejects_invalid_operation_identifiers(runtime):
+    with pytest.raises(RuntimeRecoveryError, match="invalid_operation") as caught:
+        await runtime.capture(
+            "not-a-uuid", str(uuid4()), "source", str(uuid4()), max_logical_bytes=1024
+        )
+    assert caught.value.executor_terminated
+
+
+@pytest.mark.asyncio
+async def test_capture_sanitizes_storage_errors(runtime, monkeypatch):
+    ids = operation()
+
+    def explode(relative, *, create=False):
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(runtime, "_directory", explode)
+    with pytest.raises(RuntimeRecoveryError) as caught:
+        await runtime.capture(ids[0], ids[1], "source", ids[2], max_logical_bytes=1024)
+    assert caught.value.code == "storage_unavailable"
+    assert caught.value.executor_terminated
+
+
+@pytest.mark.asyncio
+async def test_capture_defers_when_helper_inspection_fails(runtime):
+    ids = operation()
+    runtime.driver.get_container_by_name.side_effect = RuntimeError("daemon offline")
+    with pytest.raises(RuntimeRecoveryError) as caught:
+        await runtime.capture(ids[0], ids[1], "source", ids[2], max_logical_bytes=1024)
+    assert caught.value.code == "recovery_required"
+    assert not caught.value.executor_terminated
+
+
+@pytest.mark.asyncio
+async def test_capture_detects_a_conflicting_intent_marker(runtime):
+    ids = operation()
+    work = runtime.storage_root / "backups" / ids[2]
+    work.mkdir(parents=True)
+    (work / "intent.json").write_text('{"operation_id": "different"}')
+    with pytest.raises(RuntimeRecoveryError) as caught:
+        await runtime.capture(ids[0], ids[1], "source", ids[2], max_logical_bytes=1024)
+    assert caught.value.code == "artifact_conflict"
+    assert caught.value.executor_terminated
+
+
+@pytest.mark.asyncio
+async def test_capture_requires_an_exact_source_volume(runtime):
+    ids = operation()
+    runtime.driver.get_volume.return_value = None
+    with pytest.raises(RuntimeRecoveryError) as caught:
+        await runtime.capture(ids[0], ids[1], "source", ids[2], max_logical_bytes=1024)
+    assert caught.value.code == "recovery_required"
+    assert not caught.value.executor_terminated
+    runtime.driver.create_recovery_helper.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_restore_rejects_an_invalid_checksum_before_runtime_io(runtime):
+    ids = operation()
+    (runtime.storage_root / "backups" / ids[2]).mkdir(parents=True)
+    with pytest.raises(RuntimeRecoveryError) as caught:
+        await runtime.restore(
+            ids[0], ids[1], "source", ids[2], "not-a-sha256", max_logical_bytes=1024
+        )
+    assert caught.value.code == "artifact_corrupt"
+    runtime.driver.create_recovery_helper.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_restore_requires_a_new_labelled_destination_volume(runtime):
+    ids = operation()
+    (runtime.storage_root / "backups" / ids[2]).mkdir(parents=True)
+    runtime.driver.get_volume.side_effect = [
+        None,
+        None,
+        {"Name": "source", "Labels": {}},
+    ]
+    with pytest.raises(RuntimeRecoveryError) as caught:
+        await runtime.restore(ids[0], ids[1], "source", ids[2], "b" * 64, max_logical_bytes=1024)
+    assert caught.value.code == "recovery_required"
+    assert not caught.value.executor_terminated
+
+
+@pytest.mark.asyncio
+async def test_restore_rejects_a_mismatched_completion_checksum(runtime, monkeypatch):
+    ids = operation()
+    (runtime.storage_root / "backups" / ids[2]).mkdir(parents=True)
+    runtime.driver.get_volume.side_effect = [
+        None,
+        None,
+        {"Name": "source", "Labels": runtime._labels(*ids)},
+    ]
+    exited(runtime, ids)
+    monkeypatch.setattr(
+        runtime,
+        "_metadata",
+        lambda *args: {
+            "sha256": "a" * 64,
+            "compressed_bytes": 20,
+            "logical_bytes": 4,
+            "member_count": 1,
+        },
+    )
+    with pytest.raises(RuntimeRecoveryError) as caught:
+        await runtime.restore(ids[0], ids[1], "source", ids[2], "b" * 64, max_logical_bytes=1024)
+    assert caught.value.code == "helper_failed"
+    assert caught.value.executor_terminated
+    assert caught.value.artifacts_removed
+
+
+@pytest.mark.asyncio
+async def test_capture_rejects_non_regular_and_unhashed_archives(runtime, monkeypatch):
+    ids = operation()
+    runtime.driver.get_volume.return_value = {"Name": "source", "Mountpoints": []}
+    exited(runtime, ids)
+
+    async def create_directory(*args, **kwargs):
+        (runtime.storage_root / "backups" / ids[2] / "archive.tar.gz").mkdir()
+        return 0
+
+    runtime.driver.wait_recovery_helper.side_effect = create_directory
+    monkeypatch.setattr(
+        runtime,
+        "_metadata",
+        lambda *args: {
+            "sha256": "d" * 64,
+            "compressed_bytes": 1,
+            "logical_bytes": 1,
+            "member_count": 1,
+        },
+    )
+    with pytest.raises(RuntimeRecoveryError) as caught:
+        await runtime.capture(ids[0], ids[1], "source", ids[2], max_logical_bytes=1024)
+    assert caught.value.code == "helper_failed"
+    assert caught.value.executor_terminated
+
+    (runtime.storage_root / "backups" / ids[2]).mkdir(parents=True, exist_ok=True)
+    payload = b"payload"
+
+    async def create_archive(*args, **kwargs):
+        archive = runtime.storage_root / "backups" / ids[2] / "archive.tar.gz"
+        archive.write_bytes(payload)
+        if os.geteuid() == 0:
+            os.chown(archive, 65532, 65532)
+        return 0
+
+    runtime.driver.wait_recovery_helper.side_effect = create_archive
+    monkeypatch.setattr(
+        runtime,
+        "_metadata",
+        lambda *args: {
+            "sha256": "e" * 64,
+            "compressed_bytes": len(payload),
+            "logical_bytes": 1,
+            "member_count": 1,
+        },
+    )
+    with pytest.raises(RuntimeRecoveryError) as caught:
+        await runtime.capture(ids[0], ids[1], "source", ids[2], max_logical_bytes=1024)
+    assert caught.value.code == "helper_failed"
+    assert caught.value.executor_terminated
+
+
+@pytest.mark.asyncio
+async def test_helper_failure_and_unproven_termination_retain_the_guard(runtime):
+    ids = operation()
+    exited(runtime, ids)
+    runtime.driver.wait_recovery_helper.return_value = 1
+    with pytest.raises(RuntimeRecoveryError) as caught:
+        await runtime.capture(ids[0], ids[1], "source", ids[2], max_logical_bytes=1024)
+    assert caught.value.code == "helper_failed"
+    assert caught.value.executor_terminated
+    assert caught.value.artifacts_removed
+
+    runtime.driver.wait_recovery_helper.return_value = 0
+    runtime.driver.get_container_info.return_value = {
+        "Image": IMAGE,
+        "Config": {"Labels": {}},
+        "State": {"Running": True},
+    }
+    with pytest.raises(RuntimeRecoveryError) as caught:
+        await runtime.capture(ids[0], ids[1], "source", ids[2], max_logical_bytes=1024)
+    assert caught.value.code == "recovery_required"
+    assert not caught.value.executor_terminated
+
+
+@pytest.mark.asyncio
+async def test_terminated_helper_inspection_branches(runtime):
+    ids = operation()
+    labels = runtime._labels(*ids)
+    runtime.image = IMAGE
+
+    runtime.driver.get_container_info.side_effect = ContainerDriverError("missing", status=404)
+    assert await runtime._terminated("helper", labels) is True
+
+    runtime.driver.get_container_info.side_effect = ContainerDriverError("offline", status=500)
+    assert await runtime._terminated("helper", labels) is False
+
+    runtime.driver.get_container_info.side_effect = None
+    runtime.driver.get_container_info.return_value = None
+    assert await runtime._terminated("helper", labels) is True
+
+    owned_running = {
+        "Image": IMAGE,
+        "Config": {"Labels": labels},
+        "State": {"Running": True},
+    }
+    runtime.driver.get_container_info.side_effect = [owned_running, None]
+    assert await runtime._terminated("helper", labels, stop=True) is True
+    runtime.driver.stop_container.assert_awaited_once_with("helper", timeout=10)
+
+    runtime.driver.get_container_info.side_effect = [
+        owned_running,
+        {"Image": IMAGE, "Config": {"Labels": {}}, "State": {"Running": True}},
+    ]
+    assert await runtime._terminated("helper", labels, stop=True) is False
+
+    owned_exited = {
+        "Image": IMAGE,
+        "Config": {"Labels": labels},
+        "State": {"Running": False, "Status": "exited"},
+    }
+    runtime.driver.get_container_info.side_effect = [owned_running, owned_exited]
+    assert await runtime._terminated("helper", labels, stop=True) is True
+
+
+@pytest.mark.asyncio
+async def test_cancelled_execution_is_re_raised_after_proven_cleanup(runtime):
+    ids = operation()
+    exited(runtime, ids)
+    runtime.driver.wait_recovery_helper.side_effect = asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        await runtime.capture(ids[0], ids[1], "source", ids[2], max_logical_bytes=1024)
+    assert not (runtime.storage_root / "backups" / ids[2]).exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [OSError("busy"), RuntimeError("unexpected")])
+async def test_cleanup_failures_never_claim_removal(runtime, monkeypatch, failure):
+    ids = operation()
+    exited(runtime, ids)
+    runtime.driver.wait_recovery_helper.side_effect = TimeoutError
+
+    from app.services import volume_recovery_runtime as module
+
+    def explode(path):
+        raise failure
+
+    monkeypatch.setattr(module.shutil, "rmtree", explode)
+    with pytest.raises(RuntimeRecoveryError) as caught:
+        await runtime.capture(ids[0], ids[1], "source", ids[2], max_logical_bytes=1024)
+    assert caught.value.code == "helper_failed"
+    assert caught.value.executor_terminated
+    assert not caught.value.artifacts_removed
+
+
+@pytest.mark.asyncio
+async def test_delete_artifact_missing_path_and_malformed_runtime(runtime):
+    assert await runtime.delete_artifact(str(uuid4())) is None
+
+    backup = str(uuid4())
+    path = runtime.storage_root / "backups" / backup
+    path.mkdir(parents=True)
+    runtime.driver.list_containers.return_value = [None]
+    with pytest.raises(RuntimeRecoveryError, match="artifact_cleanup_failed"):
+        await runtime.delete_artifact(backup)
+
+    runtime.driver.list_containers.return_value = [{"Id": "container"}]
+    runtime.driver.get_container_info.return_value = {}
+    with pytest.raises(RuntimeRecoveryError, match="artifact_cleanup_failed"):
+        await runtime.delete_artifact(backup)
+    assert path.exists()
+
+
+def test_directory_creation_chowns_platform_owned_components(tmp_path, monkeypatch):
+    from app.services import volume_recovery_runtime as module
+
+    mapped_owner(monkeypatch)
+    monkeypatch.setattr(module.os, "getuid", lambda: 0)
+    chown_calls = []
+    monkeypatch.setattr(
+        module.os,
+        "chown",
+        lambda path, uid, gid: chown_calls.append((path, uid, gid)),
+    )
+    value = VolumeRecoveryRuntime(AsyncMock(), storage_root=tmp_path, host_root="/host")
+    monkeypatch.setattr(value, "_storage", lambda: tmp_path)
+
+    directory = value._directory("backups/" + str(uuid4()), create=True)
+
+    assert directory.exists()
+    assert chown_calls and chown_calls[0][1:] == (65532, 65532)
