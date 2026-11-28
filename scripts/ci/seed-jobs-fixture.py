@@ -244,6 +244,17 @@ async def _seed() -> dict[str, object]:
                 "paid_rate_per_hour": PAID_RATE_PER_HOUR,
                 "filler_plan_slug": FILLER_PLAN_SLUG,
                 "filler_plan_id": str(filler.id),
+                "plans": {
+                    "zero_cost": {"slug": JOBS_PLAN_SLUG, "id": str(plan.id)},
+                    "paid": {
+                        "slug": PAID_PLAN_SLUG,
+                        "id": str(paid.id),
+                        "rate_per_hour": PAID_RATE_PER_HOUR,
+                    },
+                    "filler": {"slug": FILLER_PLAN_SLUG, "id": str(filler.id)},
+                },
+                "admin_username": admin_username,
+                "admin_balance": int(admin.nuke_balance or 0),
                 "environment_slug": ENVIRONMENT_SLUG,
                 "environment_name": ENVIRONMENT_NAME,
                 "environment_id": str(template.id),

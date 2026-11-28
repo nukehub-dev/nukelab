@@ -5,9 +5,10 @@
 Reproducible helpers used by the GitHub Actions workflows. `e2e-stack.sh`
 builds, starts, waits on, and stops the disposable production stack that runs
 the browser suite; the same commands work on a local checkout.
-`seed-jobs-fixture.py` seeds the zero-cost batch-job plans and approved
-local-identity revision used by the job browser lane, and `jobs-drill.sh` runs
-the opt-in worker/broker interruption drill. The same commands work locally.
+`seed-jobs-fixture.py` seeds the zero-cost and paid batch-job plans and the
+approved local-identity revision used by the job browser and drill lanes, and
+`jobs-drill.sh` runs the opt-in checkpoint interruption drill. The same
+commands work locally.
 
 ## Ownership
 
@@ -48,15 +49,42 @@ remain owned by `.github/workflows/` and their respective domains.
   `jobs-e2e-cpu`, `jobs-e2e-paid`, and `jobs-e2e-filler` plans plus the
   `jobs-e2e-runtime` template and an approved local-identity revision, and
   raises the disposable admin’s balance to the fixture minimum. It prints one
-  JSON object with fixture ids and never prints secrets or environment values.
+  JSON object with fixture ids (including `paid_plan_id`, `paid_rate_per_hour`
+  and a `plans` map), admin balance and no secrets or environment values.
 - `jobs-drill.sh` assumes a dedicated running stack unless `--start` or
-  `--build` is passed. It submits one real zero-cost job, interrupts
-  `celery-worker` (default) or `redis`, restarts it, and asserts one job row,
-  one create/start event, one terminal result, one completed volume guard and
-  no negative credit transactions from the database, API and Docker events.
-  `--dry-run` performs read-only preflight, `--stop` stops the stack, and the
-  default run leaves an already-running stack alone except for its own volume
-  and containers.
+  `--build` is passed. The default `--scenario running` submits one real
+  zero-cost job, interrupts `celery-worker` (default) or `redis`, restarts it,
+  and asserts one job row, one create/start event, one terminal result, one
+  completed volume guard and no negative credit transactions from the database,
+  API and Docker events. `--dry-run` performs read-only preflight, `--stop`
+  stops the stack, and the default run leaves an already-running stack alone
+  except for its own volume and containers.
+- `--scenario` also selects `reserved`, `prepared`, `created`,
+  `start_requested`, `post_execution`, `before_admission`, or `all`. Pre-start
+  checkpoints use the production admission advisory lock as a disposable
+  checkpoint gate: it is taken only while the worker is stopped, is released
+  after the checkpoint is recorded, and never adds a production pause hook.
+  `reserved` and `prepared` assert zero creates and zero starts and may retain
+  `recovery_required` protection; the drill records that state before purging
+  only its own disposable row and volume. `created` asserts one create, zero
+  starts and a proof-backed zero-usage terminal result when the monitor can
+  prove the exact unstarted object. `post_execution` runs a short job without
+  the scheduler or monitor, waits for the container to exit, then stops the
+  worker before the terminal transaction. `before_admission` queues the job
+  with the worker stopped, restarts Redis, then proves the queued job ran
+  exactly once after service returns.
+- `--billing paid` submits the seeded paid plan and asserts one settled
+  `credit_holds` row, a charge between one and the authorized amount, one
+  `batch_job_usage` ledger entry, a refund equal to authorized minus charged,
+  and no negative balance or unexpected negative transaction. It requires
+  `BATCH_JOBS_ALLOW_PAID_PLANS=true` and is supported only for running
+  scenarios. `--interrupt broker` applies to running and start-requested
+  checkpoints; `before_admission` always exercises broker loss, and pre-start
+  checkpoints and post-execution stop the worker directly.
+- `--evidence-dir` writes one bounded JSON object per scenario; the nightly
+  workflow uploads those files even when the drill fails. `--scenario all` runs
+  the zero-cost checkpoint sequence and, when paid plans are enabled, the paid
+  running scenario in one invocation.
 - The batch-job browser lane runs with `E2E_JOBS_RUNTIME=1` and, in CI,
   `E2E_JOBS_CAPACITY=1`; capacity occupation requires a dedicated stack whose
   `RESOURCE_POOL_CPU` matches the seeded filler plan. The CI lane also sets
@@ -90,9 +118,17 @@ python3 -m py_compile scripts/ci/seed-jobs-fixture.py
 ```
 
 The drill is opt-in: `.github/workflows/jobs-drill.yml` runs nightly and on
-manual dispatch, never on the default pull-request path. Reproduce it locally
-on a disposable host with
-`./scripts/ci/jobs-drill.sh --build --stop` after preparing `.env`.
+manual dispatch, never on the default pull-request path. The workflow enables
+paid plans on its disposable stack and dispatches `checkpoint`, `billing` and
+`interrupt` inputs. It uploads per-scenario evidence even when the drill fails.
+Reproduce it locally on a disposable host after preparing `.env`:
+
+```bash
+./scripts/ci/jobs-drill.sh --build --stop
+./scripts/ci/jobs-drill.sh --scenario created --interrupt worker
+./scripts/ci/jobs-drill.sh --scenario running --billing paid
+./scripts/ci/jobs-drill.sh --scenario all --evidence-dir /tmp/jobs-evidence
+```
 
 ## Child NAD Index
 

@@ -330,6 +330,47 @@ returns 409 `job_not_reconcilable`; an already-terminal row is an idempotent
 required before an applied transition, while a post-mutation audit failure is
 best-effort so a durable result is not reported as a server error.
 
+## Interruption drill
+
+`scripts/ci/jobs-drill.sh` is the opt-in disposable-stack gate for crash
+behavior. Its default `--scenario running` keeps the worker/broker interruption
+after the job reaches `running`. The other selectable checkpoints are:
+
+- `reserved`: admission committed, no create checkpoint yet. The drill holds
+  the production admission advisory lock only on the disposable stack while the
+  worker is stopped, starts the worker, confirms a waiting runtime, and stops
+  the worker at the recorded checkpoint. Cancellation then either settles a
+  proved zero-usage terminal result or retains `recovery_required`; the drill
+  records that state without calling a production release path.
+- `prepared`: the create claim is recorded, preparation is complete, and no
+  main container exists. It asserts zero create/start events and one job row.
+- `created`: the main container exists but its start checkpoint has not
+  committed. It asserts one create event, zero start events, and, when the
+  monitor can prove the exact unstarted object, a zero-usage terminal result
+  with exact-object cleanup. Otherwise it records retained recovery.
+- `start_requested`: the start request and container start are observed before
+  the worker is interrupted. It asserts one start and one proof-backed terminal
+  result without a duplicate runtime.
+- `post_execution`: a short job runs without the monitor, is observed to exit,
+  and the worker is then interrupted before the terminal transaction. The
+  natural result is preserved; a timeout is a failure.
+- `before_admission`: the job is submitted with the worker stopped, Redis is
+  restarted, and service is restored. The durable queued row must later run and
+  finalize exactly once.
+
+`--billing paid` runs the seeded paid plan through the running interruption and
+asserts one settled `credit_holds` row, a charge between one and the authorized
+amount, one `batch_job_usage` ledger entry, a refund equal to authorized minus
+charged, and no negative balance or unexpected negative credit transaction. It
+requires `BATCH_JOBS_ALLOW_PAID_PLANS=true` on the disposable stack.
+`--scenario all` runs the checkpoint sequence in one invocation and writes one
+JSON evidence file per scenario; `.github/workflows/jobs-drill.yml` uploads
+that directory and enables paid plans. The gate uses only PostgreSQL, the API
+and Docker (including container events); production code has no drill pause
+hook. A retained `recovery_required` result is recorded as evidence and then
+removed with only the drill's own disposable job row and volume; the drill
+never calls a production force-release path.
+
 ## Logs and retention
 
 The runtime captures at most the last 5,000 container log lines and then keeps at
@@ -450,9 +491,11 @@ Carried gaps:
 - An over-cap write on XFS project-quota storage still needs target-storage
   evidence. The capability gate can fail the pilot closed when enforcement is
   required.
-- The interruption drill currently kills the worker/broker while the job is
-  running; reserve-before-create, created-before-start, and pre-admission broker
-  loss variants are not separately exercised.
+- The interruption drill supports running, reserved, prepared, created,
+  start-requested, post-execution and pre-admission checkpoints plus a paid
+  running scenario. The expanded checkpoint sequence and paid interruption have
+  not yet run on a GitHub runner; `reserved` and `prepared` may honestly retain
+  `recovery_required` protection instead of force-releasing it.
 - No staging pinned upgrade/rollback/off-host restore rehearsal, and no registry
   `preload_only` staging proof.
 - Paid plans remain disabled by default and the new paid path has not yet run on

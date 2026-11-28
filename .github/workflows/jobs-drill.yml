@@ -1,17 +1,38 @@
 name: Batch Job Interruption Drill
 
-# Opt-in recovery drill. It kills the Celery worker (or Redis broker) while a
-# real job is running, restarts it, and proves exactly-once finalization from
-# PostgreSQL, the API and Docker events. This is too destructive for the
-# default pull-request path, so it runs nightly or on manual dispatch only.
+# Opt-in recovery drill. It interrupts the Celery worker (or Redis broker) at a
+# selected batch-job checkpoint, restores service, and proves exactly-once
+# finalization (or honest retained recovery) from PostgreSQL, the API and
+# Docker events. This is too destructive for the default pull-request path, so
+# it runs nightly or on manual dispatch only.
 
 on:
   schedule:
     - cron: '0 3 * * *'
   workflow_dispatch:
     inputs:
+      checkpoint:
+        description: 'Checkpoint sequence or single interruption checkpoint'
+        type: choice
+        options:
+          - all
+          - running
+          - reserved
+          - prepared
+          - created
+          - start_requested
+          - post_execution
+          - before_admission
+        default: all
+      billing:
+        description: 'Billing mode for the running checkpoint'
+        type: choice
+        options:
+          - zero_cost
+          - paid
+        default: zero_cost
       interrupt:
-        description: 'Process to interrupt during the running job'
+        description: 'Process to interrupt for running-style checkpoints'
         type: choice
         options:
           - worker
@@ -53,14 +74,19 @@ jobs:
       # Disposable drill stack only; production defaults stay disabled.
       BATCH_JOBS_SUBMISSION_ENABLED: "true"
       BATCH_JOBS_ALLOWED_USER_IDS: ""
+      BATCH_JOBS_ALLOW_PAID_PLANS: "true"
       BATCH_JOBS_DISPATCH_INTERVAL_SECONDS: "2"
-      BATCH_JOBS_MONITOR_INTERVAL_SECONDS: "2"
+      # The post-execution checkpoint stops the worker after the short job
+      # exits and before monitor finalization; a wider monitor interval gives
+      # the drill a bounded window in which to record the exit first.
+      BATCH_JOBS_MONITOR_INTERVAL_SECONDS: "30"
       BATCH_JOBS_RECOVERY_INTERVAL_SECONDS: "5"
       E2E_RUNTIME_IMAGE: nukelab-e2e-runtime:a
       BASE_URL: http://127.0.0.1:8080
       TEST_ADMIN_USERNAME: admin
       TEST_ADMIN_PASSWORD: admin123
       JOBS_DRILL_TIMEOUT_SECONDS: "300"
+      JOBS_DRILL_EVIDENCE_DIR: ${{ runner.temp }}/jobs-drill-evidence
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -89,8 +115,15 @@ jobs:
 
       - name: Run interruption drill
         env:
+          CHECKPOINT: ${{ github.event.inputs.checkpoint || 'all' }}
+          BILLING: ${{ github.event.inputs.billing || 'zero_cost' }}
           INTERRUPT_TARGET: ${{ github.event.inputs.interrupt || 'worker' }}
-        run: ./scripts/ci/jobs-drill.sh --build --stop --interrupt "$INTERRUPT_TARGET"
+        run: >-
+          ./scripts/ci/jobs-drill.sh --build --stop
+          --checkpoint "$CHECKPOINT"
+          --billing "$BILLING"
+          --interrupt "$INTERRUPT_TARGET"
+          --evidence-dir "$JOBS_DRILL_EVIDENCE_DIR"
 
       - name: Collect stack logs
         if: failure()
@@ -105,6 +138,15 @@ jobs:
               docker logs --tail 400 "$name" > "$RUNNER_TEMP/nukelab-ci-logs/${name}.log" 2>&1 || true
             fi
           done
+
+      - name: Upload drill evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: jobs-drill-evidence
+          path: ${{ runner.temp }}/jobs-drill-evidence/
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Upload drill logs
         if: failure()

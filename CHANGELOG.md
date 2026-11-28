@@ -63,6 +63,13 @@ section.
   instead of advertising an unenforced writable limit.
 - An explicit `@jobs-runtime` real-stack browser gate, a disposable fixture
   seeder, and an opt-in worker/broker interruption drill workflow.
+- A checkpoint-selectable batch-job interruption drill: reserved, prepared,
+  created-before-start, start-requested, post-execution and pre-admission broker
+  loss scenarios, plus a paid interruption settlement check. The drill writes
+  one JSON evidence file per scenario when an evidence directory is configured,
+  keeps the default running scenario unchanged, and uses the production
+  admission lock only as a disposable checkpoint gate without adding a
+  production pause hook.
 - Paid batch jobs (gated): with `BATCH_JOBS_ALLOW_PAID_PLANS=true`, an eligible
   nonzero-cost plan freezes its hourly rate, creates one spendable-credit hold
   for the maximum runtime, and settles actual runtime at terminal proof. Unused
@@ -151,9 +158,10 @@ section.
   remain off until `BATCH_JOBS_ALLOW_PAID_PLANS=true` is explicitly set. Paid
   access follows plan visibility; restrict the paid plan to the intended role or
   cohort.
-- The new explicit real-stack CI browser job and the nightly interruption-drill
-  workflow have not yet run on a GitHub runner. No staging pinned upgrade,
-  rollback, off-host restore, or registry `preload_only` rehearsal has completed.
+- The new explicit real-stack CI browser job and the expanded nightly
+  interruption-drill checkpoint set have not yet run on a GitHub runner. No
+  staging pinned upgrade, rollback, off-host restore, or registry `preload_only`
+  rehearsal has completed.
 - The real-stack zero-cost and paid jobs, worker/broker interruption drills, and
   last-slot/volume race suites passed locally on a disposable Docker stack. An
   actual over-cap write on XFS project-quota storage still needs target-storage
