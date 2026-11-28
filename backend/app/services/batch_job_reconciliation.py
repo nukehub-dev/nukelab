@@ -32,17 +32,19 @@ from app.core.logging import get_logger
 from app.core.time_utils import utc_now
 from app.models.batch_job import TERMINAL_JOB_STATES, BatchJob
 from app.models.system_setting import SystemSetting
-from app.services.batch_job_finalizer import BatchJobFinalizer
+from app.services.batch_job_finalizer import BatchJobFinalizer, JobReleaseProof
 from app.services.batch_job_monitor import BatchJobMonitorService
 from app.services.batch_job_runtime import (
     JobStateSnapshot,
     classify_exit,
     container_status,
+    executor_liveness,
 )
 
 logger = get_logger(__name__)
 
 SCAN_STATE_KEY = "batch_jobs_recovery_scan_state"
+SCAN_CURSOR_KEY = "batch_jobs_recovery_scan_cursor"
 _RECOVERY_STATES = ("starting", "running", "cancelling", "recovery_required")
 _TERMINAL_STATES = frozenset(TERMINAL_JOB_STATES)
 _ACTIVE_STATES = frozenset(_RECOVERY_STATES)
@@ -98,6 +100,7 @@ class BatchJobReconcileDecision:
     liveness: JobReconcileLiveness
     observed_started_at: datetime | None = None
     observed_finished_at: datetime | None = None
+    release_proof: JobReleaseProof | None = None
 
     def __post_init__(self) -> None:
         for value in (self.state, self.reason_code, self.proof_source):
@@ -109,6 +112,10 @@ class BatchJobReconcileDecision:
             raise ValueError("Invalid batch job runtime state")
         if self.liveness not in ("alive", "stopped", "ambiguous"):
             raise ValueError("Invalid batch job liveness")
+        if self.terminal_state is not None and self.release_proof is None:
+            raise ValueError("A terminal decision requires a release proof")
+        if self.terminal_state is None and self.release_proof is not None:
+            raise ValueError("A non-terminal decision cannot carry a release proof")
 
 
 def _safe_code(value: object) -> str:
@@ -128,12 +135,33 @@ def _exit_code(info: dict) -> int | None:
     return value if type(value) is int else None
 
 
-def _fresh(value: datetime | None, *, now: datetime, stale_seconds: int) -> bool:
-    if not isinstance(value, datetime):
-        return False
-    if value.tzinfo is not None:
-        value = value.astimezone(UTC).replace(tzinfo=None)
-    return now - value < timedelta(seconds=stale_seconds)
+def _decode_cursor(raw: object) -> tuple[datetime, uuid.UUID] | None:
+    if not isinstance(raw, str) or len(raw) > 512:
+        return None
+    try:
+        value = json.loads(raw)
+        if not isinstance(value, dict) or set(value) != {"version", "created_at", "id"}:
+            return None
+        if type(value["version"]) is not int or value["version"] != 1:
+            return None
+        created_at = datetime.fromisoformat(value["created_at"])
+        if created_at.tzinfo is not None:
+            created_at = created_at.astimezone(UTC).replace(tzinfo=None)
+        return created_at, uuid.UUID(value["id"])
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        return None
+
+
+def _encode_cursor(cursor: tuple[datetime, uuid.UUID]) -> str:
+    created_at, job_id = cursor
+    return json.dumps(
+        {
+            "version": 1,
+            "created_at": created_at.isoformat(),
+            "id": str(job_id),
+        },
+        sort_keys=True,
+    )
 
 
 def _job_decision(
@@ -148,6 +176,7 @@ def _job_decision(
     liveness: JobReconcileLiveness = "ambiguous",
     observed_started_at: datetime | None = None,
     observed_finished_at: datetime | None = None,
+    release_proof: JobReleaseProof | None = None,
 ) -> BatchJobReconcileDecision:
     return BatchJobReconcileDecision(
         job_id=job_id,
@@ -160,6 +189,7 @@ def _job_decision(
         liveness=liveness,
         observed_started_at=observed_started_at,
         observed_finished_at=observed_finished_at,
+        release_proof=release_proof,
     )
 
 
@@ -199,15 +229,15 @@ class BatchJobReconciliationService:
             return _job_decision(job_id, state=state, reason_code="job_not_reconcilable")
 
         liveness = await self._executor_liveness(snapshot)
-        lookup = await self.runtime.lookup_container(snapshot)
-        if lookup.status in ("unavailable", "mismatch"):
+        evidence = await self.runtime.inspect_evidence(snapshot)
+        if evidence.state in ("unavailable", "conflict"):
             return _job_decision(
                 job_id,
                 state=state,
                 reason_code="runtime_unverifiable",
                 liveness=liveness,
             )
-        if lookup.status == "missing":
+        if evidence.state == "absent":
             if not _checkpoint_recorded(snapshot):
                 return _job_decision(
                     job_id,
@@ -224,6 +254,28 @@ class BatchJobReconciliationService:
                     runtime_state="absent",
                     liveness=liveness,
                 )
+            if liveness != "stopped":
+                return _job_decision(
+                    job_id,
+                    state=state,
+                    reason_code="runtime_unverifiable",
+                    runtime_state="absent",
+                    liveness=liveness,
+                )
+            proof = await self.runtime.build_release_proof(
+                snapshot,
+                kind="absent",
+                evidence=evidence,
+                liveness="stopped",
+            )
+            if proof is None:
+                return _job_decision(
+                    job_id,
+                    state=state,
+                    reason_code="runtime_unverifiable",
+                    runtime_state="absent",
+                    liveness=liveness,
+                )
             return _job_decision(
                 job_id,
                 state=state,
@@ -237,15 +289,16 @@ class BatchJobReconciliationService:
                 # the last fenced observation instead of charging until the
                 # operator happens to reconcile.
                 observed_finished_at=snapshot.heartbeat_at or snapshot.state_changed_at,
+                release_proof=proof,
             )
-        if lookup.info is None or lookup.container_id is None:
+        if evidence.info is None or evidence.container_id is None:
             return _job_decision(
                 job_id,
                 state=state,
                 reason_code="runtime_unverifiable",
                 liveness=liveness,
             )
-        if snapshot.container_id is None or lookup.container_id != snapshot.container_id:
+        if snapshot.container_id is None or evidence.container_id != snapshot.container_id:
             # Inspection may find a deterministic-name collision, but adopting a
             # different runtime identity is a mutation the classifier must not make.
             return _job_decision(
@@ -256,7 +309,7 @@ class BatchJobReconciliationService:
                 liveness=liveness,
             )
 
-        status = container_status(lookup.info)
+        status = container_status(evidence.info)
         if status == "running":
             return _job_decision(
                 job_id,
@@ -267,7 +320,7 @@ class BatchJobReconciliationService:
                 liveness=liveness,
             )
         if status == "exited":
-            exit_code = _exit_code(lookup.info)
+            exit_code = _exit_code(evidence.info)
             if exit_code is None:
                 return _job_decision(
                     job_id,
@@ -282,9 +335,24 @@ class BatchJobReconciliationService:
                 else None
             )
             terminal, _outcome, reason, observed_exit, observed_started, observed_finished = (
-                classify_exit(snapshot, lookup.info, forced=forced)
+                classify_exit(snapshot, evidence.info, forced=forced)
             )
             if terminal not in ("succeeded", "failed", "cancelled", "timed_out"):
+                return _job_decision(
+                    job_id,
+                    state=state,
+                    reason_code="runtime_unverifiable",
+                    runtime_state="present",
+                    liveness=liveness,
+                )
+            proof = await self.runtime.build_release_proof(
+                snapshot,
+                kind="exited",
+                evidence=evidence,
+                exit_code=observed_exit,
+                finished_at=observed_finished,
+            )
+            if proof is None:
                 return _job_decision(
                     job_id,
                     state=state,
@@ -303,6 +371,7 @@ class BatchJobReconciliationService:
                 liveness=liveness,
                 observed_started_at=observed_started,
                 observed_finished_at=observed_finished,
+                release_proof=proof,
             )
         if status == "created":
             return _job_decision(
@@ -321,50 +390,132 @@ class BatchJobReconciliationService:
         )
 
     async def _executor_liveness(self, snapshot: JobStateSnapshot) -> JobReconcileLiveness:
-        """Judge the job's fenced executor claim from its heartbeat age.
+        """Judge the job's fenced executor claim from process registration.
 
-        The per-job ``heartbeat_at`` is the executor claim. A live process that
-        is no longer refreshing this job does not hold the claim, so the process
-        registry must not block an otherwise proof-backed absent runtime.
+        A stale per-job ``heartbeat_at`` is an inspection trigger, not proof
+        that the executor stopped. The worker registry's process/container
+        incarnation decides; a missing or stale registry row stays ambiguous.
         """
-        now = utc_now()
-        stale_seconds = int(settings.batch_jobs_heartbeat_stale_seconds)
-        if _fresh(snapshot.heartbeat_at, now=now, stale_seconds=stale_seconds):
-            return "alive"
-        return "stopped"
+        liveness = await executor_liveness(self.db, snapshot)
+        if liveness not in ("alive", "stopped", "ambiguous"):
+            return "ambiguous"
+        return liveness
 
-    async def _stale_candidates(self, limit: int) -> list[uuid.UUID]:
+    async def _stale_page(
+        self,
+        limit: int,
+        *,
+        cursor: tuple[datetime, uuid.UUID] | None = None,
+        exclude: list[uuid.UUID] | None = None,
+    ) -> list[tuple[uuid.UUID, datetime]]:
         now = utc_now()
         heartbeat_cutoff = now - timedelta(seconds=settings.batch_jobs_heartbeat_stale_seconds)
         start_cutoff = now - timedelta(seconds=settings.server_launch_timeout_seconds)
-        rows = (
-            await self.db.scalars(
-                select(BatchJob.id)
-                .where(
-                    BatchJob.state.in_(_RECOVERY_STATES),
+        # Retry eligibility for recovery_required rows is anchored to the state
+        # transition instead of the worker heartbeat, so repeatedly uncertain
+        # rows become due again even when an observation refreshed their
+        # heartbeat. A live worker registry row still retains (never releases).
+        recovery_cutoff = heartbeat_cutoff
+        conditions = [
+            BatchJob.state.in_(_RECOVERY_STATES),
+            or_(
+                and_(
+                    BatchJob.state == "recovery_required",
+                    or_(
+                        BatchJob.state_changed_at < recovery_cutoff,
+                        BatchJob.heartbeat_at.is_(None),
+                        BatchJob.heartbeat_at < heartbeat_cutoff,
+                    ),
+                ),
+                and_(
+                    BatchJob.state != "recovery_required",
                     or_(
                         BatchJob.heartbeat_at.is_(None),
                         BatchJob.heartbeat_at < heartbeat_cutoff,
-                        and_(
-                            BatchJob.state == "starting",
-                            func.coalesce(
-                                BatchJob.create_requested_at,
-                                BatchJob.reserved_at,
-                                BatchJob.state_changed_at,
-                            )
-                            < start_cutoff,
-                        ),
                     ),
+                ),
+                and_(
+                    BatchJob.state == "starting",
+                    func.coalesce(
+                        BatchJob.create_requested_at,
+                        BatchJob.reserved_at,
+                        BatchJob.state_changed_at,
+                    )
+                    < start_cutoff,
+                ),
+            ),
+        ]
+        if cursor is not None:
+            created_at, job_id = cursor
+            conditions.append(
+                or_(
+                    BatchJob.created_at > created_at,
+                    and_(BatchJob.created_at == created_at, BatchJob.id > job_id),
                 )
-                .order_by(
-                    BatchJob.heartbeat_at.asc().nulls_first(),
-                    BatchJob.created_at.asc(),
-                    BatchJob.id.asc(),
-                )
+            )
+        if exclude:
+            conditions.append(BatchJob.id.notin_(exclude))
+        rows = (
+            await self.db.execute(
+                select(BatchJob.id, BatchJob.created_at)
+                .where(*conditions)
+                .order_by(BatchJob.created_at.asc(), BatchJob.id.asc())
                 .limit(limit)
             )
         ).all()
-        return list(rows)
+        return [(row.created_at, row.id) for row in rows if row.created_at is not None]
+
+    async def _stale_candidates(
+        self,
+        limit: int,
+        *,
+        cursor: tuple[datetime, uuid.UUID] | None = None,
+        exclude: list[uuid.UUID] | None = None,
+    ) -> list[uuid.UUID]:
+        return [
+            job_id
+            for _created_at, job_id in await self._stale_page(limit, cursor=cursor, exclude=exclude)
+        ]
+
+    async def _read_cursor(self) -> tuple[datetime, uuid.UUID] | None:
+        await self._clean_session()
+        async with self.db.begin():
+            setting = await self.db.get(SystemSetting, SCAN_CURSOR_KEY)
+            return _decode_cursor(setting.value if setting is not None else None)
+
+    async def _persist_cursor(self, cursor: tuple[datetime, uuid.UUID] | None) -> None:
+        """Advance the durable rotation cursor without identifiers in the report."""
+        if cursor is None:
+            return
+        try:
+            await self._clean_session()
+            async with self.db.begin():
+                setting = await self.db.scalar(
+                    select(SystemSetting)
+                    .where(SystemSetting.key == SCAN_CURSOR_KEY)
+                    .with_for_update()
+                )
+                value = _encode_cursor(cursor)
+                if setting is None:
+                    self.db.add(
+                        SystemSetting(
+                            key=SCAN_CURSOR_KEY,
+                            value=value,
+                            updated_at=utc_now(),
+                        )
+                    )
+                else:
+                    # A wrap-around scan legitimately moves the cursor backwards
+                    # to the earliest eligible row; overwrite rather than
+                    # rejecting the new position.
+                    setting.value = value
+                    setting.updated_at = utc_now()
+        except Exception as exc:
+            await self.db.rollback()
+            logger.warning(
+                "Batch job recovery cursor deferred",
+                extra={"error_class": type(exc).__name__},
+            )
 
     async def _cleanup_candidates(self, limit: int) -> list[uuid.UUID]:
         rows = (
@@ -391,9 +542,24 @@ class BatchJobReconciliationService:
         await self._clean_session()
         started = time.monotonic()
         report = BatchJobRecoveryReport()
+        cursor = await self._read_cursor()
         async with self.db.begin():
-            candidates = await self._stale_candidates(limit)
+            page = await self._stale_page(limit, cursor=cursor)
             cleanup = await self._cleanup_candidates(limit)
+            wrapped: list[tuple[datetime, uuid.UUID]] = []
+            if len(page) < limit:
+                wrapped = await self._stale_page(
+                    limit - len(page),
+                    exclude=[job_id for _created_at, job_id in page],
+                )
+                page.extend(wrapped)
+            candidates = [job_id for _created_at, job_id in page]
+        next_cursor = cursor
+        # Candidates are ordered: the forward page first, then the wrapped page
+        # from the beginning. The last visited row is the next start, even when
+        # the wrap moved rotation backwards.
+        if page:
+            next_cursor = page[-1]
         for job_id in candidates:
             report.scanned += 1
             try:
@@ -430,6 +596,7 @@ class BatchJobReconciliationService:
             else:
                 report.cleanup_pending += 1
         report.duration_seconds = time.monotonic() - started
+        await self._persist_cursor(next_cursor)
         await self._persist_scan_state(report)
         return report
 

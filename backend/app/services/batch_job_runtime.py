@@ -17,7 +17,7 @@ import copy
 import re
 import uuid
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
@@ -33,11 +33,12 @@ from app.core.logging import get_logger
 from app.core.time_utils import utc_now
 from app.models.batch_job import TERMINAL_JOB_STATES, BatchJob
 from app.models.volume import Volume
+from app.models.worker_heartbeat import WorkerHeartbeat
 from app.services.admission_service import acquire_admission_lock
 from app.services.batch_job_admission_service import (
     BatchJobAdmissionService,
 )
-from app.services.batch_job_finalizer import BatchJobFinalizer
+from app.services.batch_job_finalizer import BatchJobFinalizer, JobReleaseProof
 from app.services.operation_heartbeat import operation_heartbeat
 from app.services.worker_heartbeat import current_executor_id
 
@@ -111,6 +112,7 @@ class RuntimeStartResult:
     action: str
     container_id: str | None = None
     detail: str | None = None
+    snapshot: JobStateSnapshot | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +120,21 @@ class ContainerLookup:
     status: str
     container_id: str | None = None
     info: dict | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeEvidence:
+    """Daemon evidence for one job's main container and prep helper.
+
+    ``state`` is ``present``, ``absent``, ``conflict`` or ``unavailable``.
+    ``conflict`` means the deterministic name or labels resolve to an object
+    that is not the exact fenced job runtime; it is never released.
+    """
+
+    state: str
+    container_id: str | None = None
+    info: dict | None = None
+    helper: str = "unknown"
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,6 +198,60 @@ def _labels(info: dict) -> dict:
     config = info.get("Config")
     labels = config.get("Labels") if isinstance(config, dict) else None
     return labels if isinstance(labels, dict) else {}
+
+
+def _fresh(value: datetime | None, *, now: datetime, stale_seconds: int) -> bool:
+    if not isinstance(value, datetime):
+        return False
+    if value.tzinfo is not None:
+        value = value.astimezone(UTC).replace(tzinfo=None)
+    return now - value < timedelta(seconds=stale_seconds)
+
+
+def create_claim_settled(snapshot: JobStateSnapshot, *, now: datetime | None = None) -> bool:
+    """A create request older than the stop timeout can no longer be in flight."""
+    if snapshot.create_requested_at is None:
+        return True
+    observed_at = now or utc_now()
+    return observed_at - snapshot.create_requested_at >= timedelta(
+        seconds=settings.batch_jobs_stop_timeout_seconds
+    )
+
+
+async def executor_liveness(
+    db: AsyncSession,
+    snapshot: JobStateSnapshot,
+    *,
+    now: datetime | None = None,
+) -> str:
+    """Judge the fenced executor claim from process and incarnation evidence.
+
+    A stale per-job heartbeat is only an inspection trigger. The process
+    registry and its container incarnation decide whether the executor is
+    alive; a missing or merely stale worker row stays ambiguous. A fresh worker
+    row is alive. A stopped worker row is a graceful stop marker.
+    """
+    observed_at = now or utc_now()
+    if snapshot.executor_id is None:
+        return "ambiguous"
+    heartbeat = await db.get(WorkerHeartbeat, snapshot.executor_id, populate_existing=True)
+    if heartbeat is not None:
+        if heartbeat.state == "stopped":
+            return "stopped"
+        if _fresh(
+            heartbeat.heartbeat_at,
+            now=observed_at,
+            stale_seconds=settings.worker_heartbeat_stale_seconds,
+        ):
+            return "alive"
+        return "ambiguous"
+    if _fresh(
+        snapshot.heartbeat_at,
+        now=observed_at,
+        stale_seconds=settings.batch_jobs_heartbeat_stale_seconds,
+    ):
+        return "alive"
+    return "ambiguous"
 
 
 def _state(info: dict) -> dict:
@@ -638,12 +709,12 @@ class BatchJobRuntimeService:
     async def _cancel_claimed_before_create(self, snapshot: JobStateSnapshot) -> RuntimeStartResult:
         """Settle a cancellation while this executor still owns the create claim."""
         async with self._heartbeat(snapshot):
-            lookup = await self.lookup_container(snapshot)
-        if lookup.status == "missing":
-            # No create was issued by this executor after the claim, so a
-            # control-plane cancellation is safe and releases the guard.
-            return await self._finalize_cancelled(snapshot)
-        if lookup.status in ("unavailable", "mismatch"):
+            evidence = await self.inspect_evidence(snapshot)
+        if evidence.state == "absent" and evidence.helper == "absent":
+            # This executor owns the claim and has not issued a create after it,
+            # so absence is proof that no runtime can be started.
+            return await self._finalize_cancelled(snapshot, evidence=evidence, liveness="stopped")
+        if evidence.state in ("unavailable", "conflict"):
             return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
         return await self.cancel_before_start(snapshot)
 
@@ -735,7 +806,12 @@ class BatchJobRuntimeService:
         if status == 409:
             return await self._resolve_uncertain_create(snapshot)
         if _is_validation_error(error) or (status is not None and 400 <= status < 500):
-            return await self._fail_terminal(snapshot, "runtime_unverifiable", _PROOF_CONTROL)
+            return await self._fail_terminal(
+                snapshot,
+                "runtime_unverifiable",
+                _PROOF_CONTROL,
+                liveness="stopped",
+            )
         return await self._resolve_uncertain_create(snapshot)
 
     async def _resolve_uncertain_create(self, snapshot: JobStateSnapshot) -> RuntimeStartResult:
@@ -805,7 +881,7 @@ class BatchJobRuntimeService:
                 or _is_validation_error(exc)
                 or (status is not None and 400 <= status < 500)
             ):
-                return await self._fail_terminal(snapshot, "runtime_unverifiable", _PROOF_CONTROL)
+                return await self._resolve_start_failure(snapshot)
             return await self._resolve_uncertain_start(snapshot)
         except Exception as exc:
             logger.warning(
@@ -815,8 +891,69 @@ class BatchJobRuntimeService:
             return await self._resolve_uncertain_start(snapshot)
         return await self._observe_after_start(snapshot)
 
+    async def _resolve_start_failure(self, snapshot: JobStateSnapshot) -> RuntimeStartResult:
+        """Resolve a definitive start failure without ever starting twice.
+
+        A created-but-unstarted exact object is removed first. If the daemon
+        instead proves running/exited state, that same container is observed
+        through the normal path. A confirmed absence journals a zero-usage
+        start failure; ambiguity retains the reservation.
+        """
+        evidence = await self._resolve_created_object(snapshot)
+        if isinstance(evidence, RuntimeStartResult):
+            return evidence
+        if evidence.state == "absent":
+            return await self._finalize_failed_start(snapshot, evidence=evidence)
+        if evidence.state == "present" and evidence.info is not None:
+            status = container_status(evidence.info)
+            if status == "running":
+                return await self.persist_running(snapshot, evidence.info)
+            if status == "exited":
+                return await self.finalize_exit(snapshot, evidence.info)
+        return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
+
+    async def _resolve_created_object(
+        self, snapshot: JobStateSnapshot
+    ) -> RuntimeEvidence | RuntimeStartResult:
+        """Remove the exact unstarted object when the daemon proves it exists."""
+        async with self._heartbeat(snapshot):
+            evidence = await self.inspect_evidence(snapshot)
+        if evidence.state != "present" or evidence.info is None:
+            return evidence
+        if container_status(evidence.info) != "created":
+            return evidence
+        container_id = evidence.container_id
+        if container_id is None:
+            return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
+        if snapshot.container_id != container_id:
+            persisted = await self.persist_container_id(
+                snapshot, container_id, touch_heartbeat=False
+            )
+            if persisted is None:
+                return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
+            snapshot = persisted
+        try:
+            await self.driver.delete_container(container_id, force=False)
+        except ContainerDriverError as exc:
+            if _status(exc) != 404:
+                logger.warning(
+                    "Batch job created-container removal retained",
+                    extra={"job_id": str(snapshot.job_id), "error_class": type(exc).__name__},
+                )
+                return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
+        except Exception as exc:
+            logger.warning(
+                "Batch job created-container removal retained",
+                extra={"job_id": str(snapshot.job_id), "error_class": type(exc).__name__},
+            )
+            return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
+        async with self._heartbeat(snapshot):
+            return await self.inspect_evidence(snapshot)
+
     async def _resolve_uncertain_start(self, snapshot: JobStateSnapshot) -> RuntimeStartResult:
         lookup = await self.lookup_container(snapshot)
+        if lookup.status == "missing":
+            return await self._finalize_failed_start(snapshot)
         if lookup.status != "found" or lookup.info is None:
             return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
         status = container_status(lookup.info)
@@ -829,7 +966,7 @@ class BatchJobRuntimeService:
     async def _observe_after_start(self, snapshot: JobStateSnapshot) -> RuntimeStartResult:
         lookup = await self.lookup_container(snapshot)
         if lookup.status == "missing":
-            return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
+            return await self._finalize_failed_start(snapshot)
         if lookup.status != "found" or lookup.info is None:
             return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
         status = container_status(lookup.info)
@@ -861,45 +998,84 @@ class BatchJobRuntimeService:
         async with self._heartbeat(snapshot):
             return await self._cancel_before_start(snapshot)
 
+    async def resolve_unstarted(
+        self, snapshot: JobStateSnapshot, *, cancelled: bool = False
+    ) -> RuntimeStartResult:
+        """Resolve a created-or-absent job that provably never ran.
+
+        A cancellation disposition removes the exact created object and
+        journals a zero-usage cancel. Otherwise the same evidence journals a
+        zero-usage start failure. Running/exited state is observed through the
+        same container path and ambiguity retains the reservation.
+        """
+        if cancelled or snapshot.state == "cancelling" or snapshot.stop_requested_at is not None:
+            async with self._heartbeat(snapshot):
+                return await self._cancel_before_start(snapshot)
+        return await self._resolve_start_failure(snapshot)
+
     async def _cancel_before_start(self, snapshot: JobStateSnapshot) -> RuntimeStartResult:
-        lookup = await self.lookup_container(snapshot)
-        if lookup.status == "unavailable":
+        async with self._heartbeat(snapshot):
+            evidence = await self.inspect_evidence(snapshot)
+        if evidence.state == "unavailable":
             return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
-        if lookup.status == "mismatch":
+        if evidence.state == "conflict":
             return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
-        if lookup.status == "missing":
+        if evidence.state == "absent":
             if snapshot.create_requested_at is not None:
-                # A create may have reached the daemon even though its response
-                # was lost; require reconciliation instead of releasing alone.
-                return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
-            return await self._finalize_cancelled(snapshot)
-        if lookup.info is None or lookup.container_id is None:
+                # Never treat an unresolved create claim as absence proof: the
+                # daemon may still be processing a create whose response was
+                # lost. Once the request is older than the bounded stop timeout
+                # and its executor is resolved, absence is proof.
+                if not create_claim_settled(snapshot):
+                    return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
+                liveness = await executor_liveness(self.db, snapshot)
+                if liveness != "stopped":
+                    return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
+            return await self._finalize_cancelled(snapshot, evidence=evidence)
+        if evidence.info is None or evidence.container_id is None:
             return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
-        status = container_status(lookup.info)
+        status = container_status(evidence.info)
         if status == "running":
-            return await self.stop_and_finalize(snapshot, lookup.container_id, forced="cancel")
+            return await self.stop_and_finalize(snapshot, evidence.container_id, forced="cancel")
         if status == "exited":
-            return await self.finalize_exit(snapshot, lookup.info, forced="cancel")
+            return await self.finalize_exit(snapshot, evidence.info, forced="cancel")
         if status != "created":
             return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
+        # The exact object exists but never ran. Record its identity, then
+        # remove it. A successful removal resolves any pending start; a
+        # conflict or daemon failure retains the reservation.
+        if snapshot.container_id != evidence.container_id:
+            persisted = await self.persist_container_id(
+                snapshot, evidence.container_id, touch_heartbeat=False
+            )
+            if persisted is None:
+                return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
+            snapshot = persisted
         try:
-            await self.driver.delete_container(lookup.container_id, force=False)
+            await self.driver.delete_container(evidence.container_id, force=False)
         except ContainerDriverError as exc:
             if _status(exc) != 404:
                 logger.warning(
                     "Batch job created-container cleanup retained",
                     extra={"job_id": str(snapshot.job_id), "error_class": type(exc).__name__},
                 )
+                return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
         except Exception as exc:
             logger.warning(
                 "Batch job created-container cleanup retained",
                 extra={"job_id": str(snapshot.job_id), "error_class": type(exc).__name__},
             )
-        return await self._finalize_cancelled(snapshot)
+            return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
+        async with self._heartbeat(snapshot):
+            removal = await self.inspect_evidence(snapshot)
+        if removal.state != "absent" or removal.helper != "absent":
+            return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
+        return await self._finalize_cancelled(snapshot, evidence=removal, liveness="stopped")
 
     async def stop_and_finalize(
         self, snapshot: JobStateSnapshot, container_id: str, *, forced: str
     ) -> RuntimeStartResult:
+        stop_applied = False
         try:
             async with self._heartbeat(snapshot):
                 await self.driver.stop_container(
@@ -917,17 +1093,45 @@ class BatchJobRuntimeService:
                 extra={"job_id": str(snapshot.job_id), "error_class": type(exc).__name__},
             )
             return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
-        lookup = await self.lookup_container(snapshot)
-        if lookup.status != "found" or lookup.info is None:
-            if lookup.status == "missing":
-                return await self._finalize_without_runtime(snapshot, forced=forced)
+        else:
+            stop_applied = True
+        async with self._heartbeat(snapshot):
+            evidence = await self.inspect_evidence(snapshot)
+        if evidence.state == "absent":
+            return await self._finalize_without_runtime(snapshot, forced=forced)
+        if evidence.state != "present" or evidence.info is None:
             return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
-        if container_status(lookup.info) == "running":
+        if container_status(evidence.info) == "running":
             return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
-        return await self.finalize_exit(snapshot, lookup.info, forced=forced)
+        return await self.finalize_exit(
+            snapshot, evidence.info, forced=forced, stop_applied=stop_applied
+        )
 
-    async def _finalize_cancelled(self, snapshot: JobStateSnapshot) -> RuntimeStartResult:
+    async def _finalize_cancelled(
+        self,
+        snapshot: JobStateSnapshot,
+        *,
+        evidence: RuntimeEvidence | None = None,
+        liveness: str | None = None,
+    ) -> RuntimeStartResult:
         now = utc_now()
+        if evidence is None:
+            evidence = await self.inspect_evidence(snapshot)
+        kind = (
+            "no_runtime"
+            if snapshot.container_id is None
+            and snapshot.create_requested_at is None
+            and snapshot.start_requested_at is None
+            else "absent"
+        )
+        proof = await self._build_proof(
+            snapshot,
+            kind=kind,
+            evidence=evidence,
+            liveness=liveness,
+        )
+        if proof is None:
+            return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
         result = await self.finalizer.finalize(
             snapshot.job_id,
             fencing_token=snapshot.fencing_token,
@@ -939,8 +1143,42 @@ class BatchJobRuntimeService:
             started_at=snapshot.started_at,
             finished_at=now,
             log_state="unavailable",
+            proof=proof,
         )
         return _finalized_result(snapshot, "cancelled", result)
+
+    async def _finalize_failed_start(
+        self,
+        snapshot: JobStateSnapshot,
+        *,
+        evidence: RuntimeEvidence | None = None,
+    ) -> RuntimeStartResult:
+        """Journal a zero-usage start failure after absence is proved."""
+        now = utc_now()
+        if evidence is None:
+            evidence = await self.inspect_evidence(snapshot)
+        proof = await self._build_proof(
+            snapshot,
+            kind="absent",
+            evidence=evidence,
+            liveness="stopped",
+        )
+        if proof is None:
+            return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
+        result = await self.finalizer.finalize(
+            snapshot.job_id,
+            fencing_token=snapshot.fencing_token,
+            state="failed",
+            outcome_code="failed",
+            reason_code="runtime_unverifiable",
+            proof_class=_PROOF_CONTROL,
+            executor_terminated=True,
+            started_at=None,
+            finished_at=now,
+            log_state="unavailable",
+            proof=proof,
+        )
+        return _finalized_result(snapshot, "failed", result)
 
     async def _finalize_without_runtime(
         self, snapshot: JobStateSnapshot, *, forced: str
@@ -950,6 +1188,15 @@ class BatchJobRuntimeService:
             state, outcome, reason = "timed_out", "timed_out", "job_deadline_exceeded"
         else:
             state, outcome, reason = "cancelled", "cancelled", "request_cancelled"
+        evidence = await self.inspect_evidence(snapshot)
+        proof = await self._build_proof(
+            snapshot,
+            kind="absent",
+            evidence=evidence,
+            liveness="stopped",
+        )
+        if proof is None:
+            return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
         result = await self.finalizer.finalize(
             snapshot.job_id,
             fencing_token=snapshot.fencing_token,
@@ -961,6 +1208,7 @@ class BatchJobRuntimeService:
             started_at=snapshot.started_at,
             finished_at=now,
             log_state="unavailable",
+            proof=proof,
         )
         return _finalized_result(snapshot, outcome, result)
 
@@ -970,13 +1218,34 @@ class BatchJobRuntimeService:
         info: dict,
         *,
         forced: str | None = None,
+        stop_applied: bool = False,
     ) -> RuntimeStartResult:
         container_id = snapshot.container_id
         if container_id is None:
             container_id = await self._container_id_from_info(snapshot, info)
+        if container_id is not None and snapshot.container_id is None:
+            persisted = await self.persist_container_id(
+                snapshot, container_id, touch_heartbeat=False
+            )
+            if persisted is None:
+                return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
+            snapshot = persisted
+        state = _state(info)
+        exit_code = state.get("ExitCode")
+        if type(exit_code) is not int:
+            exit_code = None
+        proof = await self._build_proof(
+            snapshot,
+            kind="exited",
+            exit_code=exit_code,
+            finished_at=_runtime_time(state.get("FinishedAt")),
+            stop_applied=stop_applied,
+        )
+        if proof is None:
+            return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
         logs = await self._capture_logs(container_id)
         state, outcome, reason, exit_code, started_at, finished_at = classify_exit(
-            snapshot, info, forced=forced
+            snapshot, info, forced=forced, stop_applied=stop_applied
         )
         result = await self.finalizer.finalize(
             snapshot.job_id,
@@ -994,6 +1263,7 @@ class BatchJobRuntimeService:
             log_truncated=logs.truncated,
             log_size_bytes=logs.size_bytes,
             log_expires_at=logs.expires_at,
+            proof=proof,
         )
         return _finalized_result(snapshot, outcome, result)
 
@@ -1018,6 +1288,26 @@ class BatchJobRuntimeService:
 
     async def persist_running(self, snapshot: JobStateSnapshot, info: dict) -> RuntimeStartResult:
         observed_at = utc_now()
+        fresh_window = max(1, int(settings.batch_jobs_heartbeat_stale_seconds) // 2)
+        if (
+            snapshot.state == "running"
+            and snapshot.started_at is not None
+            and snapshot.deadline_at is not None
+            and snapshot.start_observed_at is not None
+            and _fresh(
+                snapshot.heartbeat_at,
+                now=observed_at,
+                stale_seconds=fresh_window,
+            )
+        ):
+            # Avoid a global-lock write and a second load for a healthy row that
+            # the monitor has already observed within the heartbeat window.
+            return RuntimeStartResult(
+                job_id=snapshot.job_id,
+                action="running",
+                container_id=snapshot.container_id,
+                snapshot=snapshot,
+            )
         state = _state(info)
         observed_started = _runtime_time(state.get("StartedAt")) or snapshot.started_at
         started_at = snapshot.started_at or observed_started or observed_at
@@ -1050,37 +1340,242 @@ class BatchJobRuntimeService:
             job_id=snapshot.job_id,
             action="running",
             container_id=updated.container_id,
+            snapshot=updated,
         )
 
+    async def _container_info(self, identifier: str) -> tuple[dict | None, str]:
+        """Return (info, found|absent|unavailable) with strict 404 semantics."""
+        try:
+            info = await self.driver.get_container_info(identifier)
+        except ContainerDriverError as exc:
+            return None, "absent" if _status(exc) == 404 else "unavailable"
+        except Exception:
+            return None, "unavailable"
+        return info, "found"
+
     async def lookup_container(self, snapshot: JobStateSnapshot) -> ContainerLookup:
-        info: dict | None = None
+        """Resolve the exact recorded identity without treating errors as absence."""
+        recorded_info: dict | None = None
+        recorded_id = snapshot.container_id
+        if recorded_id is not None:
+            recorded_info, status = await self._container_info(recorded_id)
+            if status == "unavailable":
+                return ContainerLookup("unavailable")
+            if status == "found" and recorded_info is not None:
+                if validate_job_container(snapshot, recorded_info) is not None:
+                    return ContainerLookup("mismatch", container_id=recorded_id, info=recorded_info)
+                identifier = recorded_info.get("Id")
+                resolved = identifier if isinstance(identifier, str) and identifier else recorded_id
+                if snapshot.container_name:
+                    named_id, named_status = await self._named_container_id(snapshot.container_name)
+                    if named_status == "unavailable":
+                        return ContainerLookup("unavailable")
+                    if named_id is not None and named_id != resolved:
+                        return ContainerLookup(
+                            "mismatch", container_id=resolved, info=recorded_info
+                        )
+                return ContainerLookup("found", container_id=resolved, info=recorded_info)
+
+        if snapshot.container_name:
+            found_id, named_status = await self._named_container_id(snapshot.container_name)
+            if named_status == "unavailable":
+                return ContainerLookup("unavailable")
+            if found_id is not None:
+                info, status = await self._container_info(found_id)
+                if status == "unavailable":
+                    return ContainerLookup("unavailable")
+                if status == "found" and info is not None:
+                    if validate_job_container(snapshot, info) is not None:
+                        return ContainerLookup("mismatch", container_id=found_id, info=info)
+                    identifier = info.get("Id")
+                    resolved = (
+                        identifier if isinstance(identifier, str) and identifier else found_id
+                    )
+                    return ContainerLookup("found", container_id=resolved, info=info)
+        return ContainerLookup("missing")
+
+    async def _named_container_id(self, name: str) -> tuple[str | None, str]:
+        try:
+            found = await self.driver.get_container_by_name(name)
+        except Exception:
+            return None, "unavailable"
+        if found is not None:
+            return found, "found"
+        # ``get_container_by_name`` is best-effort and swallows daemon errors.
+        # A strict inspect of the deterministic name distinguishes true absence
+        # from an unavailable daemon, which must never authorize a release.
+        info, status = await self._container_info(name)
+        if status == "unavailable":
+            return None, "unavailable"
+        if status == "found" and info is not None:
+            identifier = info.get("Id")
+            return (identifier if isinstance(identifier, str) and identifier else name), "found"
+        return None, "absent"
+
+    async def helper_state(self, snapshot: JobStateSnapshot) -> str:
+        """Return present, absent or unknown for the deterministic prep helper."""
+        name = f"nukelab-job-prep-{snapshot.job_id}"
+        listed = None
+        try:
+            listed = await self.driver.list_containers(
+                filters={"label": [f"nukelab.batch.prep={snapshot.job_id}"]},
+                all=True,
+            )
+        except Exception:
+            listed = None
+        if listed:
+            return "present"
+        found, status = await self._named_container_id(name)
+        if status == "unavailable":
+            return "unknown"
+        if found is None:
+            return "absent"
+        info, info_status = await self._container_info(found)
+        if info_status == "unavailable":
+            return "unknown"
+        if info_status == "absent":
+            return "absent"
+        if info is not None and _labels(info).get("nukelab.batch.prep") == str(snapshot.job_id):
+            return "present"
+        return "unknown"
+
+    async def inspect_evidence(self, snapshot: JobStateSnapshot) -> RuntimeEvidence:
+        """Gather read-only daemon evidence for one exact job runtime."""
+        lookup = await self.lookup_container(snapshot)
+        helper = await self.helper_state(snapshot)
+        if lookup.status == "unavailable":
+            return RuntimeEvidence("unavailable", helper=helper)
+        if lookup.status == "mismatch":
+            return RuntimeEvidence("conflict", container_id=lookup.container_id, helper=helper)
+        if lookup.status == "found":
+            return RuntimeEvidence(
+                "present",
+                container_id=lookup.container_id,
+                info=lookup.info,
+                helper=helper,
+            )
+        if helper == "unknown":
+            return RuntimeEvidence("unavailable", helper=helper)
+        if helper == "present":
+            return RuntimeEvidence("conflict", helper=helper)
+        try:
+            labelled = await self.driver.list_containers(
+                filters={"label": [f"nukelab.job.id={snapshot.job_id}"]},
+                all=True,
+            )
+        except Exception:
+            return RuntimeEvidence("unavailable", helper=helper)
+        if labelled:
+            # A labelled object that the recorded identity/name did not resolve
+            # is a conflicting runtime, never proof of absence.
+            return RuntimeEvidence("conflict", helper=helper)
+        return RuntimeEvidence("absent", helper=helper)
+
+    async def build_release_proof(
+        self,
+        snapshot: JobStateSnapshot,
+        *,
+        kind: str,
+        evidence: RuntimeEvidence | None = None,
+        exit_code: int | None = None,
+        finished_at: datetime | None = None,
+        stop_applied: bool = False,
+        liveness: str | None = None,
+    ) -> JobReleaseProof | None:
+        """Public read-only proof builder for the classifier and monitor."""
+        return await self._build_proof(
+            snapshot,
+            kind=kind,
+            evidence=evidence,
+            exit_code=exit_code,
+            finished_at=finished_at,
+            stop_applied=stop_applied,
+            liveness=liveness,
+        )
+
+    async def _build_proof(
+        self,
+        snapshot: JobStateSnapshot,
+        *,
+        kind: str,
+        evidence: RuntimeEvidence | None = None,
+        exit_code: int | None = None,
+        finished_at: datetime | None = None,
+        stop_applied: bool = False,
+        liveness: str | None = None,
+    ) -> JobReleaseProof | None:
+        """Build the terminal proof from fresh daemon evidence, or None."""
+        # The operation heartbeat may have taken over the fenced claim (the
+        # dispatch executor and the task executor can differ). Adopt only the
+        # latest claim fields; identity and checkpoint changes since the
+        # evidence was gathered must be re-verified by the finalizer instead of
+        # being silently folded into the proof.
+        latest = await self.load(snapshot.job_id)
+        if latest is not None:
+            snapshot = replace(
+                snapshot,
+                executor_id=latest.executor_id,
+                heartbeat_at=latest.heartbeat_at,
+            )
+        if evidence is None:
+            evidence = await self.inspect_evidence(snapshot)
+        if evidence.helper != "absent":
+            return None
         container_id = snapshot.container_id
-        if container_id is not None:
-            try:
-                info = await self.driver.get_container_info(container_id)
-            except ContainerDriverError as exc:
-                if _status(exc) != 404:
-                    return ContainerLookup("unavailable")
-            except Exception:
-                return ContainerLookup("unavailable")
-        if info is None and snapshot.container_name:
-            try:
-                found = await self.driver.get_container_by_name(snapshot.container_name)
-            except Exception:
-                return ContainerLookup("unavailable")
-            if found:
-                container_id = found
-                try:
-                    info = await self.driver.get_container_info(found)
-                except Exception:
-                    return ContainerLookup("unavailable")
-        if info is None:
-            return ContainerLookup("missing")
-        if validate_job_container(snapshot, info) is not None:
-            return ContainerLookup("mismatch", container_id=container_id, info=info)
-        identifier = info.get("Id")
-        resolved = identifier if isinstance(identifier, str) and identifier else container_id
-        return ContainerLookup("found", container_id=resolved, info=info)
+        if kind == "no_runtime":
+            if evidence.state != "absent":
+                return None
+            if snapshot.container_id or snapshot.create_requested_at or snapshot.start_requested_at:
+                return None
+        elif kind == "removed":
+            if evidence.state not in ("absent", "present"):
+                return None
+            if not stop_applied or not container_id:
+                return None
+        elif kind == "exited":
+            if evidence.state != "present" or evidence.info is None:
+                return None
+            if evidence.container_id != container_id or container_id is None:
+                return None
+            if container_status(evidence.info) != "exited":
+                return None
+            state = _state(evidence.info)
+            actual_exit = state.get("ExitCode")
+            actual_finished = _runtime_time(state.get("FinishedAt"))
+            if type(actual_exit) is not int or actual_finished is None:
+                return None
+            if exit_code is not None and actual_exit != exit_code:
+                return None
+            exit_code = actual_exit
+            finished_at = actual_finished
+        elif kind == "absent":
+            if evidence.state != "absent":
+                return None
+            if not (
+                snapshot.container_id or snapshot.create_requested_at or snapshot.start_requested_at
+            ):
+                return None
+            if liveness is None:
+                liveness = await executor_liveness(self.db, snapshot)
+            if liveness != "stopped":
+                return None
+        else:
+            return None
+        return JobReleaseProof(
+            kind=kind,
+            observed_at=utc_now(),
+            container_id=container_id,
+            create_requested_at=snapshot.create_requested_at,
+            start_requested_at=snapshot.start_requested_at,
+            executor_id=snapshot.executor_id,
+            heartbeat_at=snapshot.heartbeat_at,
+            stop_requested_at=snapshot.stop_requested_at,
+            helper_absent=True,
+            liveness=liveness or "stopped",
+            exit_code=exit_code,
+            finished_at=finished_at,
+            stop_applied=stop_applied,
+        )
 
     async def mark_recovery(self, snapshot: JobStateSnapshot, *, reason: str) -> RuntimeStartResult:
         try:
@@ -1103,9 +1598,31 @@ class BatchJobRuntimeService:
         )
 
     async def _fail_terminal(
-        self, snapshot: JobStateSnapshot, reason: str, proof_class: str
+        self,
+        snapshot: JobStateSnapshot,
+        reason: str,
+        proof_class: str,
+        *,
+        liveness: str | None = "stopped",
     ) -> RuntimeStartResult:
+        """Journal a control-plane failure only after proving no runtime exists."""
         now = utc_now()
+        evidence = await self.inspect_evidence(snapshot)
+        kind = (
+            "no_runtime"
+            if snapshot.container_id is None
+            and snapshot.create_requested_at is None
+            and snapshot.start_requested_at is None
+            else "absent"
+        )
+        proof = await self._build_proof(
+            snapshot,
+            kind=kind,
+            evidence=evidence,
+            liveness=liveness,
+        )
+        if proof is None:
+            return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
         result = await self.finalizer.finalize(
             snapshot.job_id,
             fencing_token=snapshot.fencing_token,
@@ -1117,6 +1634,7 @@ class BatchJobRuntimeService:
             started_at=snapshot.started_at,
             finished_at=now,
             log_state="unavailable",
+            proof=proof,
         )
         return _finalized_result(snapshot, "failed", result)
 
@@ -1190,8 +1708,15 @@ def classify_exit(
     info: dict,
     *,
     forced: str | None,
+    stop_applied: bool = False,
 ) -> tuple[str, str, str | None, int | None, datetime | None, datetime]:
-    """Classify one observed container exit for a proof-backed terminal result."""
+    """Classify one observed container exit from daemon evidence.
+
+    Expiry requires the actual daemon finish timestamp plus a positively
+    applied deadline stop. Exit codes 124/137 and the observation time alone
+    never establish expiry. A natural exit that finished before a deadline or
+    cancellation action retains its own result. OOM always takes precedence.
+    """
     state = _state(info)
     now = utc_now()
     exit_code = state.get("ExitCode")
@@ -1199,15 +1724,33 @@ def classify_exit(
         exit_code = None
     oom_killed = bool(state.get("OOMKilled"))
     started_at = _runtime_time(state.get("StartedAt")) or snapshot.started_at
-    finished_at = _runtime_time(state.get("FinishedAt")) or now
+    actual_finished = _runtime_time(state.get("FinishedAt"))
+    finished_at = actual_finished or now
 
     if oom_killed:
         return "failed", "failed", "oom_killed", exit_code, started_at, finished_at
 
-    if forced is not None:
+    if forced is not None and stop_applied:
         cutoff = snapshot.deadline_at if forced == "deadline" else snapshot.stop_requested_at
-        natural = cutoff is not None and finished_at <= cutoff
-        if not natural:
+        if cutoff is None:
+            if forced == "deadline":
+                return (
+                    "timed_out",
+                    "timed_out",
+                    "job_deadline_exceeded",
+                    exit_code,
+                    started_at,
+                    finished_at,
+                )
+            return (
+                "cancelled",
+                "cancelled",
+                "request_cancelled",
+                exit_code,
+                started_at,
+                finished_at,
+            )
+        if actual_finished is None or actual_finished > cutoff:
             if forced == "deadline":
                 return (
                     "timed_out",
@@ -1226,20 +1769,6 @@ def classify_exit(
                 finished_at,
             )
 
-    deadline = snapshot.deadline_at
-    if (
-        deadline is not None
-        and exit_code in (124, 137)
-        and (finished_at >= deadline or now >= deadline)
-    ):
-        return (
-            "timed_out",
-            "timed_out",
-            "job_deadline_exceeded",
-            exit_code,
-            started_at,
-            finished_at,
-        )
     if exit_code == 0:
         return "succeeded", "succeeded", None, exit_code, started_at, finished_at
     if exit_code is not None:
@@ -1258,7 +1787,9 @@ def _finalized_result(snapshot: JobStateSnapshot, outcome: str, result) -> Runti
     if result.error is not None:
         return RuntimeStartResult(
             job_id=snapshot.job_id,
-            action="noop",
+            action="recovery_required"
+            if result.error in ("proof_rejected", "proof_stale")
+            else "noop",
             container_id=snapshot.container_id,
             detail=result.error,
         )
@@ -1274,10 +1805,13 @@ __all__ = [
     "ContainerLookup",
     "JobStateSnapshot",
     "LogCapture",
+    "RuntimeEvidence",
     "RuntimeStartResult",
     "capture_tail",
     "classify_exit",
     "container_status",
+    "create_claim_settled",
+    "executor_liveness",
     "sanitize_environment",
     "validate_job_container",
 ]

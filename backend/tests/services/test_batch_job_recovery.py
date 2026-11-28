@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.core.time_utils import utc_now
 from app.models.system_setting import SystemSetting
+from app.models.worker_heartbeat import WorkerHeartbeat
 from app.services.batch_job_reconciliation import (
     SCAN_STATE_KEY,
     BatchJobReconciliationService,
@@ -25,6 +26,22 @@ from tests.services.test_batch_job_runtime import (
     set_job,
     volume_operation,
 )
+
+
+async def register_stopped_worker(executor_id, *, state="stopped", heartbeat_at=None):
+    if executor_id is None:
+        return
+    async with AsyncSession(test_engine) as db, db.begin():
+        db.add(
+            WorkerHeartbeat(
+                executor_id=executor_id,
+                hostname="recovery-test",
+                pid=1,
+                schema_version="test",
+                state=state,
+                heartbeat_at=heartbeat_at or utc_now(),
+            )
+        )
 
 
 async def stale_running(driver, fixture, **info):
@@ -245,7 +262,7 @@ async def test_inspect_running_container_is_read_only(committed_admitted_job):
     assert decision.reason_code == "runtime_running"
     assert decision.proof_source == "runtime_inspection"
     assert decision.runtime_state == "present"
-    assert decision.liveness == "stopped"
+    assert decision.liveness == "ambiguous"
     assert decision.exit_code is None
 
     after = await load_job(fixture.job_id)
@@ -272,6 +289,8 @@ async def test_inspect_absent_runtime_after_checkpoint_is_reconcilable(committed
         create_requested_at=utc_now() - timedelta(minutes=10),
         heartbeat_at=stale_heartbeat(),
     )
+    job = await load_job(fixture.job_id)
+    await register_stopped_worker(job.executor_id)
 
     decision = await inspect(fixture, driver)
 
@@ -283,6 +302,7 @@ async def test_inspect_absent_runtime_after_checkpoint_is_reconcilable(committed
     assert decision.liveness == "stopped"
     assert decision.exit_code is None
     assert decision.observed_finished_at is not None
+    assert decision.release_proof is not None
     assert driver.created == []
     assert driver.started == []
 
@@ -328,7 +348,7 @@ async def test_inspect_absent_runtime_without_checkpoint_is_ambiguous(committed_
     assert decision.reason_code == "runtime_unverifiable"
     assert decision.proof_source == "none"
     assert decision.runtime_state == "absent"
-    assert decision.liveness == "stopped"
+    assert decision.liveness == "ambiguous"
 
 
 @pytest.mark.asyncio

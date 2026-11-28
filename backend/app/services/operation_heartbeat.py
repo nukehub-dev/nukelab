@@ -22,7 +22,7 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
-from sqlalchemy import Table, update
+from sqlalchemy import Table, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -99,18 +99,31 @@ async def _update_heartbeat(
     operation_id: uuid.UUID,
     fencing_token: uuid.UUID,
     executor_id: uuid.UUID | None,
+    *,
+    allow_claim_takeover: bool = False,
 ) -> bool:
     """Refresh one active fenced row; return False when it no longer matches."""
     values: dict[str, object] = {"heartbeat_at": utc_now()}
+    conditions = [
+        target.table.c.id == operation_id,
+        target.table.c.fencing_token == fencing_token,
+        target.table.c[target.state_column].in_(target.active_states),
+    ]
     if executor_id is not None:
         values["executor_id"] = executor_id
+        if not allow_claim_takeover:
+            # A launch/backup/restore heartbeat may only refresh its own claim
+            # (or an unclaimed row). A batch job may legitimately move from the
+            # dispatch executor to the executor that runs the task.
+            conditions.append(
+                or_(
+                    target.table.c.executor_id.is_(None),
+                    target.table.c.executor_id == executor_id,
+                )
+            )
     statement = (
         update(target.table)
-        .where(
-            target.table.c.id == operation_id,
-            target.table.c.fencing_token == fencing_token,
-            target.table.c[target.state_column].in_(target.active_states),
-        )
+        .where(*conditions)
         .values(**values)
         .execution_options(synchronize_session=False)
     )
@@ -130,6 +143,7 @@ async def _run_heartbeat(
     executor_id: uuid.UUID | None,
     interval_seconds: float,
     stop_event: asyncio.Event,
+    allow_claim_takeover: bool,
 ) -> None:
     """Wait for the next interval, then beat until the row stops matching."""
     while True:
@@ -146,6 +160,7 @@ async def _run_heartbeat(
                 operation_id,
                 fencing_token,
                 executor_id,
+                allow_claim_takeover=allow_claim_takeover,
             )
         except Exception as exc:
             _log_write_failure(exc, kind=kind, operation_id=operation_id)
@@ -193,6 +208,7 @@ async def operation_heartbeat(
             operation_id,
             fencing_token,
             executor_id,
+            allow_claim_takeover=(kind == "job"),
         )
     except Exception as exc:
         _log_write_failure(exc, kind=kind, operation_id=operation_id)
@@ -214,6 +230,7 @@ async def operation_heartbeat(
             executor_id=executor_id,
             interval_seconds=interval_seconds,
             stop_event=stop_event,
+            allow_claim_takeover=(kind == "job"),
         )
     )
     try:

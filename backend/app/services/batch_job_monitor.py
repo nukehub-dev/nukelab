@@ -30,6 +30,8 @@ from app.services.batch_job_runtime import (
     JobStateSnapshot,
     RuntimeStartResult,
     container_status,
+    create_claim_settled,
+    executor_liveness,
 )
 from app.services.worker_heartbeat import current_executor_id
 
@@ -183,22 +185,34 @@ class BatchJobMonitorService:
         if snapshot.state == "starting" and snapshot.create_requested_at is None:
             result = await self.runtime.start(snapshot.job_id)
             return _from_runtime(snapshot, result)
+        if snapshot.create_requested_at is not None:
+            if not create_claim_settled(snapshot):
+                # A create whose response was lost may still be in flight.
+                return await self._recovery(snapshot, "runtime_unverifiable")
+            if await executor_liveness(self.db, snapshot) == "stopped":
+                result = await self.runtime.resolve_unstarted(snapshot)
+                return _from_runtime(snapshot, result)
         return await self._recovery(snapshot, "runtime_unverifiable")
 
     async def _created(self, snapshot: JobStateSnapshot, container_id: str) -> JobObservation:
+        if snapshot.state == "cancelling" or snapshot.stop_requested_at is not None:
+            result = await self.runtime.resolve_unstarted(snapshot, cancelled=True)
+            return _from_runtime(snapshot, result)
+        if snapshot.state == "starting" and snapshot.start_requested_at is None:
+            result = await self.runtime.start_created(snapshot.job_id, container_id)
+            return _from_runtime(snapshot, result)
         if snapshot.state == "recovery_required":
+            if await executor_liveness(self.db, snapshot) == "stopped":
+                result = await self.runtime.resolve_unstarted(snapshot)
+                return _from_runtime(snapshot, result)
             return JobObservation(
                 job_id=snapshot.job_id,
                 action="retained",
                 container_id=container_id,
                 detail="created_unstarted",
             )
-        if (
-            snapshot.state == "starting"
-            and snapshot.start_requested_at is None
-            and snapshot.stop_requested_at is None
-        ):
-            result = await self.runtime.start_created(snapshot.job_id, container_id)
+        if await executor_liveness(self.db, snapshot) == "stopped":
+            result = await self.runtime.resolve_unstarted(snapshot)
             return _from_runtime(snapshot, result)
         return await self._recovery(snapshot, "runtime_unverifiable")
 
@@ -228,7 +242,9 @@ class BatchJobMonitorService:
         result = await self.runtime.persist_running(snapshot, info)
         if result.action != "running":
             return _from_runtime(snapshot, result)
-        updated = await self.runtime.load(snapshot.job_id)
+        updated = result.snapshot
+        if updated is None:
+            updated = await self.runtime.load(snapshot.job_id)
         if updated is None:
             return JobObservation(job_id=snapshot.job_id, action="noop")
         if _deadline_passed(updated):

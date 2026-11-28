@@ -1019,19 +1019,24 @@ async def test_proof_backed_reconcile_releases_reservation_and_guard_once(
     assert len(fake_runtime.deleted) == 1
 
     logs = await _activity(db_session, job.id)
-    assert [log.action for log in logs] == ["jobs.reconcile_applied"]
+    assert [log.action for log in logs] == ["jobs.reconcile", "jobs.reconcile_applied"]
     assert logs[0].actor_id == admin_id
-    details = logs[0].details
-    assert details["reason"] == "operator verified the recorded container exit"
-    assert details["outcome"] == "applied"
-    assert details["applied"] is True
-    assert details["previous_state"] == "recovery_required"
-    assert details["new_state"] == "succeeded"
-    assert details["terminal_state"] == "succeeded"
-    assert details["proof_source"] == "runtime_inspection"
-    assert details["runtime_state"] == "present"
-    assert details["liveness"] == "stopped"
-    assert details["reason_code"] == "exit_zero"
+    attempt = logs[0].details
+    assert attempt["outcome"] == "attempt"
+    assert attempt["applied"] is False
+    assert attempt["previous_state"] == "recovery_required"
+    assert attempt["new_state"] == "recovery_required"
+    applied = logs[1].details
+    assert applied["reason"] == "operator verified the recorded container exit"
+    assert applied["outcome"] == "applied"
+    assert applied["applied"] is True
+    assert applied["previous_state"] == "recovery_required"
+    assert applied["new_state"] == "succeeded"
+    assert applied["terminal_state"] == "succeeded"
+    assert applied["proof_source"] == "runtime_inspection"
+    assert applied["runtime_state"] == "present"
+    assert applied["liveness"] == "ambiguous"
+    assert applied["reason_code"] == "exit_zero"
 
     repeated = await client.post(
         f"/api/admin/jobs/{job.id}/reconcile",
@@ -1052,7 +1057,11 @@ async def test_proof_backed_reconcile_releases_reservation_and_guard_once(
     assert (await _load_guard(db_session, job.id)).state == "succeeded"
     assert len(fake_runtime.deleted) == 1
     logs = await _activity(db_session, job.id)
-    assert [log.action for log in logs] == ["jobs.reconcile_applied", "jobs.reconcile"]
+    assert [log.action for log in logs] == [
+        "jobs.reconcile",
+        "jobs.reconcile_applied",
+        "jobs.reconcile",
+    ]
 
 
 async def test_ambiguous_proof_conflicts_without_releasing_reservation_or_guard(
@@ -1209,17 +1218,118 @@ async def test_reconcile_audit_failure_returns_500_without_mutation(
         raise RuntimeError("activity store unavailable")
 
     monkeypatch.setattr(ActivityService, "log", _unavailable)
+    job_id = job.id
 
     response = await client.post(
-        f"/api/admin/jobs/{job.id}/reconcile",
+        f"/api/admin/jobs/{job_id}/reconcile",
         headers=auth(admin_token),
         json={"reason": "operator tries to reconcile during an audit outage"},
     )
     assert response.status_code == 500
     assert response.json()["detail"] == {"code": "audit_unavailable"}
 
+    row = await _load_job(db_session, job_id)
+    assert row.state == "recovery_required"
+    assert row.reservation_active is True
+    assert (await _load_guard(db_session, job_id)).state == "reserved"
+    assert fake_runtime.deleted == []
+
+
+async def test_reconcile_surviving_preparation_helper_is_proof_insufficient(
+    client, admin_token, db_session, test_user, fake_runtime
+):
+    _, revision, plan = await _targets(db_session)
+    now = utc_now()
+    job, _, guard = await _recovery_guarded(
+        db_session,
+        test_user,
+        revision,
+        plan,
+        heartbeat_at=now - timedelta(minutes=10),
+        container_id="container-private-id",
+        create_requested_at=now - timedelta(minutes=10),
+    )
+    fake_runtime.add_prep_helper(job.id, status="exited")
+
+    response = await client.post(
+        f"/api/admin/jobs/{job.id}/reconcile",
+        headers=auth(admin_token),
+        json={"reason": "operator found a surviving preparation helper"},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"] == {"code": "proof_insufficient"}
+
     row = await _load_job(db_session, job.id)
     assert row.state == "recovery_required"
     assert row.reservation_active is True
     assert (await _load_guard(db_session, job.id)).state == "reserved"
     assert fake_runtime.deleted == []
+    logs = await _activity(db_session, job.id)
+    assert [log.action for log in logs] == ["jobs.reconcile"]
+    assert logs[0].details["outcome"] == "proof_insufficient"
+
+
+async def test_reconcile_claim_change_audits_actual_outcome(
+    client, admin_token, db_session, test_user, fake_runtime, monkeypatch
+):
+    _, revision, plan = await _targets(db_session)
+    now = utc_now()
+    job, _, guard = await _recovery_guarded(
+        db_session,
+        test_user,
+        revision,
+        plan,
+        heartbeat_at=now - timedelta(minutes=10),
+        container_id="container-private-id",
+        create_requested_at=now - timedelta(minutes=10),
+    )
+    fake_runtime.add_job_container(
+        job,
+        container_id="container-private-id",
+        status="exited",
+        exit_code=0,
+        started_at=now - timedelta(minutes=2),
+        finished_at=now - timedelta(minutes=1),
+    )
+
+    from app.services.batch_job_reconciliation import BatchJobReconciliationService
+
+    stale_decision = await BatchJobReconciliationService(db_session, fake_runtime).inspect(job.id)
+    assert stale_decision.terminal_state == "succeeded"
+    assert stale_decision.release_proof is not None
+
+    # The executor/adoption lane records a different identity after inspection.
+    row = await db_session.get(BatchJob, job.id, populate_existing=True)
+    row.container_id = "replaced-container"
+    row.executor_id = uuid.uuid4()
+    await db_session.commit()
+
+    class _StaleInspection:
+        async def inspect(self, job_id):
+            return stale_decision
+
+    monkeypatch.setattr(
+        admin_jobs,
+        "_reconciliation_service",
+        lambda db, driver: _StaleInspection(),
+    )
+
+    response = await client.post(
+        f"/api/admin/jobs/{job.id}/reconcile",
+        headers=auth(admin_token),
+        json={"reason": "operator reconcile after an identity change"},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"] == {"code": "proof_insufficient"}
+
+    row = await _load_job(db_session, job.id)
+    assert row.state == "recovery_required"
+    assert row.reservation_active is True
+    assert (await _load_guard(db_session, job.id)).state == "reserved"
+    assert fake_runtime.deleted == []
+    logs = await _activity(db_session, job.id)
+    assert [log.action for log in logs] == ["jobs.reconcile", "jobs.reconcile"]
+    assert logs[0].details["outcome"] == "attempt"
+    assert logs[0].details["applied"] is False
+    assert logs[1].details["outcome"] == "no_change"
+    assert logs[1].details["applied"] is False

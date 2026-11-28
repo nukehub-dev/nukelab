@@ -5,7 +5,8 @@
 
 import copy
 import uuid
-from datetime import timedelta
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -24,13 +25,15 @@ from app.models.server_plan import ServerPlan
 from app.models.user import User
 from app.models.volume import Volume
 from app.models.volume_operation import VolumeOperation
+from app.models.worker_heartbeat import WorkerHeartbeat
 from app.schemas.batch_job import BatchJobSubmitRequest
 from app.services.batch_job_admission_service import BatchJobAdmissionService, JobAdmission
-from app.services.batch_job_finalizer import BatchJobFinalizer
+from app.services.batch_job_finalizer import BatchJobFinalizer, JobReleaseProof
 from app.services.batch_job_runtime import (
     BatchJobRuntimeService,
     capture_tail,
     container_status,
+    executor_liveness,
     sanitize_environment,
     validate_job_container,
 )
@@ -257,8 +260,35 @@ class BatchJobDriver:
     async def get_container_info(self, container_id):
         info = self.containers.get(container_id)
         if info is None:
+            resolved = self.names.get(container_id)
+            info = self.containers.get(resolved) if resolved else None
+        if info is None:
             raise ContainerDriverError("not found", status=404)
         return copy.deepcopy(info)
+
+    async def list_containers(self, filters=None, *, all=False):
+        infos = list(self.containers.values())
+        wanted: list[str] = []
+        if isinstance(filters, dict):
+            raw = filters.get("label")
+            if isinstance(raw, str):
+                wanted = [raw]
+            elif isinstance(raw, list):
+                wanted = [value for value in raw if isinstance(value, str)]
+        if wanted:
+
+            def matches(info):
+                labels = info.get("Config", {}).get("Labels", {})
+                for item in wanted:
+                    key, _, expected = item.partition("=")
+                    if key not in labels:
+                        return False
+                    if expected and labels[key] != expected:
+                        return False
+                return True
+
+            infos = [info for info in infos if matches(info)]
+        return [copy.deepcopy(info) for info in infos]
 
     async def start_container(self, container_id):
         if self.on_start is not None:
@@ -332,6 +362,25 @@ class BatchJobDriver:
         self.containers[container_id] = info
         if job.container_name:
             self.names[job.container_name] = container_id
+        return container_id
+
+    def add_prep_helper(self, job_id, *, container_id="prep-helper", status="exited"):
+        info = container_info(
+            job_id=job_id,
+            fencing_token=uuid.uuid4(),
+            container_name=f"nukelab-job-prep-{job_id}",
+            container_id=container_id,
+            status=status,
+            labels={
+                "nukelab.batch.prep": str(job_id),
+            },
+        )
+        info["Config"]["Labels"] = {
+            "nukelab.managed": "true",
+            "nukelab.batch.prep": str(job_id),
+        }
+        self.containers[container_id] = info
+        self.names[f"nukelab-job-prep-{job_id}"] = container_id
         return container_id
 
 
@@ -940,3 +989,549 @@ def test_container_status_and_identity_validation():
         validate_job_container(job, container_info(job_id=job.job_id, fencing_token=uuid.uuid4()))
         == "identity_mismatch"
     )
+
+
+async def register_worker(executor_id, *, state="stopped", heartbeat_at=None):
+    if executor_id is None:
+        return
+    async with AsyncSession(test_engine) as db, db.begin():
+        db.add(
+            WorkerHeartbeat(
+                executor_id=executor_id,
+                hostname="runtime-test",
+                pid=1,
+                schema_version="test",
+                state=state,
+                heartbeat_at=heartbeat_at or utc_now(),
+            )
+        )
+
+
+async def service_snapshot(service, job_id):
+    snapshot = await service.load(job_id)
+    assert snapshot is not None
+    return snapshot
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_start_request_removes_created_object_without_starting(
+    committed_admitted_job,
+):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    editor = await set_job(
+        fixture.job_id,
+        state="cancelling",
+        stop_requested_at=now,
+        create_requested_at=now - timedelta(seconds=10),
+        start_requested_at=now - timedelta(seconds=5),
+        container_id="created-only",
+    )
+    driver.add_job_container(editor, container_id="created-only", status="created")
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        service = BatchJobRuntimeService(db, driver)
+        snapshot = await service_snapshot(service, fixture.job_id)
+        result = await service.resolve_unstarted(snapshot, cancelled=True)
+
+    assert result.action == "cancelled"
+    assert driver.started == []
+    assert driver.deleted[0] == ("created-only", False)
+    job = await load_job(fixture.job_id)
+    assert job.state == "cancelled"
+    assert job.started_at is None
+    assert job.reservation_active is False
+    assert (await volume_operation(fixture.job_id)).state == "failed"
+
+
+@pytest.mark.asyncio
+async def test_created_object_deletion_conflict_retains_reservation(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    editor = await set_job(
+        fixture.job_id,
+        state="cancelling",
+        stop_requested_at=now,
+        create_requested_at=now - timedelta(seconds=10),
+        start_requested_at=now - timedelta(seconds=5),
+        container_id="created-only",
+    )
+    driver.add_job_container(editor, container_id="created-only", status="created")
+    driver.delete_side_effect = ContainerDriverError("container busy", status=409)
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        service = BatchJobRuntimeService(db, driver)
+        snapshot = await service_snapshot(service, fixture.job_id)
+        result = await service.resolve_unstarted(snapshot, cancelled=True)
+
+    assert result.action == "recovery_required"
+    job = await load_job(fixture.job_id)
+    assert job.state == "recovery_required"
+    assert job.reservation_active is True
+    assert job.container_id == "created-only"
+    assert (await volume_operation(fixture.job_id)).state == "reserved"
+    assert driver.started == []
+
+
+@pytest.mark.asyncio
+async def test_created_object_identity_mismatch_retains_reservation(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    editor = await set_job(
+        fixture.job_id,
+        state="cancelling",
+        stop_requested_at=now,
+        create_requested_at=now - timedelta(seconds=10),
+        container_id="created-only",
+    )
+    driver.add_job_container(
+        editor,
+        container_id="created-only",
+        status="created",
+        labels={"nukelab.job.fence": str(uuid.uuid4())},
+    )
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        service = BatchJobRuntimeService(db, driver)
+        snapshot = await service_snapshot(service, fixture.job_id)
+        result = await service.resolve_unstarted(snapshot, cancelled=True)
+
+    assert result.action == "recovery_required"
+    job = await load_job(fixture.job_id)
+    assert job.state == "recovery_required"
+    assert job.reservation_active is True
+    assert (await volume_operation(fixture.job_id)).state == "reserved"
+    assert driver.deleted == []
+
+
+@pytest.mark.asyncio
+async def test_daemon_unavailable_retains_reservation(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    await set_job(
+        fixture.job_id,
+        state="cancelling",
+        stop_requested_at=now,
+        create_requested_at=now - timedelta(seconds=10),
+        container_id="created-only",
+    )
+
+    async def unavailable(*args, **kwargs):
+        raise RuntimeError("daemon unavailable")
+
+    driver.get_container_info = unavailable
+    driver.get_container_by_name = unavailable
+    driver.list_containers = unavailable
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        service = BatchJobRuntimeService(db, driver)
+        snapshot = await service_snapshot(service, fixture.job_id)
+        result = await service.resolve_unstarted(snapshot, cancelled=True)
+
+    assert result.action == "recovery_required"
+    job = await load_job(fixture.job_id)
+    assert job.state == "recovery_required"
+    assert job.reservation_active is True
+    assert (await volume_operation(fixture.job_id)).state == "reserved"
+
+
+@pytest.mark.asyncio
+async def test_surviving_preparation_helper_retains_reservation(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    editor = await set_job(
+        fixture.job_id,
+        state="cancelling",
+        stop_requested_at=now,
+        create_requested_at=now - timedelta(seconds=10),
+        container_id="created-only",
+    )
+    driver.add_job_container(editor, container_id="created-only", status="created")
+    driver.add_prep_helper(fixture.job_id, status="exited")
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        service = BatchJobRuntimeService(db, driver)
+        snapshot = await service_snapshot(service, fixture.job_id)
+        result = await service.resolve_unstarted(snapshot, cancelled=True)
+
+    assert result.action == "recovery_required"
+    job = await load_job(fixture.job_id)
+    assert job.state == "recovery_required"
+    assert job.reservation_active is True
+    assert (await volume_operation(fixture.job_id)).state == "reserved"
+
+
+@pytest.mark.asyncio
+async def test_start_failure_after_create_removes_object_and_journals_zero_usage(
+    committed_admitted_job,
+):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    editor = await set_job(
+        fixture.job_id,
+        state="starting",
+        create_requested_at=now - timedelta(seconds=10),
+        start_requested_at=now - timedelta(seconds=5),
+        container_id="created-only",
+        executor_id=uuid.uuid4(),
+        heartbeat_at=now - timedelta(seconds=settings.batch_jobs_heartbeat_stale_seconds + 5),
+    )
+    driver.add_job_container(editor, container_id="created-only", status="created")
+    await register_worker(editor.executor_id)
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        service = BatchJobRuntimeService(db, driver)
+        snapshot = await service_snapshot(service, fixture.job_id)
+        result = await service.resolve_unstarted(snapshot)
+
+    assert result.action == "failed"
+    assert driver.started == []
+    assert driver.deleted[0] == ("created-only", False)
+    job = await load_job(fixture.job_id)
+    assert job.state == "failed"
+    assert job.reason_code == "runtime_unverifiable"
+    assert job.started_at is None
+    assert job.reservation_active is False
+    assert (await volume_operation(fixture.job_id)).state == "failed"
+
+
+@pytest.mark.asyncio
+async def test_claim_change_between_inspect_and_finalize_retains_reservation(
+    committed_admitted_job,
+):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    editor = await set_job(
+        fixture.job_id,
+        state="recovery_required",
+        reason_code="runtime_unverifiable",
+        create_requested_at=now - timedelta(minutes=10),
+        container_id="job-container",
+        executor_id=uuid.uuid4(),
+        heartbeat_at=now - timedelta(seconds=settings.batch_jobs_heartbeat_stale_seconds + 5),
+        reservation_active=True,
+    )
+    driver.add_job_container(
+        editor,
+        container_id="job-container",
+        status="exited",
+        exit_code=0,
+        started_at=now - timedelta(minutes=2),
+        finished_at=now - timedelta(minutes=1),
+    )
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        service = BatchJobRuntimeService(db, driver)
+        snapshot = await service_snapshot(service, fixture.job_id)
+        proof = await service.build_release_proof(
+            snapshot,
+            kind="exited",
+            exit_code=0,
+            finished_at=now - timedelta(minutes=1),
+        )
+        assert proof is not None
+
+    await set_job(fixture.job_id, container_id="replaced-container")
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        finalizer = BatchJobFinalizer(db, driver)
+        result = await finalizer.finalize(
+            fixture.job_id,
+            fencing_token=fixture.admission.fencing_token,
+            state="succeeded",
+            outcome_code="succeeded",
+            proof_class="runtime",
+            exit_code=0,
+            proof=proof,
+        )
+
+    assert result.error == "proof_rejected"
+    assert driver.deleted == []
+    job = await load_job(fixture.job_id)
+    assert job.state == "recovery_required"
+    assert job.reservation_active is True
+    assert (await volume_operation(fixture.job_id)).state == "reserved"
+
+
+@pytest.mark.asyncio
+async def test_stale_release_proof_is_rejected(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    editor = await set_job(
+        fixture.job_id,
+        state="recovery_required",
+        reason_code="runtime_unverifiable",
+        create_requested_at=now - timedelta(minutes=10),
+        container_id="job-container",
+        executor_id=uuid.uuid4(),
+        heartbeat_at=now - timedelta(seconds=settings.batch_jobs_heartbeat_stale_seconds + 5),
+        reservation_active=True,
+    )
+    driver.add_job_container(
+        editor,
+        container_id="job-container",
+        status="exited",
+        exit_code=0,
+        started_at=now - timedelta(minutes=2),
+        finished_at=now - timedelta(minutes=1),
+    )
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        service = BatchJobRuntimeService(db, driver)
+        snapshot = await service_snapshot(service, fixture.job_id)
+        proof = await service.build_release_proof(
+            snapshot,
+            kind="exited",
+            exit_code=0,
+            finished_at=now - timedelta(minutes=1),
+        )
+        assert proof is not None
+        stale = replace(
+            proof,
+            observed_at=now - timedelta(seconds=settings.batch_jobs_heartbeat_stale_seconds + 5),
+        )
+        result = await BatchJobFinalizer(db, driver).finalize(
+            fixture.job_id,
+            fencing_token=fixture.admission.fencing_token,
+            state="succeeded",
+            outcome_code="succeeded",
+            proof_class="runtime",
+            exit_code=0,
+            proof=stale,
+        )
+
+    assert result.error == "proof_rejected"
+    job = await load_job(fixture.job_id)
+    assert job.state == "recovery_required"
+    assert job.reservation_active is True
+    assert (await volume_operation(fixture.job_id)).state == "reserved"
+
+
+@pytest.mark.asyncio
+async def test_proved_release_applies_exactly_once(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    editor = await set_job(
+        fixture.job_id,
+        state="recovery_required",
+        reason_code="runtime_unverifiable",
+        create_requested_at=now - timedelta(minutes=10),
+        container_id="job-container",
+        executor_id=uuid.uuid4(),
+        heartbeat_at=now - timedelta(seconds=settings.batch_jobs_heartbeat_stale_seconds + 5),
+        reservation_active=True,
+    )
+    driver.add_job_container(
+        editor,
+        container_id="job-container",
+        status="exited",
+        exit_code=0,
+        started_at=now - timedelta(minutes=2),
+        finished_at=now - timedelta(minutes=1),
+    )
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        service = BatchJobRuntimeService(db, driver)
+        snapshot = await service_snapshot(service, fixture.job_id)
+        proof = await service.build_release_proof(
+            snapshot,
+            kind="exited",
+            exit_code=0,
+            finished_at=now - timedelta(minutes=1),
+        )
+        assert proof is not None
+        finalizer = BatchJobFinalizer(db, driver)
+        first = await finalizer.finalize(
+            fixture.job_id,
+            fencing_token=fixture.admission.fencing_token,
+            state="succeeded",
+            outcome_code="succeeded",
+            proof_class="runtime",
+            exit_code=0,
+            proof=proof,
+        )
+        second = await finalizer.finalize(
+            fixture.job_id,
+            fencing_token=fixture.admission.fencing_token,
+            state="succeeded",
+            outcome_code="succeeded",
+            proof_class="runtime",
+            exit_code=0,
+            proof=proof,
+        )
+
+    assert first.applied is True
+    assert second.already_terminal is True
+    job = await load_job(fixture.job_id)
+    assert job.state == "succeeded"
+    assert job.reservation_active is False
+    assert (await volume_operation(fixture.job_id)).state == "succeeded"
+    assert driver.deleted == [("job-container", False)]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_cancel_during_preparation_never_creates(
+    committed_admitted_job,
+):
+    import asyncio
+
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original_prepare = driver.prepare_batch_volume
+
+    async def gated_prepare(**kwargs):
+        entered.set()
+        await release.wait()
+        return await original_prepare(**kwargs)
+
+    driver.prepare_batch_volume = gated_prepare
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as first_db:
+        task = asyncio.create_task(BatchJobRuntimeService(first_db, driver).start(fixture.job_id))
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        async with AsyncSession(test_engine, expire_on_commit=False) as cancel_db:
+            owner = await cancel_db.get(User, fixture.owner_id)
+            cancelled = await BatchJobService(cancel_db).cancel(owner, fixture.job_id)
+        assert cancelled.state == "cancelling"
+        release.set()
+        result = await asyncio.wait_for(task, timeout=10)
+
+    assert result.action == "cancelled"
+    assert driver.created == []
+    assert driver.started == []
+    job = await load_job(fixture.job_id)
+    assert job.state == "cancelled"
+    assert job.started_at is None
+    assert job.reservation_active is False
+    assert (await volume_operation(fixture.job_id)).state == "failed"
+
+
+def test_release_proof_contract_rejects_incomplete_evidence():
+    now = utc_now()
+    base = {
+        "observed_at": now,
+        "container_id": None,
+        "create_requested_at": None,
+        "start_requested_at": None,
+        "executor_id": None,
+        "heartbeat_at": None,
+        "stop_requested_at": None,
+        "helper_absent": True,
+    }
+    with pytest.raises(ValueError):
+        JobReleaseProof(kind="unknown", **base)
+    with pytest.raises(ValueError):
+        JobReleaseProof(kind="no_runtime", **{**base, "liveness": "unknown"})
+    with pytest.raises(ValueError):
+        JobReleaseProof(kind="no_runtime", **{**base, "observed_at": "now"})
+    with pytest.raises(ValueError):
+        JobReleaseProof(kind="no_runtime", **{**base, "helper_absent": False})
+    with pytest.raises(ValueError):
+        JobReleaseProof(kind="no_runtime", **{**base, "create_requested_at": now})
+    with pytest.raises(ValueError):
+        JobReleaseProof(kind="removed", **base)
+    with pytest.raises(ValueError):
+        JobReleaseProof(kind="removed", **{**base, "container_id": "job"})
+    with pytest.raises(ValueError):
+        JobReleaseProof(kind="exited", **base)
+    with pytest.raises(ValueError):
+        JobReleaseProof(kind="exited", **{**base, "container_id": "job", "exit_code": 0})
+    with pytest.raises(ValueError):
+        JobReleaseProof(kind="absent", **base)
+    with pytest.raises(ValueError):
+        JobReleaseProof(
+            kind="absent",
+            **{**base, "create_requested_at": now, "liveness": "ambiguous"},
+        )
+    removed = JobReleaseProof(
+        kind="removed",
+        **{**base, "container_id": "job", "stop_applied": True},
+    )
+    assert removed.kind == "removed"
+    exited = JobReleaseProof(
+        kind="exited",
+        **{
+            **base,
+            "container_id": "job",
+            "exit_code": 0,
+            "finished_at": now,
+        },
+    )
+    assert exited.exit_code == 0
+
+
+@pytest.mark.asyncio
+async def test_executor_liveness_uses_process_registry_and_incarnation(
+    committed_admitted_job,
+):
+    fixture = committed_admitted_job
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        service = BatchJobRuntimeService(db, fixture.driver)
+        snapshot = await service_snapshot(service, fixture.job_id)
+
+        unknown = replace(
+            snapshot,
+            executor_id=uuid.uuid4(),
+            heartbeat_at=utc_now() - timedelta(days=1),
+        )
+        assert await executor_liveness(db, unknown) == "ambiguous"
+
+        alive_executor = uuid.uuid4()
+        await register_worker(alive_executor, state="running", heartbeat_at=utc_now())
+        alive = replace(unknown, executor_id=alive_executor)
+        assert await executor_liveness(db, alive) == "alive"
+
+        stopped_executor = uuid.uuid4()
+        await register_worker(stopped_executor, state="stopped", heartbeat_at=utc_now())
+        stopped = replace(unknown, executor_id=stopped_executor)
+        assert await executor_liveness(db, stopped) == "stopped"
+
+        stale_executor = uuid.uuid4()
+        await register_worker(
+            stale_executor,
+            state="running",
+            heartbeat_at=utc_now() - timedelta(seconds=settings.worker_heartbeat_stale_seconds + 5),
+        )
+        stale = replace(unknown, executor_id=stale_executor)
+        assert await executor_liveness(db, stale) == "ambiguous"
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_claim_takeover_is_used_by_cancel_proof(
+    committed_admitted_job, monkeypatch
+):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    new_executor = uuid.uuid4()
+    monkeypatch.setattr(
+        "app.services.batch_job_runtime.current_executor_id",
+        lambda: new_executor,
+    )
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        owner = await db.get(User, fixture.owner_id)
+        cancelled = await BatchJobService(db).cancel(owner, fixture.job_id)
+        assert cancelled.state == "cancelling"
+        result = await BatchJobRuntimeService(db, driver).start(fixture.job_id)
+
+    assert result.action == "cancelled"
+    job = await load_job(fixture.job_id)
+    assert job.state == "cancelled"
+    assert job.executor_id == new_executor
+    assert job.reservation_active is False
+    assert (await volume_operation(fixture.job_id)).state == "failed"
+
+
+def test_release_proof_time_normalization_and_helper_contract():
+    from app.services.batch_job_finalizer import _as_naive_utc
+
+    aware = datetime(2026, 1, 1, 12, tzinfo=UTC)
+    assert _as_naive_utc(aware) == datetime(2026, 1, 1, 12)
+    assert _as_naive_utc(None) is None

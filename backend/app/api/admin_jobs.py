@@ -356,6 +356,7 @@ async def _record_audit(
     decision: BatchJobReconcileDecision | None = None,
     previous_state: str | None = None,
     current_state: str | None = None,
+    best_effort: bool = False,
 ) -> None:
     """Write bounded reconcile audit details; never include job payloads."""
     details: dict[str, object] = {
@@ -388,6 +389,8 @@ async def _record_audit(
             "Batch job reconciliation audit failed",
             extra={"job_id": str(job_id), "error_class": type(exc).__name__},
         )
+        if best_effort:
+            return
         await db.rollback()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -577,17 +580,19 @@ async def reconcile_job(
             detail={"code": "proof_insufficient"},
         )
 
-    # Audit before mutation so an unavailable audit trail cannot release anything.
+    # Audit the attempt before mutating so an unavailable audit trail cannot
+    # release anything. The actual applied outcome is recorded after the fenced
+    # finalizer returns; the pre-mutation row is never labeled as applied.
     await _record_audit(
         db,
         actor_id=actor_id,
         job_id=job_id,
         reason=body.reason,
-        outcome="applied",
-        applied=True,
+        outcome="attempt",
+        applied=False,
         decision=decision,
         previous_state=previous_state,
-        current_state=decision.terminal_state,
+        current_state=previous_state,
     )
     try:
         result = await BatchJobFinalizer(db, driver).finalize(
@@ -601,6 +606,7 @@ async def reconcile_job(
             executor_terminated=True,
             started_at=decision.observed_started_at or started_at,
             finished_at=decision.observed_finished_at or utc_now(),
+            proof=decision.release_proof,
         )
     except Exception as exc:
         logger.warning(
@@ -616,6 +622,7 @@ async def reconcile_job(
             decision=decision,
             previous_state=previous_state,
             current_state=previous_state,
+            best_effort=True,
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -637,8 +644,9 @@ async def reconcile_job(
     else:
         outcome = "no_change"
     if outcome != "applied":
-        # The proof was current when inspected but another owner of the fenced
-        # row settled it first. Record the truthful non-applied result.
+        # The proof was current when inspected but the claim or identity changed
+        # before the fenced release, or another owner settled it first. Record
+        # the truthful non-applied result; ambiguous proof changes nothing.
         await _record_audit(
             db,
             actor_id=actor_id,
@@ -648,6 +656,25 @@ async def reconcile_job(
             decision=decision,
             previous_state=previous_state,
             current_state=current_state,
+            best_effort=True,
+        )
+        if result.error == "proof_rejected":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "proof_insufficient"},
+            )
+    else:
+        await _record_audit(
+            db,
+            actor_id=actor_id,
+            job_id=job_id,
+            reason=body.reason,
+            outcome="applied",
+            applied=True,
+            decision=decision,
+            previous_state=previous_state,
+            current_state=current_state,
+            best_effort=True,
         )
     entry = await _entry_for_job(db, current, can_manage=can_manage)
     return AdminJobReconcileResult(

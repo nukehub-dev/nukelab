@@ -5,6 +5,7 @@
 
 import uuid
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -369,7 +370,9 @@ async def test_created_container_after_start_checkpoint_requires_recovery(
 
 
 @pytest.mark.asyncio
-async def test_cancelled_created_container_requires_recovery(committed_admitted_job):
+async def test_cancelled_created_container_is_removed_and_journaled_zero_usage(
+    committed_admitted_job,
+):
     fixture = committed_admitted_job
     driver = fixture.driver
     stop_at = utc_now()
@@ -385,9 +388,14 @@ async def test_cancelled_created_container_requires_recovery(committed_admitted_
     async with AsyncSession(test_engine, expire_on_commit=False) as db:
         observation = await BatchJobMonitorService(db, driver).observe_job(fixture.job_id)
 
-    assert observation.action == "recovery_required"
+    assert observation.action == "cancelled"
     assert driver.started == []
-    assert driver.stopped == []
+    assert driver.deleted[0] == ("created-only", False)
+    job = await load_job(fixture.job_id)
+    assert job.state == "cancelled"
+    assert job.started_at is None
+    assert job.reservation_active is False
+    assert (await volume_operation(fixture.job_id)).state == "failed"
 
 
 @pytest.mark.asyncio
@@ -401,3 +409,258 @@ async def test_monitor_bound_and_scan_are_bounded(committed_admitted_job):
             await service.monitor(limit=0)
         report = await service.monitor(limit=1)
     assert report.scanned >= 1
+
+
+@pytest.mark.asyncio
+async def test_natural_124_before_deadline_is_not_a_timeout(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    await set_job(
+        fixture.job_id,
+        state="running",
+        container_id="job-container",
+        started_at=now - timedelta(minutes=10),
+        deadline_at=now - timedelta(seconds=1),
+    )
+    driver.add_job_container(
+        SimpleNamespace(
+            id=fixture.job_id,
+            fencing_token=fixture.admission.fencing_token,
+            container_name=f"nukelab-job-{fixture.job_id}",
+        ),
+        container_id="job-container",
+        status="exited",
+        exit_code=124,
+        started_at=now - timedelta(minutes=10),
+        finished_at=now - timedelta(minutes=2),
+    )
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        observation = await BatchJobMonitorService(db, driver).observe_job(fixture.job_id)
+
+    assert observation.action == "failed"
+    job = await load_job(fixture.job_id)
+    assert job.state == "failed"
+    assert job.reason_code == "nonzero_exit"
+    assert job.exit_code == 124
+    assert job.reservation_active is False
+
+
+@pytest.mark.asyncio
+async def test_oom_after_deadline_keeps_oom_precedence(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    await set_job(
+        fixture.job_id,
+        state="running",
+        container_id="job-container",
+        started_at=now - timedelta(minutes=10),
+        deadline_at=now - timedelta(seconds=1),
+    )
+    driver.add_job_container(
+        SimpleNamespace(
+            id=fixture.job_id,
+            fencing_token=fixture.admission.fencing_token,
+            container_name=f"nukelab-job-{fixture.job_id}",
+        ),
+        container_id="job-container",
+        status="exited",
+        exit_code=137,
+        oom_killed=True,
+        started_at=now - timedelta(minutes=10),
+        finished_at=now,
+    )
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        observation = await BatchJobMonitorService(db, driver).observe_job(fixture.job_id)
+
+    assert observation.action == "failed"
+    job = await load_job(fixture.job_id)
+    assert job.reason_code == "oom_killed"
+    assert job.state == "failed"
+
+
+@pytest.mark.asyncio
+async def test_deadline_watchdog_runs_after_worker_loss(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    job = await promote(driver, fixture, status="running", container_id="job-container")
+    stopped_executor = uuid.uuid4()
+    await set_job(
+        fixture.job_id,
+        started_at=now - timedelta(minutes=20),
+        deadline_at=now - timedelta(seconds=1),
+        executor_id=stopped_executor,
+        heartbeat_at=now - timedelta(seconds=settings.batch_jobs_heartbeat_stale_seconds + 60),
+    )
+    from app.models.worker_heartbeat import WorkerHeartbeat
+
+    async with AsyncSession(test_engine) as db, db.begin():
+        db.add(
+            WorkerHeartbeat(
+                executor_id=stopped_executor,
+                hostname="stopped-worker",
+                pid=1,
+                schema_version="test",
+                state="stopped",
+                heartbeat_at=now,
+            )
+        )
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        observation = await BatchJobMonitorService(db, driver).observe_job(fixture.job_id)
+
+    assert observation.action == "timed_out"
+    assert driver.stopped and driver.stopped[0][0] == job.container_id
+    updated = await load_job(fixture.job_id)
+    assert updated.state == "timed_out"
+    assert updated.reason_code == "job_deadline_exceeded"
+    assert updated.reservation_active is False
+    assert (await volume_operation(fixture.job_id)).state == "failed"
+
+
+@pytest.mark.asyncio
+async def test_monitor_fast_path_skips_global_lock_for_fresh_running_row(
+    committed_admitted_job, monkeypatch
+):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    await promote(driver, fixture, status="running")
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        monitor = BatchJobMonitorService(db, driver)
+        first = await monitor.observe_job(fixture.job_id)
+        assert first.action == "running"
+
+        calls = {"count": 0}
+        import app.services.batch_job_runtime as runtime_module
+
+        original = runtime_module.acquire_admission_lock
+
+        async def counting_lock(session):
+            calls["count"] += 1
+            return await original(session)
+
+        monkeypatch.setattr(runtime_module, "acquire_admission_lock", counting_lock)
+        second = await monitor.observe_job(fixture.job_id)
+
+    assert second.action == "running"
+    assert calls["count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_stale_live_executor_is_not_released(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    editor = await set_job(
+        fixture.job_id,
+        state="starting",
+        create_requested_at=now - timedelta(seconds=30),
+        start_requested_at=now - timedelta(seconds=20),
+        container_id="created-only",
+        heartbeat_at=now - timedelta(seconds=settings.batch_jobs_heartbeat_stale_seconds + 60),
+    )
+    driver.add_job_container(editor, container_id="created-only", status="created")
+    from app.models.worker_heartbeat import WorkerHeartbeat
+
+    async with AsyncSession(test_engine) as db, db.begin():
+        db.add(
+            WorkerHeartbeat(
+                executor_id=editor.executor_id,
+                hostname="live-worker",
+                pid=1,
+                schema_version="test",
+                state="running",
+                heartbeat_at=now,
+            )
+        )
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        observation = await BatchJobMonitorService(db, driver).observe_job(fixture.job_id)
+
+    assert observation.action in ("recovery_required", "retained", "deferred")
+    assert driver.started == []
+    job = await load_job(fixture.job_id)
+    assert job.reservation_active is True
+    assert (await volume_operation(fixture.job_id)).state == "reserved"
+
+
+@pytest.mark.asyncio
+async def test_dead_executor_with_surviving_helper_retains_reservation(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    editor = await set_job(
+        fixture.job_id,
+        state="recovery_required",
+        create_requested_at=now - timedelta(minutes=1),
+        start_requested_at=now - timedelta(seconds=30),
+        container_id="created-only",
+        heartbeat_at=now - timedelta(seconds=settings.batch_jobs_heartbeat_stale_seconds + 60),
+    )
+    driver.add_job_container(editor, container_id="created-only", status="created")
+    driver.add_prep_helper(fixture.job_id, status="exited")
+    from app.models.worker_heartbeat import WorkerHeartbeat
+
+    async with AsyncSession(test_engine) as db, db.begin():
+        db.add(
+            WorkerHeartbeat(
+                executor_id=editor.executor_id,
+                hostname="dead-worker",
+                pid=1,
+                schema_version="test",
+                state="stopped",
+                heartbeat_at=now,
+            )
+        )
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        observation = await BatchJobMonitorService(db, driver).observe_job(
+            fixture.job_id, allow_recovery=True
+        )
+
+    assert observation.action == "recovery_required"
+    job = await load_job(fixture.job_id)
+    assert job.state == "recovery_required"
+    assert job.reservation_active is True
+    assert (await volume_operation(fixture.job_id)).state == "reserved"
+
+
+@pytest.mark.asyncio
+async def test_recent_unresolved_create_is_not_absence_proof(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    editor = await set_job(
+        fixture.job_id,
+        state="starting",
+        create_requested_at=now - timedelta(seconds=5),
+        container_id=None,
+        heartbeat_at=now - timedelta(seconds=settings.batch_jobs_heartbeat_stale_seconds + 60),
+    )
+    from app.models.worker_heartbeat import WorkerHeartbeat
+
+    async with AsyncSession(test_engine) as db, db.begin():
+        db.add(
+            WorkerHeartbeat(
+                executor_id=editor.executor_id,
+                hostname="dead-worker",
+                pid=1,
+                schema_version="test",
+                state="stopped",
+                heartbeat_at=now,
+            )
+        )
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        observation = await BatchJobMonitorService(db, driver).observe_job(fixture.job_id)
+
+    assert observation.action in ("recovery_required", "retained", "deferred")
+    job = await load_job(fixture.job_id)
+    assert job.state == "recovery_required"
+    assert job.reservation_active is True
+    assert (await volume_operation(fixture.job_id)).state == "reserved"
