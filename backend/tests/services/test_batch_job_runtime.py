@@ -1511,6 +1511,21 @@ def test_release_proof_contract_rejects_incomplete_evidence():
             kind="absent",
             **{**base, "create_requested_at": now, "liveness": "ambiguous"},
         )
+    with pytest.raises(ValueError):
+        JobReleaseProof(
+            kind="absent",
+            **{**base, "create_requested_at": now, "claim_owned": True},
+        )
+    owned = JobReleaseProof(
+        kind="absent",
+        **{
+            **base,
+            "create_requested_at": now,
+            "executor_id": uuid.uuid4(),
+            "claim_owned": True,
+        },
+    )
+    assert owned.claim_owned is True
     removed = JobReleaseProof(
         kind="removed",
         **{**base, "container_id": "job", "stop_applied": True},
