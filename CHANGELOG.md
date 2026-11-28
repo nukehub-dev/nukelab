@@ -78,6 +78,36 @@ section.
 - Batch-job recovery metrics for queued, active, recovery-required, and
   cleanup-pending rows.
 
+### Fixed
+
+- Terminal release now requires fresh, exact runtime proof (fence, container
+  identity, create/start checkpoints, executor claim, helper absence, and
+  observation age). A stale job heartbeat or ambiguous daemon evidence no
+  longer releases the reservation, volume guard, or paid hold; it stays in
+  `recovery_required`.
+- Cancelling or failing a job whose container was created but never started now
+  removes that exact fenced object and proves absence before settling. A
+  deletion conflict or unresolved create claim retains recovery instead of
+  blocking cancellation forever.
+- Deadline expiry now requires the daemon's finish timestamp plus an applied
+  stop, so a natural early exit with code 124/137 is classified as a nonzero
+  result rather than a timeout. OOM still takes precedence.
+- Paid settlement charges at least one credit once a start is proved, uses
+  exact fractional runtime, clamps to the frozen maximum, and refunds the
+  unused authorization. Missing or reverse-ordered timestamps preserve the hold
+  instead of coercing the charge to zero.
+- Concurrent batch submissions and plan availability changes serialize on the
+  shared admission lock, preventing over-admission of queue slots and races
+  with the last-usable/server-in-use plan guards.
+- Admission proves the exact selected volume's XFS project quota before the
+  lock and revalidates it under the lock; capacity overflow fails
+  `quota_exceeded` and required-but-unproven enforcement stays queued.
+- Recovery scans use a persistent cursor so unresolved rows no longer starve
+  later pages, and admin reconciliation audits an attempt before mutation plus
+  the truthful applied/no-change outcome afterward.
+- Absolute admin balance edits are locked, ledger-backed, direction-gated, and
+  aware of active holds.
+
 ### Changed
 
 - Batch dispatch, execution, monitoring, recovery, and expired-log purge run

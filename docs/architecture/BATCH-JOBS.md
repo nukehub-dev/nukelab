@@ -267,18 +267,35 @@ image, and name before any stop, start adoption, or finalization.
 `monitor_batch_jobs` scans bounded active rows, oldest heartbeat first. It
 inspects the recorded runtime and the deterministic name; an ambiguous identity
 requires recovery. It may start a created container that has no start
-checkpoint, but never creates another runtime after a create checkpoint.
+checkpoint, but never creates another runtime after a create checkpoint. A
+batch-job heartbeat may adopt the task executor's fenced claim at dispatch
+handoff; launch, backup, and restore heartbeats refresh only their own claim.
 
 Finalization is one fenced transaction owned by
-`BatchJobAdmissionService.release_terminal()`: it requires executor termination
-proof, writes the terminal state/outcome/exit code and observed runtime identity,
-stores the bounded log payload, settles the credit hold from the observed
-runtime, and releases the volume guard. A caller without that proof receives
-`executor_unconfirmed` and the reservation and hold stay protected.
+`BatchJobAdmissionService.release_terminal()`: it writes the terminal
+state/outcome/exit code and observed runtime identity, stores the bounded log
+payload, settles the credit hold from the observed runtime, and releases the
+volume guard. Every production lane calls it through
+`BatchJobFinalizer.finalize(..., proof=JobReleaseProof)`; the finalizer re-checks
+the freshly locked row for fence, reservation, state, executor claim, container
+identity, create/start checkpoints, helper absence, and observation age before
+mutating. A stale, mismatched, or ambiguous proof retains the reservation,
+volume guard, and hold and moves the row to `recovery_required`. When the same
+live fenced executor observes that no runtime exists after a pre-create cancel,
+a definitive start failure, or a confirmed stop, it may witness its own
+absence; the finalizer accepts that witness only while the process still owns
+the row's executor claim, so a handoff or restart invalidates it.
 Repeated terminal release is idempotent and never rewrites the recorded result.
-An OOM kill is recorded as failed, a nonzero exit as `nonzero_exit`, missing exit
-evidence as `runtime_unverifiable`, and the timeout wrapper's 124/137 exit after
-the deadline as `timed_out`.
+An OOM kill is recorded as failed and a nonzero exit as `nonzero_exit`; deadline
+expiry requires the daemon's actual finish timestamp plus a positively applied
+stop, so a natural early exit with code 124/137 stays a nonzero result. Missing
+exit evidence is `runtime_unverifiable`.
+
+A created-but-unstarted object is resolved by exact identity and fence: the
+runtime records the object, deletes it without force, re-proves absence, and
+journals a zero-usage cancel or start failure. Absence is accepted only when a
+recorded create claim is older than `BATCH_JOBS_STOP_TIMEOUT_SECONDS` and the
+executor claim is resolved; otherwise recovery is retained.
 
 Container cleanup is separate from the result. `cleanup_state` starts `pending`;
 the finalizer attempts deletion, records attempts, and leaves a retained
@@ -288,7 +305,9 @@ outcome. Cleanup also verifies job labels before deleting a name match.
 `reconcile_batch_jobs` inspects stale starting/running/cancelling rows and
 retries bounded cleanup. A stale heartbeat is an inspection trigger, not
 termination proof; there is no TTL takeover. Recovery-required jobs retain their
-reservation and guard. The scan persists its bounded, identifier-free freshness
+reservation and guard. A persistent `batch_jobs_recovery_scan_cursor` rotates
+the stale page and state-anchored retry eligibility so unresolved rows cannot
+occupy every tick. The scan also persists bounded, identifier-free freshness
 state in `system_settings` (`batch_jobs_recovery_scan_state`). Worker startup
 refuses journal work when `batch_jobs` lacks `executor_id`, `heartbeat_at`,
 `state`, or `fencing_token`.
@@ -300,14 +319,16 @@ recovery-required, and cleanup-pending job gauges.
 
 A `recovery_required` row can be settled only through the proof-only admin
 reconcile route. The route reruns a read-only classifier and then invokes the
-same fenced finalizer with `executor_terminated=True`. The classifier accepts an
-exited runtime with its recorded identity and exit evidence, or an absent
-runtime behind a recorded create/start checkpoint when the job heartbeat is
-stale. Running, unrecorded, mismatched, or otherwise ambiguous evidence returns
-409 `proof_insufficient` and changes nothing. A non-`recovery_required` active
-row returns 409 `job_not_reconcilable`; an already-terminal row is an idempotent
-200. The operator reason and bounded outcome/proof metadata are audited; audit
-availability is required before an applied transition.
+same proof-bearing fenced finalizer. The classifier accepts an exited runtime
+with its recorded identity and exit evidence, or an absent runtime behind a
+recorded create/start checkpoint when the executor claim is resolved. Running,
+unrecorded, mismatched, or otherwise ambiguous evidence returns 409
+`proof_insufficient` and changes nothing. A non-`recovery_required` active row
+returns 409 `job_not_reconcilable`; an already-terminal row is an idempotent
+200. The route audits an `attempt` before mutation and the truthful
+`applied`/`no_change`/`already_terminal` outcome after; audit availability is
+required before an applied transition, while a post-mutation audit failure is
+best-effort so a durable result is not reported as a server error.
 
 ## Logs and retention
 
