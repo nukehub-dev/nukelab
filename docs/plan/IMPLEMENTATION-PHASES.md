@@ -2,7 +2,7 @@
 
 This document records the original v2.0 implementation plan and current delivery status. Phases 1–5 and 7–10 are complete. Phase 6 (Kubernetes/production hardening) remains partially deferred.
 
-**Last code review:** November 22, 2026. This review checked the capabilities below against the 2.3 release line; it did not rerun benchmarks or a production deployment. See [ROADMAP.md](ROADMAP.md) for the current capability gaps.
+**Last code review:** November 29, 2026. This review checked the capabilities below against the 2.4.0 batch-job candidate; it did not rerun benchmarks or a production deployment. See [ROADMAP.md](ROADMAP.md) for the current capability gaps.
 
 ## Phase 1: Foundation & Scaffolding
 
@@ -64,7 +64,7 @@ This document records the original v2.0 implementation plan and current delivery
 
 ## Phase 6: Production Hardening & Kubernetes
 
-**Status**: Partial — Docker/Podman hardening and the 2.3.0 recovery, registry and supply-chain features are implemented. Automated deployment verification, external assessment and Kubernetes remain open.
+**Status**: Partial — Docker/Podman hardening, the 2.3.0 recovery/registry/supply-chain work, and the 2.4.0 single-run batch-job candidate are implemented and hosted-verified. Target XFS over-cap proof, staging upgrade/rollback/off-host restore rehearsals, automated deployment verification, external assessment, and Kubernetes remain open.
 
 ### Completed
 
@@ -81,6 +81,7 @@ This document records the original v2.0 implementation plan and current delivery
 - Pull-based deployment preparation, pre-migration database backups, and schema-compatibility guard (`scripts/manage.d/update.sh`, `db-migrate.sh`, `backend/app/db/schema_guard.py`)
 - Crash-safe recovery: process/operation heartbeats, read-only evidence inspection, proof-backed finalization, bounded reconciliation, queue `starting` recovery, admin operations/queue consoles and owner recovery notifications (`operation_reconciliation.py`, `operation_finalizer.py`, `operation_reconciler.py`, `recovery_notifications.py`)
 - Registry-verified environment revisions with exact platform-digest proof, optional digest pulls, portable fingerprint matching, and admin verify/revoke (`registry_artifact_service.py`, `environment_revision_admin_service.py`)
+- Single-run owner batch jobs: durable journal and idempotent admission, exact runtime release proof, hardened no-network execution with `/work` preparation, bounded monitor/cleanup/recovery, plan-level server/job availability, cross-owner operator controls, zero-cost and gated paid hold settlement, and bounded logs/notifications ([BATCH-JOBS.md](../architecture/BATCH-JOBS.md))
 - Supply-chain gates: strict base-image pinning, weekly digest-drift review, and release-only deterministic CycloneDX SBOM plus build-provenance/SBOM attestations (`scripts/security/`, `.github/workflows/security.yml`, `.github/workflows/release.yml`)
 - A disposable Docker SIGKILL drill covered direct API launch, queue-admitted launch, backup, restore and stop.
 
@@ -96,6 +97,7 @@ This document records the original v2.0 implementation plan and current delivery
 - GitHub repository enforcement: `CI Gate`/`Security Gate` required checks, protected signed tags, and signed-commit enforcement are maintainer-owned settings
 - Podman parity: registry pulls, hardening and crash recovery are verified on Docker 29.9.2; Podman remains untested
 - Automated deployment health verification and traffic cutover: Future; `update` prepares images and instructs the operator to restart, and rollback is an operator procedure using a pinned image plus snapshot restore
+- 2.4.0 batch-job target-storage and staging evidence: an over-cap write on XFS project-quota storage and pinned upgrade/rollback, off-host restore, and registry `preload_only` rehearsals remain (tracked in [ROADMAP.md](ROADMAP.md))
 - Scheduled base-image digest refresh: the weekly review opens or updates a tracked issue, but updating digests remains a reviewed pull request
 
 ## Phase 7: Production Hardening — Quick Wins

@@ -171,8 +171,12 @@ section.
 
 ### Verification
 
-- Backend full suite passed: 5,146 passed, 6 skipped, 0 failed. Targeted
-  plan-availability guard tests passed separately after the final policy change.
+- Backend full suite passed on hosted GitHub Actions: **5,580 passed, 7 skipped,
+  0 failed, 95.31% coverage**. The canonical local run passed 5,580 with 7
+  skipped and 95.24% coverage; `lint all` and `selftest` passed.
+- Hosted `Test Backend`, `CI Gate`, frontend unit, mocked-browser,
+  general/jobs/workspace browser, volume-helper, security, docs, and link checks
+  passed for the 2.4.0 candidate.
 - Frontend unit tests (258), lint, format check, type check, and production build
   passed.
 - Targeted mocked browser suites passed: jobs UI 18, guided first launch 11,
@@ -183,7 +187,11 @@ section.
   bounded logs, nonzero exit, cancellation, owner isolation, and cleanup.
 - Worker-death and Redis-broker-loss interruption drills passed with one job row,
   one create, one start, one terminal result, one released guard, zero negative
-  credit transactions, and cleanup complete.
+  credit transactions, and cleanup complete. The hosted checkpoint drill also
+  passed reserved, prepared, created-before-start, start-requested,
+  post-execution, pre-admission broker loss, and paid running; pre-start cases
+  recorded zero starts and either a zero-usage terminal result or retained
+  `recovery_required` protection.
 - A real paid job passed on the same stack: a 2-NUKE hold was visible while
   queued/running, actual runtime settled at 1 NUKE, the unused 1 NUKE was
   refunded, and exactly one `batch_job_usage` ledger entry was written.
