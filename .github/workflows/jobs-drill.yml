@@ -86,7 +86,6 @@ jobs:
       TEST_ADMIN_USERNAME: admin
       TEST_ADMIN_PASSWORD: admin123
       JOBS_DRILL_TIMEOUT_SECONDS: "300"
-      JOBS_DRILL_EVIDENCE_DIR: ${{ runner.temp }}/jobs-drill-evidence
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -118,6 +117,7 @@ jobs:
           CHECKPOINT: ${{ github.event.inputs.checkpoint || 'all' }}
           BILLING: ${{ github.event.inputs.billing || 'zero_cost' }}
           INTERRUPT_TARGET: ${{ github.event.inputs.interrupt || 'worker' }}
+          JOBS_DRILL_EVIDENCE_DIR: ${{ runner.temp }}/jobs-drill-evidence
         run: >-
           ./scripts/ci/jobs-drill.sh --build --stop
           --checkpoint "$CHECKPOINT"
