@@ -497,7 +497,10 @@ Implemented and executed for the 2.4.0 batch-job change set (2026-11-29):
   one `batch_job_usage` entry, and recorded no unexpected negative transaction.
   Pre-start scenarios recorded zero starts and either a proof-backed zero-usage
   result or retained `recovery_required`; `created` recorded one create and
-  zero starts; post-execution retained the natural successful result.
+  zero starts; post-execution retained the natural successful result. A
+  follow-up hardening drill settled `reserved` and `created` at zero usage with
+  zero starts; `prepared` retained until its create claim aged past the settle
+  window, then became eligible for the recovery scan.
 - Local canonical gates from the same head: `./nukelabctl test all --coverage`
   (5,580 passed, 7 skipped, 0 failed; 95.24% coverage), `./nukelabctl lint all`,
   `./nukelabctl selftest`, and `docker compose config -q` passed.
