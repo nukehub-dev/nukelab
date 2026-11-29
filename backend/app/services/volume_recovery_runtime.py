@@ -86,13 +86,31 @@ class VolumeRecoveryRuntime:
 
     @staticmethod
     def _platform_container(info):
-        """Trusted orchestration containers may bind the private storage root."""
+        """Trusted orchestration containers may bind the private storage root.
+
+        Monitoring containers are platform services too: node-exporter binds
+        the host root ``/`` read-only, which is a parent of every volume path
+        and must not mark an otherwise detached volume as attached. The
+        volume-helper is intentionally excluded because it mounts a source
+        volume as part of capture/restore.
+        """
         labels = (info.get("Config") or {}).get("Labels") or {}
         return labels.get("com.docker.compose.service") in {
+            "alertmanager",
             "backend",
-            "celery-worker",
-            "celery-beat",
             "backend-test",
+            "celery-beat",
+            "celery-worker",
+            "frontend",
+            "grafana",
+            "jaeger",
+            "node-exporter",
+            "otel-collector",
+            "pgbouncer",
+            "postgres",
+            "prometheus",
+            "redis",
+            "traefik",
         }
 
     async def assert_detached(self, volume_name):

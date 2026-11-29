@@ -283,6 +283,27 @@ async def test_platform_storage_root_bind_does_not_mark_child_volume_attached(ru
 
 
 @pytest.mark.asyncio
+async def test_platform_monitoring_host_root_bind_does_not_mark_volume_attached(runtime):
+    runtime.driver.list_containers.return_value = [{"Id": "node-exporter"}]
+    runtime.driver.get_container_info.return_value = {
+        "Config": {"Labels": {"com.docker.compose.service": "node-exporter"}},
+        "Mounts": [{"Type": "bind", "Source": "/", "RW": False}],
+    }
+    await runtime.assert_detached("source")
+
+
+@pytest.mark.asyncio
+async def test_volume_helper_attachment_still_blocks_detached_volume(runtime):
+    runtime.driver.list_containers.return_value = [{"Id": "helper"}]
+    runtime.driver.get_container_info.return_value = {
+        "Config": {"Labels": {"com.docker.compose.service": "volume-helper"}},
+        "Mounts": [{"Type": "bind", "Source": "/var/lib/docker/volumes/source/_data"}],
+    }
+    with pytest.raises(RuntimeRecoveryError, match="volume_attached"):
+        await runtime.assert_detached("source")
+
+
+@pytest.mark.asyncio
 async def test_unrelated_bind_and_tmpfs_allow_detached_volume(runtime):
     runtime.driver.list_containers.return_value = [{"Id": "unmanaged"}]
     runtime.driver.get_container_info.return_value = {
