@@ -158,14 +158,15 @@ section.
   remain off until `BATCH_JOBS_ALLOW_PAID_PLANS=true` is explicitly set. Paid
   access follows plan visibility; restrict the paid plan to the intended role or
   cohort.
-- An over-cap write on XFS project-quota storage still needs target-storage
-  evidence, and no staging pinned upgrade, rollback, off-host restore, or
-  registry `preload_only` rehearsal has completed. The real-stack CI browser
-  jobs and the expanded interruption-drill checkpoint set, including paid
-  settlement, passed on GitHub Actions for the 2.4.0 candidate.
+- Mixed job/server scale measurements on target storage and staging pinned
+  upgrade, rollback, off-host restore, and registry `preload_only` rehearsals
+  remain. The XFS over-cap quota proof, real-stack CI browser jobs, and the
+  expanded interruption-drill checkpoint set, including paid settlement,
+  passed for the 2.4.0 candidate.
 - The real-stack zero-cost and paid jobs, worker/broker interruption drills, and
-  last-slot/volume race suites passed locally on a disposable Docker stack. The
-  current host reports unenforced storage.
+  last-slot/volume race suites passed locally on a disposable Docker stack. A
+  real XFS project-quota volume rejected an over-cap write at its 64 MiB hard
+  limit while an under-cap control write succeeded.
 - Scoped workload secrets remain deferred, so batch jobs stay secrets-disabled.
   Paid access is a gated pilot, not a general release default.
 

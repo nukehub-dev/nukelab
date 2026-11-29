@@ -482,9 +482,10 @@ Implemented and executed for the 2.4.0 batch-job change set (2026-11-29):
   existing CPU plans as job-enabled.
 - Last-slot CPU/memory/disk and volume writer/mount/backup/restore/share/delete
   races passed, including retained `recovery_required` protection.
-- Storage capability and fail-closed submission/admission coverage passed. The
-  current test host has no kernel-enforced project quota, so an actual over-cap
-  write remains a target-storage check.
+- Storage capability, fail-closed submission/admission, and a real XFS
+  project-quota over-cap proof passed: a 64 MiB volume rejected a 128 MiB write
+  with `ENOSPC` (project used 64M / hard 64M), while an 8 MiB control write on
+  an identically provisioned 64 MiB volume succeeded (8M / 64M).
 - The hosted checkpoint-selectable interruption drill passed every scenario:
   `running`, `reserved`, `prepared`, `created`, `start_requested`,
   `post_execution`, `before_admission`, and the paid `running` variant. The
@@ -499,9 +500,8 @@ Implemented and executed for the 2.4.0 batch-job change set (2026-11-29):
 
 Carried gaps:
 
-- An over-cap write on XFS project-quota storage still needs target-storage
-  evidence. The capability gate can fail the pilot closed when enforcement is
-  required.
+- Mixed job/server load and scan timing on target storage have not been
+  measured. The over-cap XFS quota gate itself passed.
 - No staging pinned upgrade/rollback/off-host restore rehearsal, and no registry
   `preload_only` staging proof.
 - Paid plans remain disabled by default and paid access still follows plan

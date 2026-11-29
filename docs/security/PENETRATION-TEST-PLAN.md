@@ -534,6 +534,8 @@ integration, concurrency, and migration suites pass locally. The explicit CI
 browser jobs and the checkpoint-selectable interruption drill also pass on
 hosted GitHub Actions; the drill exercised pre-admission broker loss, reserved,
 prepared, created-before-start, start-requested, post-execution, and paid
-running interruption with zero duplicate starts and one released guard. The XFS
-over-cap write still requires execution on target storage; an external
-assessment must not treat the mocked browser or service suites as that proof.
+running interruption with zero duplicate starts and one released guard. A real
+XFS project-quota host rejected an over-cap write at a 64 MiB hard limit while
+an 8 MiB control write succeeded. Mixed-load scale and staging rehearsals
+remain; an external assessment must not treat the mocked browser or service
+suites as those proofs.
