@@ -446,9 +446,12 @@ endpoint.
 
 ## Verification status
 
-Implemented and executed for the 2.4.0 batch-job change set (2026-11-28):
+Implemented and executed for the 2.4.0 batch-job change set (2026-11-29):
 
-- Backend full suite: 5,146 passed, 6 skipped, 0 failed.
+- Hosted GitHub Actions for the 2.4.0 candidate (2026-11-29): `Test Backend`
+  (5,580 passed, 7 skipped, 0 failed; 95.31% coverage), `CI Gate`, frontend
+  unit, mocked-browser, general browser, jobs browser, workspace browser,
+  volume helper, security, and docs checks passed.
 - Frontend: 258 unit tests passed; lint/format/type-check/build passed.
 - Targeted mocked browser suites passed: `jobs-ui` (18),
   `guided-first-launch` (11), `admin-jobs-ui` (16), and the existing
@@ -482,24 +485,27 @@ Implemented and executed for the 2.4.0 batch-job change set (2026-11-28):
 - Storage capability and fail-closed submission/admission coverage passed. The
   current test host has no kernel-enforced project quota, so an actual over-cap
   write remains a target-storage check.
-- Shell lint, `docker compose config -q`, and `./nukelabctl selftest` passed.
+- The hosted checkpoint-selectable interruption drill passed every scenario:
+  `running`, `reserved`, `prepared`, `created`, `start_requested`,
+  `post_execution`, `before_admission`, and the paid `running` variant. The
+  paid run settled 5 authorized credits, charged 1, refunded 4, wrote exactly
+  one `batch_job_usage` entry, and recorded no unexpected negative transaction.
+  Pre-start scenarios recorded zero starts and either a proof-backed zero-usage
+  result or retained `recovery_required`; `created` recorded one create and
+  zero starts; post-execution retained the natural successful result.
+- Local canonical gates from the same head: `./nukelabctl test all --coverage`
+  (5,580 passed, 7 skipped, 0 failed; 95.24% coverage), `./nukelabctl lint all`,
+  `./nukelabctl selftest`, and `docker compose config -q` passed.
 
 Carried gaps:
 
-- The explicit `test-browser-jobs` CI job and nightly interruption-drill workflow
-  have not yet run on a GitHub runner.
 - An over-cap write on XFS project-quota storage still needs target-storage
   evidence. The capability gate can fail the pilot closed when enforcement is
   required.
-- The interruption drill supports running, reserved, prepared, created,
-  start-requested, post-execution and pre-admission checkpoints plus a paid
-  running scenario. The expanded checkpoint sequence and paid interruption have
-  not yet run on a GitHub runner; `reserved` and `prepared` may honestly retain
-  `recovery_required` protection instead of force-releasing it.
 - No staging pinned upgrade/rollback/off-host restore rehearsal, and no registry
   `preload_only` staging proof.
-- Paid plans remain disabled by default and the new paid path has not yet run on
-  a GitHub runner. Scoped workload secrets are deferred; the pilot stays
+- Paid plans remain disabled by default and paid access still follows plan
+  visibility. Scoped workload secrets are deferred; the pilot stays
   secrets-disabled.
 
 ## Related documents
