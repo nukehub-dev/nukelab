@@ -114,6 +114,10 @@ section.
   the truthful applied/no-change outcome afterward.
 - Absolute admin balance edits are locked, ledger-backed, direction-gated, and
   aware of active holds.
+- A hard-killed worker that never started its job no longer leaves a permanent
+  `recovery_required` row: the recovery scan resolves worker-container absence,
+  restart, or replacement and settles a pre-start cancellation or aged create
+  claim at zero usage. A job with an observed start remains proof-only.
 
 ### Changed
 

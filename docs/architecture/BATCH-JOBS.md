@@ -304,8 +304,11 @@ outcome. Cleanup also verifies job labels before deleting a name match.
 
 `reconcile_batch_jobs` inspects stale starting/running/cancelling rows and
 retries bounded cleanup. A stale heartbeat is an inspection trigger, not
-termination proof; there is no TTL takeover. Recovery-required jobs retain their
-reservation and guard. A persistent `batch_jobs_recovery_scan_cursor` rotates
+termination proof; there is no TTL takeover. A retained pre-start job is
+re-evaluated when the worker container is absent, stopped, restarted, or
+replaced on the same incarnation; cancellation or an aged create claim then
+settles zero usage. A job with an observed start remains retained. A persistent
+`batch_jobs_recovery_scan_cursor` rotates
 the stale page and state-anchored retry eligibility so unresolved rows cannot
 occupy every tick. The scan also persists bounded, identifier-free freshness
 state in `system_settings` (`batch_jobs_recovery_scan_state`). Worker startup
@@ -317,9 +320,10 @@ Celery Beat schedules `dispatch_batch_jobs`, `monitor_batch_jobs`,
 `BATCH_JOBS_*_INTERVAL_SECONDS` settings. Metrics expose queued, active,
 recovery-required, and cleanup-pending job gauges.
 
-A `recovery_required` row can be settled only through the proof-only admin
-reconcile route. The route reruns a read-only classifier and then invokes the
-same proof-bearing fenced finalizer. The classifier accepts an exited runtime
+Executed or otherwise ambiguous `recovery_required` rows are settled through
+the proof-only admin reconcile route; a retained pre-start row may first settle
+automatically once worker-container replacement is proved. The route reruns a
+read-only classifier and then invokes the same proof-bearing fenced finalizer. The classifier accepts an exited runtime
 with its recorded identity and exit evidence, or an absent runtime behind a
 recorded create/start checkpoint when the executor claim is resolved. Running,
 unrecorded, mismatched, or otherwise ambiguous evidence returns 409

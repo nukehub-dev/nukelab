@@ -218,18 +218,88 @@ def create_claim_settled(snapshot: JobStateSnapshot, *, now: datetime | None = N
     )
 
 
+async def _fresh_replacement_executor(
+    db: AsyncSession,
+    heartbeat: WorkerHeartbeat,
+    *,
+    now: datetime,
+) -> uuid.UUID | None:
+    """Find a live successor on the same worker-container incarnation."""
+    cutoff = now - timedelta(seconds=settings.worker_heartbeat_stale_seconds)
+    return await db.scalar(
+        select(WorkerHeartbeat.executor_id)
+        .where(
+            WorkerHeartbeat.container_id == heartbeat.container_id,
+            WorkerHeartbeat.container_started_at == heartbeat.container_started_at,
+            WorkerHeartbeat.executor_id != heartbeat.executor_id,
+            WorkerHeartbeat.state == "running",
+            WorkerHeartbeat.heartbeat_at >= cutoff,
+        )
+        .limit(1)
+    )
+
+
+async def _incarnation_liveness(
+    db: AsyncSession,
+    heartbeat: WorkerHeartbeat,
+    *,
+    now: datetime,
+    driver: ContainerDriver,
+) -> str:
+    """Resolve a stale worker row from its process-container incarnation.
+
+    Mirrors operation recovery: only a stopped/restarted/replaced worker
+    container proves the executor is gone. A merely stale row with a live,
+    unchanged worker container stays ambiguous.
+    """
+    if not heartbeat.container_id or not heartbeat.container_started_at:
+        return "ambiguous"
+    try:
+        info = await driver.get_container_info(heartbeat.container_id)
+    except ContainerDriverError as exc:
+        if _status(exc) == 404:
+            return "stopped"
+        return "ambiguous"
+    except Exception:
+        return "ambiguous"
+    if not isinstance(info, dict) or not info:
+        return "ambiguous"
+    container_id = info.get("Id")
+    if not isinstance(container_id, str):
+        return "ambiguous"
+    if container_id != heartbeat.container_id:
+        return "stopped"
+    state = _state(info)
+    running = state.get("Running")
+    if type(running) is not bool:
+        return "ambiguous"
+    if running is False:
+        return "stopped"
+    started_at = state.get("StartedAt")
+    if not isinstance(started_at, str) or started_at != heartbeat.container_started_at:
+        return "stopped"
+    if not heartbeat.single_process_container:
+        return "ambiguous"
+    if await _fresh_replacement_executor(db, heartbeat, now=now) is not None:
+        return "stopped"
+    return "ambiguous"
+
+
 async def executor_liveness(
     db: AsyncSession,
     snapshot: JobStateSnapshot,
     *,
     now: datetime | None = None,
+    driver: ContainerDriver | None = None,
 ) -> str:
     """Judge the fenced executor claim from process and incarnation evidence.
 
     A stale per-job heartbeat is only an inspection trigger. The process
     registry and its container incarnation decide whether the executor is
-    alive; a missing or merely stale worker row stays ambiguous. A fresh worker
-    row is alive. A stopped worker row is a graceful stop marker.
+    alive; a missing worker row stays ambiguous. A fresh worker row is alive.
+    A stopped worker row is a graceful stop marker. When a driver is supplied,
+    a stale row is resolved by the worker container's absence, stop, restart or
+    a fresh successor executor; an unchanged live worker remains ambiguous.
     """
     observed_at = now or utc_now()
     if snapshot.executor_id is None:
@@ -244,6 +314,13 @@ async def executor_liveness(
             stale_seconds=settings.worker_heartbeat_stale_seconds,
         ):
             return "alive"
+        if driver is not None:
+            return await _incarnation_liveness(
+                db,
+                heartbeat,
+                now=observed_at,
+                driver=driver,
+            )
         return "ambiguous"
     if _fresh(
         snapshot.heartbeat_at,
@@ -1028,7 +1105,7 @@ class BatchJobRuntimeService:
                 # and its executor is resolved, absence is proof.
                 if not create_claim_settled(snapshot):
                     return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
-                liveness = await executor_liveness(self.db, snapshot)
+                liveness = await executor_liveness(self.db, snapshot, driver=self.driver)
                 if liveness != "stopped":
                     return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
             return await self._finalize_cancelled(snapshot, evidence=evidence)
@@ -1556,7 +1633,7 @@ class BatchJobRuntimeService:
             ):
                 return None
             if liveness is None:
-                liveness = await executor_liveness(self.db, snapshot)
+                liveness = await executor_liveness(self.db, snapshot, driver=self.driver)
             if liveness != "stopped":
                 return None
         else:

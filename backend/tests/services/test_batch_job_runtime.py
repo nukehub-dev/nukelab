@@ -994,7 +994,15 @@ def test_container_status_and_identity_validation():
     )
 
 
-async def register_worker(executor_id, *, state="stopped", heartbeat_at=None):
+async def register_worker(
+    executor_id,
+    *,
+    state="stopped",
+    heartbeat_at=None,
+    container_id=None,
+    container_started_at=None,
+    single_process_container=False,
+):
     if executor_id is None:
         return
     async with AsyncSession(test_engine) as db, db.begin():
@@ -1006,6 +1014,9 @@ async def register_worker(executor_id, *, state="stopped", heartbeat_at=None):
                 schema_version="test",
                 state=state,
                 heartbeat_at=heartbeat_at or utc_now(),
+                container_id=container_id,
+                container_started_at=container_started_at,
+                single_process_container=single_process_container,
             )
         )
 
@@ -1580,6 +1591,82 @@ async def test_executor_liveness_uses_process_registry_and_incarnation(
         )
         stale = replace(unknown, executor_id=stale_executor)
         assert await executor_liveness(db, stale) == "ambiguous"
+
+
+@pytest.mark.asyncio
+async def test_executor_liveness_uses_worker_container_incarnation(
+    committed_admitted_job,
+):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    stale_at = now - timedelta(seconds=settings.worker_heartbeat_stale_seconds + 5)
+    executor = uuid.uuid4()
+    await register_worker(
+        executor,
+        state="running",
+        heartbeat_at=stale_at,
+        container_id="worker-1",
+        container_started_at="2026-11-29T00:00:00Z",
+        single_process_container=True,
+    )
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        service = BatchJobRuntimeService(db, driver)
+        snapshot = replace(
+            await service_snapshot(service, fixture.job_id),
+            executor_id=executor,
+            heartbeat_at=stale_at,
+        )
+
+        # The worker container is gone: the stale row is resolved as stopped.
+        assert await executor_liveness(db, snapshot, driver=driver) == "stopped"
+
+        # Same live container incarnation: still ambiguous, not stopped.
+        driver.containers["worker-1"] = {
+            "Id": "worker-1",
+            "State": {
+                "Running": True,
+                "StartedAt": "2026-11-29T00:00:00Z",
+            },
+        }
+        assert await executor_liveness(db, snapshot, driver=driver) == "ambiguous"
+
+        # The worker container restarted with a new incarnation: stopped.
+        driver.containers["worker-1"]["State"]["StartedAt"] = "2026-11-29T01:00:00Z"
+        assert await executor_liveness(db, snapshot, driver=driver) == "stopped"
+
+        # A fresh successor on the same incarnation also proves replacement.
+        driver.containers["worker-1"]["State"]["StartedAt"] = "2026-11-29T00:00:00Z"
+        await register_worker(
+            uuid.uuid4(),
+            state="running",
+            heartbeat_at=utc_now(),
+            container_id="worker-1",
+            container_started_at="2026-11-29T00:00:00Z",
+            single_process_container=True,
+        )
+        assert await executor_liveness(db, snapshot, driver=driver) == "stopped"
+
+        # Multi-process API executors stay ambiguous even with a stale row.
+        api_executor = uuid.uuid4()
+        await register_worker(
+            api_executor,
+            state="running",
+            heartbeat_at=stale_at,
+            container_id="api-1",
+            container_started_at="2026-11-29T00:00:00Z",
+            single_process_container=False,
+        )
+        driver.containers["api-1"] = {
+            "Id": "api-1",
+            "State": {
+                "Running": True,
+                "StartedAt": "2026-11-29T00:00:00Z",
+            },
+        }
+        api_snapshot = replace(snapshot, executor_id=api_executor)
+        assert await executor_liveness(db, api_snapshot, driver=driver) == "ambiguous"
 
 
 @pytest.mark.asyncio

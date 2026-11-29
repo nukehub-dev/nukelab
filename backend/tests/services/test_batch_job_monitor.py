@@ -809,6 +809,84 @@ async def test_missing_runtime_with_settled_create_and_dead_executor_finalizes(
 
 
 @pytest.mark.asyncio
+async def test_cancelled_missing_prestart_job_settles_zero_usage(committed_admitted_job):
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    await set_job(
+        fixture.job_id,
+        state="cancelling",
+        stop_requested_at=now,
+        create_requested_at=None,
+        container_id=None,
+        started_at=None,
+        heartbeat_at=now,
+    )
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        observation = await BatchJobMonitorService(db, driver).observe_job(fixture.job_id)
+
+    assert observation.action == "cancelled"
+    job = await load_job(fixture.job_id)
+    assert job.state == "cancelled"
+    assert job.started_at is None
+    assert job.reservation_active is False
+    assert (await volume_operation(fixture.job_id)).state == "failed"
+
+
+@pytest.mark.asyncio
+async def test_retained_prestart_cancel_settles_after_worker_replacement(
+    committed_admitted_job,
+):
+    from tests.services.test_batch_job_runtime import register_worker
+
+    fixture = committed_admitted_job
+    driver = fixture.driver
+    now = utc_now()
+    executor = uuid.uuid4()
+    stale_at = now - timedelta(seconds=settings.worker_heartbeat_stale_seconds + 5)
+    await set_job(
+        fixture.job_id,
+        state="recovery_required",
+        reason_code="runtime_unverifiable",
+        reservation_active=True,
+        stop_requested_at=now,
+        create_requested_at=now - timedelta(seconds=settings.batch_jobs_stop_timeout_seconds + 5),
+        container_id=None,
+        started_at=None,
+        executor_id=executor,
+        heartbeat_at=now - timedelta(seconds=settings.batch_jobs_heartbeat_stale_seconds + 60),
+    )
+    await register_worker(
+        executor,
+        state="running",
+        heartbeat_at=stale_at,
+        container_id="worker-1",
+        container_started_at="2026-11-29T00:00:00Z",
+        single_process_container=True,
+    )
+    driver.containers["worker-1"] = {
+        "Id": "worker-1",
+        "State": {
+            "Running": True,
+            "StartedAt": "2026-11-29T01:00:00Z",
+        },
+    }
+
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        observation = await BatchJobMonitorService(db, driver).observe_job(
+            fixture.job_id, allow_recovery=True
+        )
+
+    assert observation.action == "cancelled"
+    job = await load_job(fixture.job_id)
+    assert job.state == "cancelled"
+    assert job.started_at is None
+    assert job.reservation_active is False
+    assert (await volume_operation(fixture.job_id)).state == "failed"
+
+
+@pytest.mark.asyncio
 async def test_created_recovery_row_with_dead_executor_is_resolved(
     committed_admitted_job,
 ):

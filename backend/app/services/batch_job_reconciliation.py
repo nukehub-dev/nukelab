@@ -396,7 +396,7 @@ class BatchJobReconciliationService:
         that the executor stopped. The worker registry's process/container
         incarnation decides; a missing or stale registry row stays ambiguous.
         """
-        liveness = await executor_liveness(self.db, snapshot)
+        liveness = await executor_liveness(self.db, snapshot, driver=self.runtime.driver)
         if liveness not in ("alive", "stopped", "ambiguous"):
             return "ambiguous"
         return liveness

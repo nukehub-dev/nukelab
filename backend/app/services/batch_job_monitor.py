@@ -177,11 +177,21 @@ class BatchJobMonitorService:
 
     async def _missing(self, snapshot: JobStateSnapshot) -> JobObservation:
         if snapshot.state == "recovery_required":
+            settled = await self._settle_retained_missing(snapshot)
+            if settled is not None:
+                return settled
             return JobObservation(
                 job_id=snapshot.job_id,
                 action="retained",
                 detail="runtime_missing",
             )
+        if (
+            snapshot.state == "cancelling" or snapshot.stop_requested_at is not None
+        ) and snapshot.create_requested_at is None:
+            # Cancellation prevents any later create checkpoint; with no create
+            # claim an absent runtime is enough to settle zero usage.
+            result = await self.runtime.resolve_unstarted(snapshot, cancelled=True)
+            return _from_runtime(snapshot, result)
         if snapshot.state == "starting" and snapshot.create_requested_at is None:
             result = await self.runtime.start(snapshot.job_id)
             return _from_runtime(snapshot, result)
@@ -189,10 +199,34 @@ class BatchJobMonitorService:
             if not create_claim_settled(snapshot):
                 # A create whose response was lost may still be in flight.
                 return await self._recovery(snapshot, "runtime_unverifiable")
-            if await executor_liveness(self.db, snapshot) == "stopped":
+            if await executor_liveness(self.db, snapshot, driver=self.runtime.driver) == "stopped":
                 result = await self.runtime.resolve_unstarted(snapshot)
                 return _from_runtime(snapshot, result)
         return await self._recovery(snapshot, "runtime_unverifiable")
+
+    async def _settle_retained_missing(self, snapshot: JobStateSnapshot) -> JobObservation | None:
+        """Re-evaluate a retained absent runtime after its executor is resolved.
+
+        Once a job is ``recovery_required`` the scan still revisits it, but a
+        hard-killed worker may only become provably gone after its container is
+        replaced. Settle only pre-start jobs with a cancellation or an aged
+        create claim; a job that may have executed stays retained.
+        """
+        if snapshot.started_at is not None:
+            return None
+        if (
+            snapshot.state == "cancelling" or snapshot.stop_requested_at is not None
+        ) and snapshot.create_requested_at is None:
+            result = await self.runtime.resolve_unstarted(snapshot, cancelled=True)
+            return _from_runtime(snapshot, result)
+        if snapshot.create_requested_at is None:
+            return None
+        if not create_claim_settled(snapshot):
+            return None
+        if await executor_liveness(self.db, snapshot, driver=self.runtime.driver) != "stopped":
+            return None
+        result = await self.runtime.resolve_unstarted(snapshot)
+        return _from_runtime(snapshot, result)
 
     async def _created(self, snapshot: JobStateSnapshot, container_id: str) -> JobObservation:
         if snapshot.state == "cancelling" or snapshot.stop_requested_at is not None:
@@ -202,7 +236,7 @@ class BatchJobMonitorService:
             result = await self.runtime.start_created(snapshot.job_id, container_id)
             return _from_runtime(snapshot, result)
         if snapshot.state == "recovery_required":
-            if await executor_liveness(self.db, snapshot) == "stopped":
+            if await executor_liveness(self.db, snapshot, driver=self.runtime.driver) == "stopped":
                 result = await self.runtime.resolve_unstarted(snapshot)
                 return _from_runtime(snapshot, result)
             return JobObservation(
@@ -211,7 +245,7 @@ class BatchJobMonitorService:
                 container_id=container_id,
                 detail="created_unstarted",
             )
-        if await executor_liveness(self.db, snapshot) == "stopped":
+        if await executor_liveness(self.db, snapshot, driver=self.runtime.driver) == "stopped":
             result = await self.runtime.resolve_unstarted(snapshot)
             return _from_runtime(snapshot, result)
         return await self._recovery(snapshot, "runtime_unverifiable")
