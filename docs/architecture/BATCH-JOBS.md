@@ -318,8 +318,7 @@ recovery-required, and cleanup-pending job gauges.
 
 The proof-only admin reconcile route reruns the shared evidence checks and
 invokes the fenced finalizer. Running, unrecorded, mismatched or unresolved
-runtime operations return 409
-`proof_insufficient` and changes nothing. A non-`recovery_required` active row
+runtime operations return 409 `proof_insufficient`. A non-`recovery_required` active row
 returns 409 `job_not_reconcilable`; an already-terminal row is an idempotent
 200. The route audits an `attempt` before mutation and the truthful
 `applied`/`no_change`/`already_terminal` outcome after; audit availability is
@@ -338,8 +337,10 @@ after the job reaches `running`. The other selectable checkpoints are:
   the worker at the recorded checkpoint. Cancellation then either settles a
   proved zero-usage terminal result or retains `recovery_required`; the drill
   records that state without calling a production release path.
-- `prepared`: the create claim is recorded, preparation is complete, and no
-  main container exists. It asserts zero create/start events and one job row.
+- `helper_present`: the worker stops while the exact preparation helper runs.
+  The drill checks helper removal and a zero-start terminal result.
+- `prepared`: preparation completed and the main create has yet to be requested.
+  It asserts zero create/start events and a proof-backed terminal result.
 - `created`: the main container exists but its start checkpoint has not
   committed. It asserts one create event, zero start events, and, when the
   monitor can prove the exact unstarted object, a zero-usage terminal result
@@ -347,9 +348,14 @@ after the job reaches `running`. The other selectable checkpoints are:
 - `start_requested`: the start request and container start are observed before
   the worker is interrupted. It asserts one start and one proof-backed terminal
   result without a duplicate runtime.
+- `missing_start`: missing runtime after a paid start request preserves the
+  hold, ledger, balance and volume guard.
 - `post_execution`: a short job runs without the monitor, is observed to exit,
   and the worker is then interrupted before the terminal transaction. The
   natural result is preserved; a timeout is a failure.
+- `watchdog`: the worker, scheduler and broker are stopped through the workload's
+  deadline. Daemon timestamps verify the independent cutoff, and recovery
+  reports the bounded unknown cause when deadline attribution is unavailable.
 - `before_admission`: the job is submitted with the worker stopped, Redis is
   restarted, and service is restored. The durable queued row must later run and
   finalize exactly once.

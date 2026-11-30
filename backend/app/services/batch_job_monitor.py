@@ -32,7 +32,6 @@ from app.services.batch_job_runtime import (
     container_status,
     executor_liveness,
 )
-from app.services.worker_heartbeat import current_executor_id
 
 logger = get_logger(__name__)
 
@@ -276,9 +275,8 @@ class BatchJobMonitorService:
                 detail=reason,
             )
         if _owned_claim_active(snapshot):
-            # The same registered executor still owns the durable prep/create
-            # claim and is refreshing its heartbeat. Observe without preparing,
-            # creating, or escalating until that heartbeat goes stale.
+            # A fresh admission or execution claim gets time to complete before
+            # an unavailable daemon observation changes the job state.
             return JobObservation(
                 job_id=snapshot.job_id,
                 action="deferred",
@@ -292,9 +290,7 @@ class BatchJobMonitorService:
 def _owned_claim_active(snapshot: JobStateSnapshot) -> bool:
     if snapshot.state != "starting" or not snapshot.reservation_active:
         return False
-    if snapshot.prepare_requested_at is None and snapshot.create_requested_at is None:
-        return False
-    if snapshot.executor_id is None and current_executor_id() is None:
+    if snapshot.executor_id is None:
         return False
     if snapshot.heartbeat_at is None:
         return False

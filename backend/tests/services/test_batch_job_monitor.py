@@ -1111,7 +1111,7 @@ async def test_recovery_conflict_keeps_an_unreleased_recovery_row(committed_admi
 
 
 @pytest.mark.asyncio
-async def test_owned_claim_without_a_heartbeat_escalates(committed_admitted_job, monkeypatch):
+async def test_owned_claim_without_a_heartbeat_escalates(committed_admitted_job):
     fixture = committed_admitted_job
     driver = fixture.driver
     executor_id = uuid.uuid4()
@@ -1121,7 +1121,6 @@ async def test_owned_claim_without_a_heartbeat_escalates(committed_admitted_job,
         executor_id=executor_id,
         heartbeat_at=None,
     )
-    monkeypatch.setattr("app.services.batch_job_monitor.current_executor_id", lambda: executor_id)
 
     async def unavailable(*args, **kwargs):
         raise RuntimeError("daemon unavailable")
@@ -1249,17 +1248,18 @@ async def test_created_recovery_row_with_an_ambiguous_executor_is_retained(
 
 
 @pytest.mark.asyncio
-async def test_owned_live_create_claim_defers_recovery(committed_admitted_job, monkeypatch):
+@pytest.mark.parametrize("create_requested", [False, True])
+async def test_owned_live_claim_defers_recovery(committed_admitted_job, create_requested):
     fixture = committed_admitted_job
     driver = fixture.driver
     executor_id = uuid.uuid4()
     await set_job(
         fixture.job_id,
         state="starting",
+        create_requested_at=utc_now() if create_requested else None,
         executor_id=executor_id,
         heartbeat_at=utc_now(),
     )
-    monkeypatch.setattr("app.services.batch_job_monitor.current_executor_id", lambda: executor_id)
 
     async def unavailable(*args, **kwargs):
         raise RuntimeError("daemon unavailable")

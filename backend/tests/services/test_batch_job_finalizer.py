@@ -962,7 +962,22 @@ async def test_terminal_row_with_a_live_reservation_is_released_once(
     await set_job(fixture.job_id, state="failed", outcome_code="failed", reason_code="nonzero_exit")
 
     async with AsyncSession(test_engine, expire_on_commit=False) as db:
-        result = await BatchJobFinalizer(db, driver).finalize(
+        finalizer = BatchJobFinalizer(db, driver)
+        rejected = await finalizer.finalize(
+            fixture.job_id,
+            fencing_token=fixture.admission.fencing_token,
+            state="failed",
+            outcome_code="failed",
+            proof=proof,
+        )
+        assert rejected.error == "proof_rejected"
+        assert (await load_job(fixture.job_id)).reservation_active is True
+
+        runtime = BatchJobRuntimeService(db, driver)
+        snapshot = await runtime.load(fixture.job_id)
+        proof = await runtime.build_release_proof(snapshot, kind="exited")
+        assert proof is not None
+        result = await finalizer.finalize(
             fixture.job_id,
             fencing_token=fixture.admission.fencing_token,
             state="failed",

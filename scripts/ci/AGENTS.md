@@ -59,32 +59,33 @@ remain owned by `.github/workflows/` and their respective domains.
   API and Docker events. `--dry-run` performs read-only preflight, `--stop`
   stops the stack, and the default run leaves an already-running stack alone
   except for its own volume and containers.
-- `--scenario` also selects `reserved`, `prepared`, `created`,
-  `start_requested`, `post_execution`, `before_admission`, or `all`. Pre-start
+- `--scenario` also selects `reserved`, `helper_present`, `prepared`, `created`,
+  `start_requested`, `missing_start`, `post_execution`, `watchdog`,
+  `before_admission`, or `all`. Pre-start
   checkpoints use the production admission advisory lock as a disposable
   checkpoint gate: it is taken only while the worker is stopped, is released
   after the checkpoint is recorded, and never adds a production pause hook.
-  `reserved` and `prepared` assert zero creates and zero starts and may retain
-  `recovery_required` protection; the drill records that state before purging
-  only its own disposable row and volume. `created` asserts one create, zero
-  starts and a proof-backed zero-usage terminal result when the monitor can
-  prove the exact unstarted object. `post_execution` runs a short job without
-  the scheduler or monitor, waits for the container to exit, then stops the
-  worker before the terminal transaction. `before_admission` queues the job
-  with the worker stopped, restarts Redis, then proves the queued job ran
-  exactly once after service returns.
+  `helper_present` interrupts the worker while the exact preparation helper is
+  running. `prepared` interrupts after preparation and before the main create.
+  Both require a proof-backed zero-start terminal result after recovery.
+  `created` proves exact unstarted object cleanup. `post_execution` preserves a
+  natural exit across worker loss. `missing_start` removes the runtime only on
+  the disposable stack and checks that unresolved paid execution retains the
+  hold, balance, ledger and guard. `watchdog` observes the independent deadline
+  while worker, Beat and Redis are offline, then checks the bounded unknown
+  outcome. `before_admission` proves that queued work runs once after broker loss.
 - `--billing paid` submits the seeded paid plan and asserts one settled
   `credit_holds` row, a charge between one and the authorized amount, one
   `batch_job_usage` ledger entry, a refund equal to authorized minus charged,
   and no negative balance or unexpected negative transaction. It requires
-  `BATCH_JOBS_ALLOW_PAID_PLANS=true` and is supported only for running
-  scenarios. `--interrupt broker` applies to running and start-requested
-  checkpoints; `before_admission` always exercises broker loss, and pre-start
-  checkpoints and post-execution stop the worker directly.
+  `BATCH_JOBS_ALLOW_PAID_PLANS=true`. `missing_start` selects the paid plan by
+  default. `--interrupt broker` applies to running and start-requested
+  checkpoints. Pre-start checkpoints and post-execution hard-stop the worker.
 - `--evidence-dir` writes one bounded JSON object per scenario; the nightly
-  workflow uploads those files even when the drill fails. `--scenario all` runs
-  the zero-cost checkpoint sequence and, when paid plans are enabled, the paid
-  running scenario in one invocation.
+  workflow uploads those files even when the drill fails. Evidence identifies
+  the commit and records retained protections before fixture cleanup.
+  `--scenario all` runs the zero-cost checkpoints and, when paid plans are
+  enabled, the paid running and missing-start scenarios.
 - The batch-job browser lane runs with `E2E_JOBS_RUNTIME=1` and, in CI,
   `E2E_JOBS_CAPACITY=1`; capacity occupation requires a dedicated stack whose
   `RESOURCE_POOL_CPU` matches the seeded filler plan. The CI lane also sets
