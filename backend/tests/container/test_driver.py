@@ -190,7 +190,7 @@ class TestDriverWrapperMethods:
         mock_container.show = mock.AsyncMock(
             return_value={"State": {"Running": True, "Paused": False}}
         )
-        driver.client.containers.get = mock.AsyncMock(return_value=mock_container)
+        driver.client.containers.container = mock.Mock(return_value=mock_container)
         assert await driver.get_container_status("cid") == "running"
 
         mock_container.show = mock.AsyncMock(

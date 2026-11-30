@@ -873,7 +873,7 @@ async def register_worker(executor_id, *, state, heartbeat_at):
 @pytest.mark.parametrize(
     "worker_state,worker_heartbeat,accepted",
     [
-        (None, None, True),
+        (None, None, False),
         ("stopped", "fresh", True),
         ("running", "stale", True),
         ("running", "fresh", False),

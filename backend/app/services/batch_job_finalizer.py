@@ -514,12 +514,15 @@ class BatchJobFinalizer:
                 and job.start_requested_at is None
             )
         if (
-            job.executor_id is None
-            or job.prepare_requested_at is None
+            job.prepare_requested_at is None
             or job.prepared_at is None
             or job.create_requested_at is not None
             or job.start_requested_at is not None
         ):
+            return False
+        if job.state == "cancelling" or job.stop_requested_at is not None:
+            return True
+        if job.executor_id is None:
             return False
         # A process proved stopped outside the lock must still own the same
         # journal claim. A fresh registration invalidates that observation.

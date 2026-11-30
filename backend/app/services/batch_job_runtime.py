@@ -800,7 +800,7 @@ class BatchJobRuntimeService:
             if job.container_id or job.prepare_requested_at or job.create_requested_at:
                 return _Checkpoint("existing", _snapshot(job, volume_name=snapshot.volume_name))
             job.prepare_requested_at = now
-            job.executor_id = executor_id or job.executor_id
+            job.executor_id = executor_id
             job.heartbeat_at = now
             job.updated_at = now
             return _Checkpoint("prepare", _snapshot(job, volume_name=snapshot.volume_name))
@@ -881,7 +881,7 @@ class BatchJobRuntimeService:
             if not journal_matches(job, snapshot):
                 return _Checkpoint("noop")
             job.start_requested_at = now
-            job.executor_id = executor_id or job.executor_id
+            job.executor_id = executor_id
             job.heartbeat_at = now
             job.updated_at = now
             return _Checkpoint("start", _snapshot(job, volume_name=snapshot.volume_name))
@@ -1071,8 +1071,10 @@ class BatchJobRuntimeService:
         if container_status(evidence.info) != "created":
             return evidence
         if (
-            _runtime_time(_state(evidence.info).get("StartedAt")) is not None
+            evidence.helper != "absent"
+            or _state(evidence.info).get("StartedAt") != "0001-01-01T00:00:00Z"
             or snapshot.started_at is not None
+            or snapshot.start_observed_at is not None
             or (
                 snapshot.start_requested_at is not None
                 and not (witness and self._owns_claim(snapshot))
@@ -1200,7 +1202,7 @@ class BatchJobRuntimeService:
         except ContainerDriverError as exc:
             status = _status(exc)
             if status == 404:
-                return await self._finalize_without_runtime(snapshot, forced=forced)
+                return await self.mark_recovery(snapshot, reason=self.absence_reason(snapshot))
             if status != 304:
                 return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
         except Exception as exc:
@@ -1214,7 +1216,7 @@ class BatchJobRuntimeService:
         async with self._heartbeat(snapshot):
             evidence = await self.inspect_evidence(snapshot)
         if evidence.state == "absent":
-            return await self._finalize_without_runtime(snapshot, forced=forced)
+            return await self.mark_recovery(snapshot, reason=self.absence_reason(snapshot))
         if evidence.state != "present" or evidence.info is None:
             return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
         if container_status(evidence.info) == "running":
@@ -1279,12 +1281,6 @@ class BatchJobRuntimeService:
             proof=proof,
         )
         return _finalized_result(snapshot, "failed", result)
-
-    async def _finalize_without_runtime(
-        self, snapshot: JobStateSnapshot, *, forced: str
-    ) -> RuntimeStartResult:
-        # An absent object has no daemon exit timestamp or stop disposition.
-        return await self.mark_recovery(snapshot, reason=self.absence_reason(snapshot))
 
     async def finalize_exit(
         self,
@@ -1673,10 +1669,11 @@ class BatchJobRuntimeService:
             if not claim_owned:
                 if snapshot.prepared_at is None:
                     return None
-                if liveness is None:
-                    liveness = await executor_liveness(self.db, snapshot, driver=self.driver)
-                if liveness != "stopped":
-                    return None
+                if not snapshot.stop_requested_at and snapshot.state != "cancelling":
+                    if liveness is None:
+                        liveness = await executor_liveness(self.db, snapshot, driver=self.driver)
+                    if liveness != "stopped":
+                        return None
             kind = "absent"
         else:
             kind = "no_runtime"

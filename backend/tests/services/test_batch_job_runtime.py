@@ -534,7 +534,7 @@ async def committed_admitted_job():
 
 
 @pytest_asyncio.fixture
-async def committed_toolchain_job():
+async def committed_toolchain_job(runtime_worker):
     fixture = await create_queued_job(toolchain=True)
     driver = make_driver(toolchain=True)
     admission = await admit_job(fixture, driver)
@@ -553,11 +553,16 @@ class RuntimeHarness:
         self.service = BatchJobRuntimeService(db, driver)
 
 
-@pytest_asyncio.fixture
-async def runtime_harness(committed_admitted_job, monkeypatch):
+@pytest.fixture
+def runtime_worker(monkeypatch):
     executor_id = uuid.uuid4()
     monkeypatch.setattr("app.services.batch_job_runtime.current_executor_id", lambda: executor_id)
     monkeypatch.setattr("app.services.batch_job_finalizer.current_executor_id", lambda: executor_id)
+    return executor_id
+
+
+@pytest_asyncio.fixture
+async def runtime_harness(committed_admitted_job, runtime_worker):
     async with AsyncSession(test_engine, expire_on_commit=False) as db:
         yield RuntimeHarness(db, committed_admitted_job.driver), committed_admitted_job
 
@@ -913,7 +918,7 @@ async def test_executor_unconfirmed_retains_reservation_and_guard(committed_admi
         )
     assert result.executor_unconfirmed is True
     job = await load_job(fixture.job_id)
-    assert job.state == "recovery_required"
+    assert job.state == "starting"
     assert job.reservation_active is True
     assert (await volume_operation(fixture.job_id)).state == "reserved"
 
@@ -1290,8 +1295,10 @@ async def test_live_owning_executor_settles_definitive_start_failure(runtime_har
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("changed_field", ["container_id", "executor_id", "start_requested_at"])
 async def test_claim_change_between_inspect_and_finalize_retains_reservation(
     committed_admitted_job,
+    changed_field,
 ):
     fixture = committed_admitted_job
     driver = fixture.driver
@@ -1325,7 +1332,12 @@ async def test_claim_change_between_inspect_and_finalize_retains_reservation(
         )
         assert proof is not None
 
-    await set_job(fixture.job_id, container_id="replaced-container")
+    changes = {
+        "container_id": "replaced-container",
+        "executor_id": uuid.uuid4(),
+        "start_requested_at": utc_now(),
+    }
+    await set_job(fixture.job_id, **{changed_field: changes[changed_field]})
 
     async with AsyncSession(test_engine, expire_on_commit=False) as db:
         finalizer = BatchJobFinalizer(db, driver)
@@ -1866,6 +1878,7 @@ def test_validate_job_container_rejects_identity_image_and_name_drift():
 @pytest.mark.asyncio
 async def test_start_reports_missing_not_active_and_unusable_runtime_identity(
     committed_admitted_job,
+    runtime_worker,
 ):
     fixture = committed_admitted_job
     driver = fixture.driver
@@ -1898,6 +1911,7 @@ async def test_start_reports_missing_not_active_and_unusable_runtime_identity(
 @pytest.mark.asyncio
 async def test_start_without_a_selected_volume_fails_before_create(
     committed_admitted_job,
+    runtime_worker,
 ):
     fixture = committed_admitted_job
     driver = fixture.driver
@@ -2729,62 +2743,36 @@ async def test_lookup_container_never_treats_errors_as_absence(committed_admitte
 
 
 @pytest.mark.asyncio
-async def test_lookup_container_resolves_name_only_identities_strictly(
-    committed_admitted_job,
-):
+async def test_lookup_container_resolves_name_only_identities_strictly(committed_admitted_job):
     fixture = committed_admitted_job
     driver = fixture.driver
     editor = await set_job(
         fixture.job_id,
         state="running",
         container_id=None,
-        container_name=f"nukelab-job-{fixture.job_id}",
     )
     async with AsyncSession(test_engine, expire_on_commit=False) as db:
         service = BatchJobRuntimeService(db, driver)
         snapshot = await service_snapshot(service, fixture.job_id)
+        assert (await service.lookup_container(snapshot)).status == "missing"
+
+        lookup = driver.get_container_info
 
         async def unavailable(_name):
             raise RuntimeError("name lookup unavailable")
 
-        driver.get_container_by_name = unavailable
+        driver.get_container_info = unavailable
         assert (await service.lookup_container(snapshot)).status == "unavailable"
 
-        async def ghost(_name):
-            return "ghost-runtime"
-
-        async def inspect_unavailable(_identifier):
-            raise RuntimeError("inspect unavailable")
-
-        driver.get_container_by_name = ghost
-        driver.get_container_info = inspect_unavailable
-        assert (await service.lookup_container(snapshot)).status == "unavailable"
-
-        wrong = container_info(
-            job_id=fixture.job_id,
-            fencing_token=uuid.uuid4(),
-            container_name=editor.container_name,
-            container_id="ghost-runtime",
-            status="running",
-        )
-        containers = {"ghost-runtime": wrong}
-
-        async def inspect_wrong(identifier):
-            return copy.deepcopy(containers[identifier])
-
-        driver.get_container_info = inspect_wrong
+        driver.get_container_info = lookup
+        container_id = driver.add_job_container(editor, status="running")
+        driver.containers[container_id]["Config"]["Labels"]["nukelab.job.fence"] = str(uuid.uuid4())
         assert (await service.lookup_container(snapshot)).status == "mismatch"
 
-        valid = container_info(
-            job_id=fixture.job_id,
-            fencing_token=fixture.admission.fencing_token,
-            container_name=editor.container_name,
-            container_id="ghost-runtime",
-            status="running",
+        driver.containers[container_id]["Config"]["Labels"]["nukelab.job.fence"] = str(
+            editor.fencing_token
         )
-        containers["ghost-runtime"] = valid
-        driver.get_container_by_name = ghost
-        assert (await service.lookup_container(snapshot)).container_id == "ghost-runtime"
+        assert (await service.lookup_container(snapshot)).container_id == container_id
 
 
 @pytest.mark.asyncio
@@ -2812,8 +2800,8 @@ async def test_lookup_container_resolves_a_strictly_inspected_name(
 
     async def strict(identifier):
         if identifier == editor.container_name:
-            return {"Id": "strict-runtime", "Config": {"Labels": {}}}
-        return copy.deepcopy(valid)
+            return copy.deepcopy(valid)
+        raise AssertionError("a strict name inspection should resolve identity directly")
 
     driver.get_container_by_name = no_name
     driver.get_container_info = strict
@@ -3211,3 +3199,70 @@ async def test_healthy_poll_uses_one_daemon_inspect(runtime_harness, monkeypatch
     result = await monitor.observe_job(fixture.job_id)
     assert result.action == "running"
     assert seen == [result.container_id]
+
+
+@pytest.mark.asyncio
+async def test_orphan_helper_removal_conflict_preserves_the_guard_until_retry(runtime_harness):
+    harness, fixture = runtime_harness
+    executor = uuid.uuid4()
+    await register_worker(executor, state="stopped")
+    job = await set_job(
+        fixture.job_id,
+        state="recovery_required",
+        prepare_requested_at=utc_now(),
+        executor_id=executor,
+    )
+    helper = harness.driver.add_prep_helper(
+        job.id, fence=job.fencing_token, volume_name=fixture.volume_name
+    )
+    harness.driver.delete_side_effect = ContainerDriverError("helper busy", status=409)
+    monitor = BatchJobMonitorService(harness.db, harness.driver)
+
+    retained = await monitor.observe_job(job.id, allow_recovery=True)
+
+    assert retained.action == "recovery_required"
+    assert helper in harness.driver.containers
+    assert (await load_job(job.id)).reservation_active
+    assert (await volume_operation(job.id)).state == "reserved"
+
+    harness.driver.delete_side_effect = None
+    proved = await monitor.observe_job(job.id, allow_recovery=True)
+    replay = await monitor.observe_job(job.id, allow_recovery=True)
+
+    assert proved.action == "failed"
+    assert replay.action == "noop"
+    assert helper not in harness.driver.containers
+    assert (await load_job(job.id)).reservation_active is False
+    assert (await volume_operation(job.id)).state == "failed"
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "seconds_after_start", "oom", "expected"),
+    [
+        (0, 1, False, ("succeeded", None)),
+        (124, 1, False, ("failed", "nonzero_exit")),
+        (137, 1, False, ("failed", "nonzero_exit")),
+        (124, 6, False, ("failed", "runtime_unverifiable")),
+        (137, 6, False, ("failed", "runtime_unverifiable")),
+        (137, 6, True, ("failed", "oom_killed")),
+    ],
+)
+def test_watchdog_outcome_with_controller_unavailable(
+    exit_code, seconds_after_start, oom, expected
+):
+    now = utc_now()
+    snapshot = SimpleNamespace(
+        started_at=now,
+        deadline_at=now + timedelta(seconds=5),
+        max_runtime_seconds=5,
+    )
+    info = {
+        "State": {
+            "ExitCode": exit_code,
+            "OOMKilled": oom,
+            "StartedAt": iso(now),
+            "FinishedAt": iso(now + timedelta(seconds=seconds_after_start)),
+        }
+    }
+    state, _outcome, reason, *_times = classify_exit(snapshot, info, forced=None)
+    assert (state, reason) == expected
