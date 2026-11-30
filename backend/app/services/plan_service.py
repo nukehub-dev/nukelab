@@ -17,9 +17,12 @@ from sqlalchemy.orm import selectinload
 from app.core.permissions import Permission
 from app.core.roles import get_role_permissions
 from app.models.plan_access import UserPlanAccess, WorkspacePlanAccess
+from app.models.server import Server
+from app.models.server_launch_operation import ServerLaunchOperation
 from app.models.server_plan import ServerPlan
 from app.models.shared_workspace import WorkspaceMember
 from app.services.admission_service import acquire_admission_lock
+from app.services.server_operation_service import ACTIVE_STATES
 
 
 class PlanService:
@@ -34,6 +37,18 @@ class PlanService:
             select(ServerPlan).where(ServerPlan.id == uuid.UUID(plan_id))
         )
         return result.scalar_one_or_none()
+
+    async def get_server_enabled_plan(self, plan_id: uuid.UUID) -> ServerPlan | None:
+        """Read the current catalog eligibility for server assignment."""
+        return await self.db.scalar(
+            select(ServerPlan)
+            .where(
+                ServerPlan.id == plan_id,
+                ServerPlan.is_active.is_(True),
+                ServerPlan.allow_servers.is_(True),
+            )
+            .execution_options(populate_existing=True)
+        )
 
     async def get_by_slug(self, slug: str) -> ServerPlan | None:
         """Get plan by slug"""
@@ -298,6 +313,30 @@ class PlanService:
                 ),
             )
 
+    async def _ensure_server_plan_unused(self, plan_id: uuid.UUID) -> None:
+        """Block availability changes that would invalidate a server or runtime intent."""
+        used_by_server = await self.db.scalar(
+            select(Server.id).where(Server.plan_id == plan_id).limit(1)
+        )
+        if used_by_server is None:
+            used_by_server = await self.db.scalar(
+                select(ServerLaunchOperation.id)
+                .where(
+                    ServerLaunchOperation.state.in_(ACTIVE_STATES),
+                    ServerLaunchOperation.generation.is_not(None),
+                    ServerLaunchOperation.request_payload["plan_id"].astext == str(plan_id),
+                )
+                .limit(1)
+            )
+        if used_by_server is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Cannot remove server availability while servers use this plan. "
+                    "Move or delete those servers first."
+                ),
+            )
+
     async def update_plan(self, plan_id: str, **updates) -> ServerPlan:
         """Update a plan; availability changes serialize with server reservation."""
 
@@ -328,20 +367,8 @@ class PlanService:
             proposed_allow_servers=proposed_allow_servers,
         )
 
-        if updates.get("allow_servers") is False:
-            from app.models.server import Server
-
-            in_use = (
-                await self.db.execute(select(Server.id).where(Server.plan_id == plan.id).limit(1))
-            ).first()
-            if in_use is not None:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail=(
-                        "Cannot disable server availability while servers use this plan. "
-                        "Move or delete those servers first."
-                    ),
-                )
+        if updates.get("allow_servers") is False or updates.get("is_active") is False:
+            await self._ensure_server_plan_unused(plan.id)
 
         # Update fields
         for key, value in updates.items():
@@ -374,6 +401,7 @@ class PlanService:
             proposed_public=False,
             proposed_roles=[],
         )
+        await self._ensure_server_plan_unused(plan.id)
 
         await self.db.delete(plan)
         await self.db.commit()

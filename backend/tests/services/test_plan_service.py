@@ -6,6 +6,7 @@
 import asyncio
 import uuid as uuid_mod
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -18,13 +19,18 @@ from app.models.environment_template import EnvironmentTemplate
 from app.models.plan_access import UserPlanAccess, WorkspacePlanAccess
 from app.models.resource_quota import ResourceQuota
 from app.models.server import Server
+from app.models.server_launch_operation import ServerLaunchOperation
 from app.models.server_plan import ServerPlan
 from app.models.server_queue import ServerQueue
+from app.models.server_volume import ServerVolume
 from app.models.shared_workspace import SharedWorkspace, WorkspaceMember
 from app.models.user import User
 from app.models.volume import Volume
 from app.models.volume_operation import VolumeOperation
+from app.models.worker_heartbeat import WorkerHeartbeat
 from app.schemas.server_queue import QueuedServerResponse
+from app.services.operation_finalizer import OperationFinalizer
+from app.services.operation_reconciliation import ReconciliationService, TerminalState
 from app.services.plan_service import PlanService
 from app.services.server_launch_service import (
     LaunchError,
@@ -32,6 +38,13 @@ from app.services.server_launch_service import (
     ServerLaunchService,
 )
 from app.services.server_launch_validation import normalize_launch_request
+from app.services.server_lifecycle_service import ServerLifecycleService
+from app.services.server_operation_service import (
+    claim_operation,
+    create_operation,
+    finish_operation,
+)
+from app.services.volume_operation_service import ACTIVE_STATES
 from tests.conftest import test_engine
 
 
@@ -963,6 +976,133 @@ async def run_disable(world, holder):
             return exc
 
 
+@pytest_asyncio.fixture
+async def stopped_server_world(committed_plan_launch_world):
+    world = committed_plan_launch_world
+    world.server_id = uuid_mod.uuid4()
+    world.original_volume = uuid_mod.uuid4()
+    world.executor_id = uuid_mod.uuid4()
+    async with AsyncSession(test_engine) as db, db.begin():
+        db.add(
+            Volume(
+                id=world.original_volume,
+                name=f"original-{world.original_volume}",
+                display_name="Original Data",
+                owner_id=world.owner_id,
+                max_size_bytes=1024**3,
+                labels={"keep": "original"},
+                status="active",
+            )
+        )
+        await db.flush()
+        db.add(
+            Server(
+                id=world.server_id,
+                name="original-server",
+                user_id=world.owner_id,
+                plan_id=world.fallback_id,
+                environment_id=world.environment_id,
+                volume_id=world.original_volume,
+                status="stopped",
+                allocated_cpu=1,
+                allocated_memory="1g",
+                allocated_disk="2g",
+            )
+        )
+        await db.flush()
+        db.add(
+            ServerVolume(
+                server_id=world.server_id,
+                volume_id=world.original_volume,
+                mount_path=f"/home/{world.username}",
+                mode="read_write",
+                is_primary=True,
+            )
+        )
+    try:
+        yield world
+    finally:
+        async with AsyncSession(test_engine) as db, db.begin():
+            await db.execute(
+                delete(WorkerHeartbeat).where(WorkerHeartbeat.executor_id == world.executor_id)
+            )
+
+
+def offline_driver():
+    volumes = {}
+
+    async def ensure_volume(name, *, labels):
+        volumes[name] = {"Name": name, "Labels": labels}
+
+    async def delete_volume(name):
+        volumes.pop(name)
+
+    return SimpleNamespace(
+        volumes=volumes,
+        ensure_volume=AsyncMock(side_effect=ensure_volume),
+        get_volume=AsyncMock(side_effect=volumes.get),
+        delete_volume=AsyncMock(side_effect=delete_volume),
+        list_containers=AsyncMock(return_value=[]),
+    )
+
+
+async def move_stopped_server(world, driver):
+    request = launch_request(world, name="moved-server")
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        try:
+            return await ServerLifecycleService(db, driver).update(
+                world.server_id,
+                {
+                    "name": request.name,
+                    "plan_id": str(request.plan_id),
+                    "volume_mounts": [
+                        mount.model_dump(mode="json") for mount in request.volume_mounts
+                    ],
+                },
+            )
+        except LaunchError as error:
+            return error
+
+
+async def assert_offline_move_state(world, *, moved, reason=None):
+    async with AsyncSession(test_engine) as db:
+        server = await db.get(Server, world.server_id)
+        operation = await db.scalar(
+            select(ServerLaunchOperation).where(ServerLaunchOperation.server_id == world.server_id)
+        )
+        links = (
+            await db.scalars(select(ServerVolume).where(ServerVolume.server_id == world.server_id))
+        ).all()
+        assert len(links) == 1 and links[0].volume_id == server.volume_id
+        assert server.status == "stopped"
+        assert (
+            await db.scalar(
+                select(VolumeOperation).where(
+                    VolumeOperation.operation_id == operation.id,
+                    VolumeOperation.state.in_(ACTIVE_STATES),
+                )
+            )
+            is None
+        )
+        volumes = (await db.scalars(select(Volume).where(Volume.owner_id == world.owner_id))).all()
+        assert len(volumes) == (2 if moved else 1)
+        if moved:
+            assert server.plan_id == world.plan_id
+            assert server.name == "moved-server"
+            assert server.volume_id != world.original_volume
+            assert operation.state == "succeeded"
+        else:
+            assert server.plan_id == world.fallback_id
+            assert server.name == "original-server"
+            assert server.volume_id == world.original_volume
+            assert server.allocated_cpu == 1
+            assert server.allocated_memory == "1g"
+            assert server.allocated_disk == "2g"
+            assert volumes[0].labels == {"keep": "original"}
+            assert operation.state == "failed"
+            assert operation.reason_code == reason
+
+
 class TestPlanAvailabilityConcurrency:
     @pytest.mark.asyncio
     async def test_disable_waits_and_wins_against_reservation(
@@ -1115,3 +1255,160 @@ class TestPlanAvailabilityConcurrency:
             queue = await verify.get(ServerQueue, queued.queue_id, populate_existing=True)
         assert servers == []
         assert queue.status == "pending"
+
+    @pytest.mark.parametrize("disable_first", [True, False])
+    @pytest.mark.asyncio
+    async def test_stopped_move_and_disable_serialize(
+        self, stopped_server_world, monkeypatch, disable_first
+    ):
+        world = stopped_server_world
+        driver = offline_driver()
+        at_barrier, release = asyncio.Event(), asyncio.Event()
+        real_ready = ServerLifecycleService._record_offline_volumes_ready
+        real_policy = ServerLifecycleService._policy
+        policy_calls = 0
+
+        async def staged(self, *args):
+            await real_ready(self, *args)
+            if disable_first:
+                at_barrier.set()
+                await asyncio.wait_for(release.wait(), timeout=5)
+
+        async def policy(self, *args):
+            nonlocal policy_calls
+            policy_calls += 1
+            if policy_calls == 2 and not disable_first:
+                at_barrier.set()
+                await asyncio.wait_for(release.wait(), timeout=5)
+            return await real_policy(self, *args)
+
+        monkeypatch.setattr(ServerLifecycleService, "_record_offline_volumes_ready", staged)
+        monkeypatch.setattr(ServerLifecycleService, "_policy", policy)
+        moving = asyncio.create_task(move_stopped_server(world, driver))
+        try:
+            await asyncio.wait_for(at_barrier.wait(), timeout=5)
+            if disable_first:
+                disabled = await run_disable(world, {})
+                release.set()
+            else:
+                import app.services.plan_service as plan_module
+
+                acquire_admission_lock = plan_module.acquire_admission_lock
+                disable_reached_lock = asyncio.Event()
+
+                async def acquire(db):
+                    disable_reached_lock.set()
+                    await acquire_admission_lock(db)
+
+                monkeypatch.setattr(plan_module, "acquire_admission_lock", acquire)
+                disabling = asyncio.create_task(run_disable(world, {}))
+                await asyncio.wait_for(disable_reached_lock.wait(), timeout=5)
+                release.set()
+                disabled = await asyncio.wait_for(disabling, timeout=5)
+            moved = await asyncio.wait_for(moving, timeout=5)
+        finally:
+            release.set()
+            if not moving.done():
+                moving.cancel()
+                await asyncio.gather(moving, return_exceptions=True)
+
+        if disable_first:
+            assert disabled == "disabled"
+            assert isinstance(moved, LaunchError) and moved.code == "configuration_changed"
+            assert driver.volumes == {}
+        else:
+            assert isinstance(moved, Server)
+            assert isinstance(disabled, HTTPException) and disabled.status_code == 409
+            assert len(driver.volumes) == 1
+        await assert_offline_move_state(
+            world, moved=not disable_first, reason="configuration_changed"
+        )
+
+    @pytest.mark.asyncio
+    async def test_interrupted_stopped_move_recovery_discards_staging(
+        self, stopped_server_world, monkeypatch
+    ):
+        from app.services import server_lifecycle_service
+
+        world = stopped_server_world
+        driver = offline_driver()
+        real_ready = ServerLifecycleService._record_offline_volumes_ready
+
+        async def interrupted(self, *args):
+            await real_ready(self, *args)
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(ServerLifecycleService, "_record_offline_volumes_ready", interrupted)
+        monkeypatch.setattr(
+            server_lifecycle_service, "current_executor_id", lambda: world.executor_id
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await move_stopped_server(world, driver)
+        assert len(driver.volumes) == 1
+        assert await run_disable(world, {}) == "disabled"
+        async with AsyncSession(test_engine) as db, db.begin():
+            operation = await db.scalar(
+                select(ServerLaunchOperation).where(
+                    ServerLaunchOperation.server_id == world.server_id
+                )
+            )
+            operation_id = operation.id
+            db.add(
+                WorkerHeartbeat(
+                    executor_id=world.executor_id,
+                    hostname="test-executor",
+                    pid=1,
+                    schema_version="test",
+                    state="stopped",
+                )
+            )
+        async with AsyncSession(test_engine) as db:
+            decision = await ReconciliationService(db, driver).inspect("launch", operation_id)
+            assert decision.terminal_state is TerminalState.FAILED
+            finalizer = OperationFinalizer(db, driver)
+            assert await finalizer.finalize(decision) is True
+            assert await finalizer.finalize(decision) is False
+        assert driver.volumes == {}
+        await assert_offline_move_state(world, moved=False, reason=decision.reason_code)
+
+    @pytest.mark.parametrize("mutation", ["disable", "deactivate", "delete"])
+    @pytest.mark.asyncio
+    async def test_runtime_replacement_pins_target_until_resolved(
+        self, stopped_server_world, mutation
+    ):
+        world = stopped_server_world
+        async with AsyncSession(test_engine) as db, db.begin():
+            operation = await create_operation(
+                db,
+                server_id=world.server_id,
+                owner_id=world.owner_id,
+                action="update",
+                username=world.username,
+                resources={},
+                request_payload=launch_request(world).model_dump(mode="json"),
+                generation=2,
+                revision_id=world.revision_id,
+                previous_status="running",
+            )
+            identifier, fence = operation.id, operation.fencing_token
+            await claim_operation(db, identifier, fence)
+
+        async def mutate_plan(db):
+            service = PlanService(db)
+            if mutation == "deactivate":
+                return await service.deactivate_plan(str(world.plan_id))
+            if mutation == "delete":
+                return await service.delete_plan(str(world.plan_id))
+            return await service.update_plan(str(world.plan_id), allow_servers=False)
+
+        async with AsyncSession(test_engine) as db:
+            with pytest.raises(HTTPException) as blocked:
+                await mutate_plan(db)
+            assert blocked.value.status_code == 409
+            assert "servers use this plan" in str(blocked.value.detail)
+
+        async with AsyncSession(test_engine) as db, db.begin():
+            await finish_operation(db, identifier, fence, "failed", executor_terminated=True)
+
+        async with AsyncSession(test_engine) as db:
+            await mutate_plan(db)

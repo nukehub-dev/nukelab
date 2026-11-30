@@ -189,6 +189,8 @@ async def finalize_launch_success(
 
     if server.status != "starting":
         raise LaunchError("launch_in_progress")
+    if await PlanService(db).get_server_enabled_plan(outcome.request.plan_id) is None:
+        raise LaunchError("configuration_changed")
 
     for key in ("container_id", "image", "external_url", "health_status"):
         setattr(server, key, getattr(outcome, key))
@@ -310,18 +312,11 @@ class ServerLaunchService:
         )
         if owner is None or not has_permission(owner, Permission.SERVERS_WRITE_OWN):
             raise LaunchError("permission_revoked", 403)
-        plan = await self.db.scalar(
-            select(ServerPlan)
-            .where(ServerPlan.id == request.plan_id)
-            .execution_options(populate_existing=True)
-        )
-        if plan is None or not plan.is_active:
+        plans = PlanService(self.db)
+        plan = await plans.get_server_enabled_plan(request.plan_id)
+        if plan is None:
             raise LaunchError("configuration_changed")
-        if not plan.allow_servers:
-            raise LaunchError("configuration_changed")
-        if not await PlanService(self.db).can_user_use_plan(
-            str(plan.id), owner.role, str(owner.id)
-        ):
+        if not await plans.can_user_use_plan(str(plan.id), owner.role, str(owner.id)):
             raise LaunchError("permission_revoked", 403)
         environment = await self.db.scalar(
             select(EnvironmentTemplate)
@@ -894,6 +889,11 @@ class ServerLaunchService:
                 or server.user_id != reservation.owner_id
             ):
                 raise LaunchError("launch_in_progress")
+            if (
+                await PlanService(self.db).get_server_enabled_plan(reservation.request.plan_id)
+                is None
+            ):
+                raise LaunchError("configuration_changed")
             desired = {uuid.UUID(mount["volume_id"]) for mount in operation.mounts}
             prior_ids = set(
                 (

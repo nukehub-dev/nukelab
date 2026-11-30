@@ -19,6 +19,16 @@ ACTIVE_STATES = ("prepared", "executing", "uncertain")
 ACTIONS = ("create", "start", "restart", "update", "stop", "delete")
 
 
+def is_offline_update(operation: ServerLaunchOperation) -> bool:
+    return (
+        operation.action == "update"
+        and operation.generation is None
+        and operation.revision_id is None
+        and operation.previous_status not in ("running", "starting", "stopping")
+        and bool(operation.request_payload)
+    )
+
+
 class ServerOperationError(ValueError):
     def __init__(self, code: str):
         self.code = code

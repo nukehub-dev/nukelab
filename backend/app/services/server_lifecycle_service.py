@@ -6,7 +6,7 @@
 import uuid
 from datetime import timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 
 from app.config import settings
 from app.container.driver import ContainerDriverError
@@ -20,6 +20,7 @@ from app.models.server_queue import ServerQueue
 from app.models.server_volume import ServerVolume
 from app.models.user import User
 from app.models.volume import Volume
+from app.models.volume_operation import VolumeOperation
 from app.schemas.server_launch import NormalizedVolumeMount
 from app.services.admission_service import acquire_admission_lock
 from app.services.credit_hold_service import CreditHoldService
@@ -42,11 +43,120 @@ from app.services.server_operation_service import (
     create_operation,
     finish_operation,
     get_active,
+    is_offline_update,
 )
-from app.services.volume_operation_service import acquire_volume_operations
+from app.services.volume_operation_service import (
+    ACTIVE_STATES as ACTIVE_VOLUME_STATES,
+)
+from app.services.volume_operation_service import (
+    acquire_volume_operations,
+    transition_volume_operation,
+)
 from app.services.worker_heartbeat import current_executor_id
 
 COMPUTE_STATES = ("running", "starting", "stopping")
+
+
+async def discard_offline_update(db, driver, operation_id, token, *, executor_id, reason):
+    """Discard verified staging and release only the offline edit's own intents."""
+    async with db.begin():
+        operation = await db.get(ServerLaunchOperation, operation_id, populate_existing=True)
+        if (
+            operation is None
+            or not is_offline_update(operation)
+            or operation.fencing_token != token
+            or operation.executor_id != executor_id
+            or operation.state not in ACTIVE_STATES
+        ):
+            return False
+        observed_claim = (operation.state, operation.executor_id)
+        staged = [
+            (mount["volume_id"], mount["volume_name"])
+            for mount in operation.mounts
+            if mount.get("staged_volume")
+        ]
+        staging_complete = operation.reason_code == "staging_complete"
+
+    present = []
+    for volume_id, name in staged:
+        try:
+            info = await driver.get_volume(name)
+            if info is None:
+                if not staging_complete:
+                    # A create request may still be pending in the daemon.
+                    return False
+                continue
+            if (
+                info.get("Name") != name
+                or (info.get("Labels") or {}).get("nukelab.volume.id") != volume_id
+            ):
+                return False
+            present.append(name)
+        except ContainerDriverError:
+            return False
+
+    async with db.begin():
+        await acquire_admission_lock(db)
+        operation = await db.get(
+            ServerLaunchOperation, operation_id, with_for_update=True, populate_existing=True
+        )
+        if (
+            operation is None
+            or operation.fencing_token != token
+            or (operation.state, operation.executor_id) != observed_claim
+        ):
+            return False
+        operation.reason_code = "staging_complete"
+
+    for name in present:
+        try:
+            await driver.delete_volume(name)
+            if await driver.get_volume(name) is not None:
+                return False
+        except ContainerDriverError:
+            return False
+
+    async with db.begin():
+        await acquire_admission_lock(db)
+        operation = await db.get(
+            ServerLaunchOperation, operation_id, with_for_update=True, populate_existing=True
+        )
+        if (
+            operation is None
+            or operation.fencing_token != token
+            or (operation.state, operation.executor_id) != observed_claim
+        ):
+            return False
+        guards = (
+            await db.scalars(
+                select(VolumeOperation)
+                .where(
+                    VolumeOperation.operation_id == operation_id,
+                    VolumeOperation.state.in_(ACTIVE_VOLUME_STATES),
+                )
+                .order_by(VolumeOperation.volume_id)
+            )
+        ).all()
+        for guard in guards:
+            await transition_volume_operation(
+                db,
+                operation_id=operation_id,
+                volume_id=guard.volume_id,
+                fencing_token=guard.fencing_token,
+                state="failed",
+                executor_terminated=True,
+            )
+        return (
+            await finish_operation(
+                db,
+                operation_id,
+                token,
+                "failed",
+                reason_code=reason,
+                executor_terminated=True,
+            )
+            is not None
+        )
 
 
 class ServerLifecycleService(ServerLaunchService):
@@ -551,8 +661,6 @@ class ServerLifecycleService(ServerLaunchService):
 
     async def update(self, server_id, changes, owner_id=None):
         """Recreate a running configuration or atomically edit an offline selection."""
-        from sqlalchemy import delete
-
         from app.services.xfs_quota_service import xfs_quota_service
 
         await self._clear_read_transaction()
@@ -640,25 +748,16 @@ class ServerLifecycleService(ServerLaunchService):
             operation_id = uuid.uuid4()
             mounts = []
             for selection in selected:
-                auto = selection.volume_id == ""
-                if auto:
-                    volume = Volume(
-                        id=uuid.uuid4(),
-                        name=f"nukelab-volume-{uuid.uuid4().hex}",
-                        display_name=f"{request.name} Data",
-                        owner_id=owner.id,
-                        visibility="private",
-                        status="active",
-                        max_size_bytes=selection.max_size_bytes,
-                        size_bytes=0,
-                        labels={"initialize_for_server": str(server.id)},
-                    )
-                    self.db.add(volume)
-                    await self.db.flush()
+                staged = selection.volume_id == ""
+                initialize = staged
+                if staged:
+                    volume_id = uuid.uuid4()
+                    volume_name = f"nukelab-volume-{volume_id.hex}"
                 else:
                     volume = await self.db.get(Volume, selection.volume_id)
                     if volume is None:
                         raise LaunchError("volume_unavailable")
+                    volume_id, volume_name = volume.id, volume.name
                     # A newly created empty volume selected by an offline
                     # edit needs the same one-time mount-root setup as create.
                     if (
@@ -671,20 +770,17 @@ class ServerLifecycleService(ServerLaunchService):
                         )
                         is None
                     ):
-                        volume.labels = {
-                            **(volume.labels or {}),
-                            "initialize_for_server": str(server.id),
-                        }
-                        auto = True
+                        initialize = True
                 mounts.append(
                     {
                         **selection.model_dump(mode="json"),
-                        "volume_id": str(volume.id),
-                        "volume_name": volume.name,
-                        "auto_created": auto,
+                        "volume_id": str(volume_id),
+                        "volume_name": volume_name,
+                        "auto_created": initialize,
+                        "staged_volume": staged,
                     }
                 )
-            ids = {uuid.UUID(m["volume_id"]) for m in [*old, *mounts]}
+            ids = {uuid.UUID(m["volume_id"]) for m in [*old, *mounts] if not m.get("staged_volume")}
             if ids:
                 await acquire_volume_operations(
                     self.db,
@@ -714,17 +810,19 @@ class ServerLifecycleService(ServerLaunchService):
                 environment_slug=environment.slug,
             )
             token = operation.fencing_token
+            executor_id = current_executor_id()
             await claim_operation(
                 self.db,
                 operation_id,
                 token,
-                executor_id=current_executor_id(),
+                executor_id=executor_id,
             )
         try:
             for mount in mounts:
-                if mount["auto_created"]:
+                if mount["staged_volume"]:
                     await self.driver.ensure_volume(
-                        mount["volume_name"], labels={"nukelab.managed": "true"}
+                        mount["volume_name"],
+                        labels={"nukelab.managed": "true", "nukelab.volume.id": mount["volume_id"]},
                     )
                     if mount.get("max_size_bytes") and (
                         not xfs_quota_service.set_quota(
@@ -733,11 +831,58 @@ class ServerLifecycleService(ServerLaunchService):
                         and settings.xfs_quota_enabled
                     ):
                         raise LaunchError("volume_quota_unavailable", 503)
+            if any(mount["staged_volume"] for mount in mounts):
+                await self._record_offline_volumes_ready(operation_id, token)
             async with self.db.begin():
                 await acquire_admission_lock(self.db)
                 server = await self._server(server_id, owner_id, lock=True)
-                if server.status in COMPUTE_STATES:
+                operation = await get_active(self.db, server_id)
+                if (
+                    server.status in COMPUTE_STATES
+                    or operation is None
+                    or operation.id != operation_id
+                    or operation.fencing_token != token
+                    or operation.state != "executing"
+                    or operation.executor_id != executor_id
+                ):
                     raise LaunchError("launch_in_progress")
+                if server.updated_at != expected_version:
+                    raise LaunchError("configuration_changed")
+                owner, plan, environment = await self._policy(server.user_id, request)
+                if operation.resources != {
+                    "cpu": plan.cpu_limit,
+                    "memory": plan.memory_limit,
+                    "disk": plan.disk_limit,
+                    "gpu": plan.gpu_limit or 0,
+                }:
+                    raise LaunchError("configuration_changed")
+                await self._name_available(owner.id, server.id, request.name)
+                await validate_launch_volumes(
+                    self.db,
+                    owner,
+                    request,
+                    plan,
+                    protected_mount_paths=(environment.tool_mounts or ["/opt/nuke"])
+                    if environment.tool_image
+                    else (),
+                )
+                self.db.add_all(
+                    [
+                        Volume(
+                            id=uuid.UUID(m["volume_id"]),
+                            name=m["volume_name"],
+                            display_name=f"{request.name} Data",
+                            owner_id=owner.id,
+                            visibility="private",
+                            status="active",
+                            max_size_bytes=m["max_size_bytes"],
+                            size_bytes=0,
+                        )
+                        for m in mounts
+                        if m["staged_volume"]
+                    ]
+                )
+                await self.db.flush()
                 await self.db.execute(
                     delete(ServerVolume).where(ServerVolume.server_id == server_id)
                 )
@@ -766,15 +911,15 @@ class ServerLifecycleService(ServerLaunchService):
                 server.allocated_gpu = plan.gpu_limit or 0
                 for mount in mounts:
                     volume = await self.db.get(Volume, uuid.UUID(mount["volume_id"]))
+                    if mount["auto_created"]:
+                        volume.labels = {
+                            **(volume.labels or {}),
+                            "initialize_for_server": str(server.id),
+                        }
                     self._remember_volume_use(
                         volume, mount["mount_path"], owner.username, mounted=False
                     )
                 await QuotaService(self.db).recalculate_usage(str(owner.id), commit=False)
-                from app.models.volume_operation import VolumeOperation
-                from app.services.volume_operation_service import (
-                    transition_volume_operation,
-                )
-
                 guards = (
                     await self.db.scalars(
                         select(VolumeOperation).where(VolumeOperation.operation_id == operation_id)
@@ -798,14 +943,46 @@ class ServerLifecycleService(ServerLaunchService):
                     raise LaunchError("launch_in_progress")
                 await self.db.flush()
                 return server
-        except BaseException:
+        except BaseException as error:
             await self.db.rollback()
+            if isinstance(error, (LaunchError, LaunchValidationError)):
+                if await discard_offline_update(
+                    self.db,
+                    self.driver,
+                    operation_id,
+                    token,
+                    executor_id=executor_id,
+                    reason=error.code,
+                ):
+                    raise
             async with self.db.begin():
+                await acquire_admission_lock(self.db)
+                operation = await self.db.get(
+                    ServerLaunchOperation, operation_id, populate_existing=True
+                )
                 await finish_operation(
                     self.db,
                     operation_id,
                     token,
                     "uncertain",
-                    reason_code="recovery_required",
+                    reason_code=(
+                        "staging_complete"
+                        if operation is not None and operation.reason_code == "staging_complete"
+                        else "recovery_required"
+                    ),
                 )
             raise
+
+    async def _record_offline_volumes_ready(self, operation_id, token):
+        async with self.db.begin():
+            await acquire_admission_lock(self.db)
+            operation = await self.db.get(
+                ServerLaunchOperation, operation_id, populate_existing=True
+            )
+            if (
+                operation is None
+                or operation.state != "executing"
+                or operation.fencing_token != token
+            ):
+                raise LaunchError("launch_in_progress")
+            operation.reason_code = "staging_complete"
