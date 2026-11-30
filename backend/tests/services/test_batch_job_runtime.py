@@ -3,6 +3,7 @@
 
 """Batch job runtime checkpoints: create, start, adoption and cancellation."""
 
+import asyncio
 import copy
 import uuid
 from dataclasses import replace
@@ -29,13 +30,14 @@ from app.models.worker_heartbeat import WorkerHeartbeat
 from app.schemas.batch_job import BatchJobSubmitRequest
 from app.services.batch_job_admission_service import BatchJobAdmissionService, JobAdmission
 from app.services.batch_job_finalizer import BatchJobFinalizer, JobReleaseProof
+from app.services.batch_job_monitor import BatchJobMonitorService
+from app.services.batch_job_reconciliation import BatchJobReconciliationService
 from app.services.batch_job_runtime import (
     BatchJobRuntimeService,
     RuntimeEvidence,
     capture_tail,
     classify_exit,
     container_status,
-    create_claim_settled,
     executor_liveness,
     sanitize_environment,
     validate_job_container,
@@ -367,7 +369,9 @@ class BatchJobDriver:
             self.names[job.container_name] = container_id
         return container_id
 
-    def add_prep_helper(self, job_id, *, container_id="prep-helper", status="exited"):
+    def add_prep_helper(
+        self, job_id, *, container_id="prep-helper", status="exited", fence=None, volume_name=None
+    ):
         info = container_info(
             job_id=job_id,
             fencing_token=uuid.uuid4(),
@@ -381,7 +385,16 @@ class BatchJobDriver:
         info["Config"]["Labels"] = {
             "nukelab.managed": "true",
             "nukelab.batch.prep": str(job_id),
+            "nukelab.job.fence": str(fence),
         }
+        info["Mounts"] = [
+            {
+                "Type": "volume",
+                "Name": volume_name,
+                "Destination": "/work",
+                "RW": True,
+            }
+        ]
         self.containers[container_id] = info
         self.names[f"nukelab-job-prep-{job_id}"] = container_id
         return container_id
@@ -541,7 +554,10 @@ class RuntimeHarness:
 
 
 @pytest_asyncio.fixture
-async def runtime_harness(committed_admitted_job):
+async def runtime_harness(committed_admitted_job, monkeypatch):
+    executor_id = uuid.uuid4()
+    monkeypatch.setattr("app.services.batch_job_runtime.current_executor_id", lambda: executor_id)
+    monkeypatch.setattr("app.services.batch_job_finalizer.current_executor_id", lambda: executor_id)
     async with AsyncSession(test_engine, expire_on_commit=False) as db:
         yield RuntimeHarness(db, committed_admitted_job.driver), committed_admitted_job
 
@@ -1028,7 +1044,7 @@ async def service_snapshot(service, job_id):
 
 
 @pytest.mark.asyncio
-async def test_cancel_after_start_request_removes_created_object_without_starting(
+async def test_cancel_after_unresolved_start_request_retains_created_object(
     committed_admitted_job,
 ):
     fixture = committed_admitted_job
@@ -1049,14 +1065,13 @@ async def test_cancel_after_start_request_removes_created_object_without_startin
         snapshot = await service_snapshot(service, fixture.job_id)
         result = await service.resolve_unstarted(snapshot, cancelled=True)
 
-    assert result.action == "cancelled"
-    assert driver.started == []
-    assert driver.deleted[0] == ("created-only", False)
+    assert result.action == "recovery_required"
+    assert not driver.deleted
+    assert not driver.started
     job = await load_job(fixture.job_id)
-    assert job.state == "cancelled"
-    assert job.started_at is None
-    assert job.reservation_active is False
-    assert (await volume_operation(fixture.job_id)).state == "failed"
+    assert job.state == "recovery_required"
+    assert job.reservation_active
+    assert (await volume_operation(fixture.job_id)).state == "reserved"
 
 
 @pytest.mark.asyncio
@@ -1189,9 +1204,8 @@ async def test_start_failure_after_create_removes_object_and_journals_zero_usage
     now = utc_now()
     editor = await set_job(
         fixture.job_id,
-        state="starting",
+        state="recovery_required",
         create_requested_at=now - timedelta(seconds=10),
-        start_requested_at=now - timedelta(seconds=5),
         container_id="created-only",
         executor_id=uuid.uuid4(),
         heartbeat_at=now - timedelta(seconds=settings.batch_jobs_heartbeat_stale_seconds + 5),
@@ -1670,7 +1684,7 @@ async def test_executor_liveness_uses_worker_container_incarnation(
 
 
 @pytest.mark.asyncio
-async def test_heartbeat_claim_takeover_is_used_by_cancel_proof(
+async def test_cancellation_observer_does_not_take_over_the_claim(
     committed_admitted_job, monkeypatch
 ):
     fixture = committed_admitted_job
@@ -1689,7 +1703,7 @@ async def test_heartbeat_claim_takeover_is_used_by_cancel_proof(
     assert result.action == "cancelled"
     job = await load_job(fixture.job_id)
     assert job.state == "cancelled"
-    assert job.executor_id == new_executor
+    assert job.executor_id != new_executor
     assert job.reservation_active is False
     assert (await volume_operation(fixture.job_id)).state == "failed"
 
@@ -1847,12 +1861,6 @@ def test_validate_job_container_rejects_identity_image_and_name_drift():
     wrong_name = copy.deepcopy(base)
     wrong_name["Name"] = "/nukelab-job-somebody-else"
     assert validate_job_container(job, wrong_name) == "identity_mismatch"
-
-
-def test_create_claim_settlement_requires_a_recorded_request_and_timeout():
-    assert create_claim_settled(SimpleNamespace(create_requested_at=None)) is True
-    snapshot = SimpleNamespace(create_requested_at=utc_now())
-    assert create_claim_settled(snapshot) is False
 
 
 @pytest.mark.asyncio
@@ -2194,7 +2202,7 @@ async def test_start_created_contract_rejects_missing_inactive_and_unknown_ident
 
 
 @pytest.mark.asyncio
-async def test_persist_container_id_is_fenced_and_replaceable(committed_admitted_job):
+async def test_persist_container_id_rejects_identity_replacement(committed_admitted_job):
     fixture = committed_admitted_job
     driver = fixture.driver
     async with AsyncSession(test_engine, expire_on_commit=False) as db:
@@ -2212,19 +2220,19 @@ async def test_persist_container_id_is_fenced_and_replaceable(committed_admitted
         assert conflict is None
 
         replaced = await service.persist_container_id(
-            snapshot, "container-b", touch_heartbeat=False, replace_existing=True
+            snapshot, "container-b", touch_heartbeat=False
         )
-        assert replaced is not None and replaced.container_id == "container-b"
+        assert replaced is None
 
         await set_job(fixture.job_id, state="succeeded")
         terminal = await service.persist_container_id(snapshot, "container-c")
         assert terminal is None
     job = await load_job(fixture.job_id)
-    assert job.container_id == "container-b"
+    assert job.container_id == "container-a"
 
 
 @pytest.mark.asyncio
-async def test_start_timeout_with_absent_runtime_journals_a_zero_usage_failure(
+async def test_start_timeout_with_absent_runtime_retains_protection(
     runtime_harness,
 ):
     harness, fixture = runtime_harness
@@ -2238,13 +2246,11 @@ async def test_start_timeout_with_absent_runtime_journals_a_zero_usage_failure(
     driver.start_side_effect = remove_then_timeout
     result = await harness.service.start(fixture.job_id)
 
-    assert result.action == "failed"
+    assert result.action == "recovery_required"
     job = await load_job(fixture.job_id)
-    assert job.state == "failed"
-    assert job.reason_code == "runtime_unverifiable"
-    assert job.started_at is None
-    assert job.reservation_active is False
-    assert (await volume_operation(fixture.job_id)).state == "failed"
+    assert job.state == "recovery_required"
+    assert job.reservation_active
+    assert (await volume_operation(fixture.job_id)).state == "reserved"
 
 
 @pytest.mark.asyncio
@@ -2497,7 +2503,7 @@ async def cancelling_runtime(fixture, driver, **info):
 
 
 @pytest.mark.asyncio
-async def test_stop_404_after_absent_runtime_finalizes_without_runtime(committed_admitted_job):
+async def test_stop_404_after_absent_runtime_retains_protection(committed_admitted_job):
     fixture = committed_admitted_job
     driver = fixture.driver
     await cancelling_runtime(fixture, driver)
@@ -2513,15 +2519,15 @@ async def test_stop_404_after_absent_runtime_finalizes_without_runtime(committed
         snapshot = await service_snapshot(service, fixture.job_id)
         result = await service.stop_and_finalize(snapshot, "job-container", forced="cancel")
 
-    assert result.action == "cancelled"
+    assert result.action == "recovery_required"
     job = await load_job(fixture.job_id)
-    assert job.state == "cancelled"
-    assert job.reservation_active is False
-    assert (await volume_operation(fixture.job_id)).state == "failed"
+    assert job.state == "recovery_required"
+    assert job.reservation_active
+    assert (await volume_operation(fixture.job_id)).state == "reserved"
 
 
 @pytest.mark.asyncio
-async def test_stop_success_with_an_absent_runtime_finalizes_without_runtime(
+async def test_successful_stop_with_an_absent_runtime_retains_protection(
     committed_admitted_job,
 ):
     fixture = committed_admitted_job
@@ -2538,11 +2544,11 @@ async def test_stop_success_with_an_absent_runtime_finalizes_without_runtime(
         snapshot = await service_snapshot(service, fixture.job_id)
         result = await service.stop_and_finalize(snapshot, "job-container", forced="deadline")
 
-    assert result.action == "timed_out"
+    assert result.action == "recovery_required"
     job = await load_job(fixture.job_id)
-    assert job.state == "timed_out"
-    assert job.reason_code == "job_deadline_exceeded"
-    assert job.reservation_active is False
+    assert job.state == "recovery_required"
+    assert job.reservation_active
+    assert (await volume_operation(fixture.job_id)).state == "reserved"
 
 
 @pytest.mark.parametrize(
@@ -2830,7 +2836,9 @@ async def test_helper_state_reports_present_absent_and_unknown(committed_admitte
 
         assert await service.helper_state(snapshot) == "absent"
 
-        helper_id = driver.add_prep_helper(fixture.job_id)
+        helper_id = driver.add_prep_helper(
+            fixture.job_id, fence=snapshot.fencing_token, volume_name=fixture.volume_name
+        )
         assert await service.helper_state(snapshot) == "present"
 
         async def listed_empty(*args, **kwargs):
@@ -2840,7 +2848,7 @@ async def test_helper_state_reports_present_absent_and_unknown(committed_admitte
         inspect = driver.get_container_info
 
         async def unavailable(identifier):
-            if identifier == helper_id:
+            if identifier == f"nukelab-job-prep-{fixture.job_id}":
                 raise RuntimeError("helper unavailable")
             return await inspect(identifier)
 
@@ -2848,7 +2856,7 @@ async def test_helper_state_reports_present_absent_and_unknown(committed_admitte
         assert await service.helper_state(snapshot) == "unknown"
 
         async def absent(identifier):
-            if identifier == helper_id:
+            if identifier == f"nukelab-job-prep-{fixture.job_id}":
                 raise ContainerDriverError("missing", status=404)
             return await inspect(identifier)
 
@@ -2866,7 +2874,7 @@ async def test_helper_state_reports_present_absent_and_unknown(committed_admitte
 
         driver.list_containers = listed_unavailable
         driver.containers[helper_id]["Config"]["Labels"]["nukelab.batch.prep"] = str(fixture.job_id)
-        assert await service.helper_state(snapshot) == "present"
+        assert await service.helper_state(snapshot) == "unknown"
         driver.list_containers = list_containers
 
 
@@ -3085,7 +3093,7 @@ async def test_build_release_proof_marks_an_owned_claim(committed_admitted_job, 
             snapshot,
             kind="absent",
             evidence=RuntimeEvidence("absent", helper="absent"),
-            liveness="stopped",
+            witness=True,
         )
 
     assert proof is not None
@@ -3103,8 +3111,103 @@ async def test_mark_recovery_handoff_failure_still_returns_recovery_result(
     async def unavailable(*args, **kwargs):
         raise RuntimeError("admission unavailable")
 
-    monkeypatch.setattr(harness.service.admission, "mark_recovery_required", unavailable)
+    monkeypatch.setattr(harness.service, "_locked_job", unavailable)
     result = await harness.service.mark_recovery(snapshot, reason="runtime_unverifiable")
 
     assert result.action == "recovery_required"
     assert result.detail == "runtime_unverifiable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seconds_old", [1, 3600])
+async def test_monitor_and_admin_retain_unresolved_daemon_create(runtime_harness, seconds_old):
+    harness, fixture = runtime_harness
+    observed = asyncio.Event()
+    allow_create = asyncio.Event()
+    executor = uuid.uuid4()
+    await register_worker(executor, state="stopped", heartbeat_at=utc_now())
+    job = await set_job(
+        fixture.job_id,
+        state="recovery_required",
+        prepare_requested_at=utc_now() - timedelta(seconds=seconds_old + 1),
+        prepared_at=utc_now() - timedelta(seconds=seconds_old + 1),
+        create_requested_at=utc_now() - timedelta(seconds=seconds_old),
+        executor_id=executor,
+    )
+
+    async def delayed_create():
+        observed.set()
+        await allow_create.wait()
+        harness.driver.add_job_container(job, status="created")
+
+    daemon = asyncio.create_task(delayed_create())
+    try:
+        await observed.wait()
+        admin = BatchJobReconciliationService(harness.db, harness.driver)
+        decision = await admin.inspect(job.id)
+        assert decision.release_proof is None
+        monitor = BatchJobMonitorService(harness.db, harness.driver)
+        result = await monitor.observe_job(job.id, allow_recovery=True)
+        assert result.action == "retained"
+        assert (await load_job(job.id)).reservation_active
+        assert (await volume_operation(job.id)).state == "reserved"
+    finally:
+        allow_create.set()
+        await daemon
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["created", "running", "exited"])
+@pytest.mark.parametrize("matches", [True, False])
+async def test_recover_preparation_helper_before_releasing_job(runtime_harness, status, matches):
+    harness, fixture = runtime_harness
+    executor = uuid.uuid4()
+    await register_worker(executor, state="stopped", heartbeat_at=utc_now())
+    job = await set_job(
+        fixture.job_id,
+        state="recovery_required",
+        prepare_requested_at=utc_now(),
+        executor_id=executor,
+    )
+    helper = harness.driver.add_prep_helper(
+        job.id,
+        status=status,
+        fence=job.fencing_token,
+        volume_name=fixture.volume_name if matches else "other-volume",
+    )
+
+    monitor = BatchJobMonitorService(harness.db, harness.driver)
+    result = await monitor.observe_job(job.id, allow_recovery=True)
+    current = await load_job(job.id)
+    if matches:
+        assert result.action == "failed"
+        assert harness.driver.deleted == [(helper, False)]
+        assert bool(harness.driver.stopped) == (status == "running")
+        assert current.prepared_at is not None
+        assert current.reservation_active is False
+        assert (await volume_operation(job.id)).state == "failed"
+    else:
+        assert result.action == "recovery_required"
+        assert harness.driver.deleted == []
+        assert harness.driver.stopped == []
+        assert current.prepared_at is None
+        assert current.reservation_active
+
+
+@pytest.mark.asyncio
+async def test_healthy_poll_uses_one_daemon_inspect(runtime_harness, monkeypatch):
+    harness, fixture = runtime_harness
+    result = await harness.service.start(fixture.job_id)
+    assert result.action == "running"
+    original = harness.driver.get_container_info
+    seen = []
+
+    async def count_calls(identifier):
+        seen.append(identifier)
+        return await original(identifier)
+
+    monkeypatch.setattr(harness.driver, "get_container_info", count_calls)
+    monitor = BatchJobMonitorService(harness.db, harness.driver)
+    result = await monitor.observe_job(fixture.job_id)
+    assert result.action == "running"
+    assert seen == [result.container_id]

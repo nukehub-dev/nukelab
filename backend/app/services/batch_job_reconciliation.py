@@ -32,6 +32,7 @@ from app.core.logging import get_logger
 from app.core.time_utils import utc_now
 from app.models.batch_job import TERMINAL_JOB_STATES, BatchJob
 from app.models.system_setting import SystemSetting
+from app.services.batch_job_evidence import ExecutionDisposition
 from app.services.batch_job_finalizer import BatchJobFinalizer, JobReleaseProof
 from app.services.batch_job_monitor import BatchJobMonitorService
 from app.services.batch_job_runtime import (
@@ -120,13 +121,6 @@ class BatchJobReconcileDecision:
 
 def _safe_code(value: object) -> str:
     return value if isinstance(value, str) and _SAFE_CODE_RE.fullmatch(value) else "unknown"
-
-
-def _checkpoint_recorded(snapshot: JobStateSnapshot) -> bool:
-    """A create/start checkpoint proves a runtime may have been requested."""
-    return bool(
-        snapshot.container_id or snapshot.create_requested_at or snapshot.start_requested_at
-    )
 
 
 def _exit_code(info: dict) -> int | None:
@@ -238,57 +232,43 @@ class BatchJobReconciliationService:
                 liveness=liveness,
             )
         if evidence.state == "absent":
-            if not _checkpoint_recorded(snapshot):
+            cancelled = snapshot.state == "cancelling" or snapshot.stop_requested_at is not None
+            if not cancelled and snapshot.prepare_requested_at is None:
                 return _job_decision(
                     job_id,
                     state=state,
-                    reason_code="runtime_unverifiable",
-                    runtime_state="absent",
-                    liveness=liveness,
-                )
-            if liveness == "alive":
-                return _job_decision(
-                    job_id,
-                    state=state,
-                    reason_code="executor_live",
-                    runtime_state="absent",
-                    liveness=liveness,
-                )
-            if liveness != "stopped":
-                return _job_decision(
-                    job_id,
-                    state=state,
-                    reason_code="runtime_unverifiable",
+                    reason_code=(
+                        "executor_live"
+                        if liveness == "alive"
+                        else self.runtime.absence_reason(snapshot)
+                    ),
                     runtime_state="absent",
                     liveness=liveness,
                 )
             proof = await self.runtime.build_release_proof(
-                snapshot,
-                kind="absent",
-                evidence=evidence,
-                liveness="stopped",
+                snapshot, evidence=evidence, liveness=liveness
             )
             if proof is None:
+                reason = (
+                    "executor_live"
+                    if liveness == "alive"
+                    else self.runtime.absence_reason(snapshot)
+                )
                 return _job_decision(
                     job_id,
                     state=state,
-                    reason_code="runtime_unverifiable",
+                    reason_code=reason,
                     runtime_state="absent",
                     liveness=liveness,
                 )
             return _job_decision(
                 job_id,
                 state=state,
-                terminal_state="failed",
-                reason_code="runtime_absent",
+                terminal_state="cancelled" if cancelled else "failed",
+                reason_code="request_cancelled" if cancelled else "runtime_absent",
                 proof_source="runtime_inspection",
                 runtime_state="absent",
                 liveness=liveness,
-                observed_started_at=snapshot.started_at,
-                # Absence has no exit timestamp. Bound the billable interval to
-                # the last fenced observation instead of charging until the
-                # operator happens to reconcile.
-                observed_finished_at=snapshot.heartbeat_at or snapshot.state_changed_at,
                 release_proof=proof,
             )
         if evidence.info is None or evidence.container_id is None:
@@ -350,13 +330,23 @@ class BatchJobReconciliationService:
                 kind="exited",
                 evidence=evidence,
                 exit_code=observed_exit,
-                finished_at=observed_finished,
             )
             if proof is None:
                 return _job_decision(
                     job_id,
                     state=state,
                     reason_code="runtime_unverifiable",
+                    runtime_state="present",
+                    liveness=liveness,
+                )
+            if (
+                snapshot.billing_mode == "paid"
+                and proof.execution_evidence.disposition == ExecutionDisposition.UNKNOWN
+            ):
+                return _job_decision(
+                    job_id,
+                    state=state,
+                    reason_code="settlement_evidence_untrusted",
                     runtime_state="present",
                     liveness=liveness,
                 )

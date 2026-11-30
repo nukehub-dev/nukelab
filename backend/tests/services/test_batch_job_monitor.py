@@ -324,6 +324,8 @@ async def test_missing_runtime_for_running_job_requires_recovery(committed_admit
 
 @pytest.mark.asyncio
 async def test_created_container_is_started_when_no_start_was_issued(committed_admitted_job):
+    from tests.services.test_batch_job_runtime import register_worker
+
     fixture = committed_admitted_job
     driver = fixture.driver
     editor = await set_job(
@@ -333,6 +335,7 @@ async def test_created_container_is_started_when_no_start_was_issued(committed_a
         container_id="created-only",
     )
     driver.add_job_container(editor, container_id="created-only", status="created")
+    await register_worker(editor.executor_id, state="stopped")
 
     async with AsyncSession(test_engine, expire_on_commit=False) as db:
         observation = await BatchJobMonitorService(db, driver).observe_job(fixture.job_id)
@@ -779,7 +782,7 @@ async def test_monitor_daemon_unavailable_escalates_to_recovery(committed_admitt
 
 
 @pytest.mark.asyncio
-async def test_missing_runtime_with_settled_create_and_dead_executor_finalizes(
+async def test_missing_runtime_with_aged_create_and_dead_executor_retains(
     committed_admitted_job,
 ):
     from tests.services.test_batch_job_runtime import register_worker
@@ -799,13 +802,13 @@ async def test_missing_runtime_with_settled_create_and_dead_executor_finalizes(
     async with AsyncSession(test_engine, expire_on_commit=False) as db:
         observation = await BatchJobMonitorService(db, driver).observe_job(fixture.job_id)
 
-    assert observation.action == "failed"
+    assert observation.action == "recovery_required"
+    assert not driver.started
+    assert not driver.deleted
     job = await load_job(fixture.job_id)
-    assert job.state == "failed"
-    assert job.reason_code == "runtime_unverifiable"
-    assert job.started_at is None
-    assert job.reservation_active is False
-    assert (await volume_operation(fixture.job_id)).state == "failed"
+    assert job.state == "recovery_required"
+    assert job.reservation_active
+    assert (await volume_operation(fixture.job_id)).state == "reserved"
 
 
 @pytest.mark.asyncio
@@ -851,7 +854,8 @@ async def test_retained_prestart_cancel_settles_after_worker_replacement(
         reason_code="runtime_unverifiable",
         reservation_active=True,
         stop_requested_at=now,
-        create_requested_at=now - timedelta(seconds=settings.batch_jobs_stop_timeout_seconds + 5),
+        prepare_requested_at=now - timedelta(minutes=10),
+        prepared_at=now - timedelta(minutes=9),
         container_id=None,
         started_at=None,
         executor_id=executor,
@@ -919,7 +923,7 @@ async def test_created_recovery_row_with_dead_executor_is_resolved(
 
 
 @pytest.mark.asyncio
-async def test_created_starting_row_with_dead_executor_is_resolved(
+async def test_created_starting_row_with_unresolved_start_stays_retained(
     committed_admitted_job,
 ):
     from tests.services.test_batch_job_runtime import register_worker
@@ -941,11 +945,13 @@ async def test_created_starting_row_with_dead_executor_is_resolved(
     async with AsyncSession(test_engine, expire_on_commit=False) as db:
         observation = await BatchJobMonitorService(db, driver).observe_job(fixture.job_id)
 
-    assert observation.action == "failed"
-    assert driver.started == []
+    assert observation.action == "recovery_required"
+    assert not driver.started
+    assert not driver.deleted
     job = await load_job(fixture.job_id)
-    assert job.state == "failed"
-    assert job.reservation_active is False
+    assert job.state == "recovery_required"
+    assert job.reservation_active
+    assert (await volume_operation(fixture.job_id)).state == "reserved"
 
 
 @pytest.mark.asyncio
@@ -1151,7 +1157,7 @@ def test_monitor_report_counts_every_observation_action():
 
 
 @pytest.mark.asyncio
-async def test_running_row_adopts_a_deterministic_name_identity(committed_admitted_job):
+async def test_recorded_runtime_identity_cannot_be_replaced_by_name(committed_admitted_job):
     fixture = committed_admitted_job
     driver = fixture.driver
     editor = await set_job(
@@ -1168,10 +1174,13 @@ async def test_running_row_adopts_a_deterministic_name_identity(committed_admitt
     async with AsyncSession(test_engine, expire_on_commit=False) as db:
         observation = await BatchJobMonitorService(db, driver).observe_job(fixture.job_id)
 
-    assert observation.action == "running"
+    assert observation.action == "recovery_required"
+    assert not driver.started
+    assert not driver.deleted
     job = await load_job(fixture.job_id)
-    assert job.container_id == "renamed-runtime"
-    assert job.state == "running"
+    assert job.state == "recovery_required"
+    assert job.reservation_active
+    assert (await volume_operation(fixture.job_id)).state == "reserved"
 
 
 @pytest.mark.asyncio
@@ -1205,7 +1214,7 @@ async def test_missing_runtime_on_a_recovery_row_is_retained(committed_admitted_
         )
 
     assert observation.action == "retained"
-    assert observation.detail == "runtime_missing"
+    assert observation.detail == "runtime_unverifiable"
     job = await load_job(fixture.job_id)
     assert job.reservation_active is True
     assert (await volume_operation(fixture.job_id)).state == "reserved"

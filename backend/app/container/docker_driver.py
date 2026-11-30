@@ -1212,8 +1212,7 @@ class DockerDriver(ContainerDriver):
     async def get_container_info(self, container_id: str) -> dict:
         """Get container info"""
         try:
-            container = await self.client.containers.get(container_id)
-            return await container.show()
+            return await self.client.containers.container(container_id).show()
         except aiodocker.DockerError as e:
             raise _map_error(e) from e
 

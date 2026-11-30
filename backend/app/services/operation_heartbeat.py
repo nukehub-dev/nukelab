@@ -99,8 +99,6 @@ async def _update_heartbeat(
     operation_id: uuid.UUID,
     fencing_token: uuid.UUID,
     executor_id: uuid.UUID | None,
-    *,
-    allow_claim_takeover: bool = False,
 ) -> bool:
     """Refresh one active fenced row; return False when it no longer matches."""
     values: dict[str, object] = {"heartbeat_at": utc_now()}
@@ -111,16 +109,15 @@ async def _update_heartbeat(
     ]
     if executor_id is not None:
         values["executor_id"] = executor_id
-        if not allow_claim_takeover:
-            # A launch/backup/restore heartbeat may only refresh its own claim
-            # (or an unclaimed row). A batch job may legitimately move from the
-            # dispatch executor to the executor that runs the task.
-            conditions.append(
-                or_(
-                    target.table.c.executor_id.is_(None),
-                    target.table.c.executor_id == executor_id,
-                )
+        # Execution claims only change at explicit, locked journal checkpoints.
+        conditions.append(
+            or_(
+                target.table.c.executor_id.is_(None),
+                target.table.c.executor_id == executor_id,
             )
+            if target.table.name != "batch_jobs"
+            else target.table.c.executor_id == executor_id
+        )
     statement = (
         update(target.table)
         .where(*conditions)
@@ -143,7 +140,6 @@ async def _run_heartbeat(
     executor_id: uuid.UUID | None,
     interval_seconds: float,
     stop_event: asyncio.Event,
-    allow_claim_takeover: bool,
 ) -> None:
     """Wait for the next interval, then beat until the row stops matching."""
     while True:
@@ -160,7 +156,6 @@ async def _run_heartbeat(
                 operation_id,
                 fencing_token,
                 executor_id,
-                allow_claim_takeover=allow_claim_takeover,
             )
         except Exception as exc:
             _log_write_failure(exc, kind=kind, operation_id=operation_id)
@@ -208,7 +203,6 @@ async def operation_heartbeat(
             operation_id,
             fencing_token,
             executor_id,
-            allow_claim_takeover=(kind == "job"),
         )
     except Exception as exc:
         _log_write_failure(exc, kind=kind, operation_id=operation_id)
@@ -230,7 +224,6 @@ async def operation_heartbeat(
             executor_id=executor_id,
             interval_seconds=interval_seconds,
             stop_event=stop_event,
-            allow_claim_takeover=(kind == "job"),
         )
     )
     try:

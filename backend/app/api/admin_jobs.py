@@ -658,7 +658,7 @@ async def reconcile_job(
             current_state=current_state,
             best_effort=True,
         )
-        if result.error == "proof_rejected":
+        if result.error in ("proof_rejected", "settlement_evidence_untrusted"):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={"code": "proof_insufficient"},

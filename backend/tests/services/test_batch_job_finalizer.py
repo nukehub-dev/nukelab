@@ -164,23 +164,28 @@ async def test_cleanup_never_removes_a_colliding_name_with_foreign_labels(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("helper_status", ["exited", "running"])
-async def test_cleanup_only_removes_a_stopped_preparation_helper(
+async def test_cleanup_removes_an_exact_orphaned_preparation_helper(
     committed_admitted_job, helper_status
 ):
     fixture = committed_admitted_job
     driver = fixture.driver
-    await terminal_job(fixture, container_id=None, container_name=None)
-    helper_id = driver.add_prep_helper(fixture.job_id, status=helper_status)
+    job = await terminal_job(
+        fixture, container_id=None, container_name=None, prepare_requested_at=utc_now()
+    )
+    await register_worker(job.executor_id, state="stopped", heartbeat_at=utc_now())
+    helper_id = driver.add_prep_helper(
+        fixture.job_id,
+        status=helper_status,
+        fence=job.fencing_token,
+        volume_name=fixture.volume_name,
+    )
 
     result = await cleanup(fixture, driver)
 
     assert result.state == "complete"
-    if helper_status == "running":
-        assert driver.deleted == []
-        assert helper_id in driver.containers
-    else:
-        assert driver.deleted == [(helper_id, False)]
-        assert helper_id not in driver.containers
+    assert driver.deleted == [(helper_id, False)]
+    assert helper_id not in driver.containers
+    assert bool(driver.stopped) == (helper_status == "running")
 
 
 @pytest.mark.asyncio
@@ -193,7 +198,7 @@ async def test_cleanup_leaves_a_foreign_helper_alone(committed_admitted_job):
 
     result = await cleanup(fixture, driver)
 
-    assert result.state == "complete"
+    assert result.state == "pending"
     assert driver.deleted == []
     assert foreign in driver.containers
 
@@ -215,7 +220,7 @@ async def test_cleanup_leaves_an_uninspectable_helper_alone(committed_admitted_j
 
     result = await cleanup(fixture, driver)
 
-    assert result.state == "complete"
+    assert result.state == "pending"
     assert driver.deleted == []
 
 
@@ -233,7 +238,7 @@ async def test_cleanup_keeps_a_helper_without_delete_proof(committed_admitted_jo
 
     result = await cleanup(fixture, driver)
 
-    assert result.state == "complete"
+    assert result.state == "pending"
     assert helper_id in driver.containers
 
 
@@ -549,6 +554,18 @@ def no_runtime_proof(job, **changes):
         "heartbeat_at": job.heartbeat_at,
         "stop_requested_at": None,
         "helper_absent": True,
+        "state": job.state,
+        "fencing_token": job.fencing_token,
+        "prepare_requested_at": job.prepare_requested_at,
+        "prepared_at": job.prepared_at,
+        "started_at": job.started_at,
+        "start_observed_at": job.start_observed_at,
+        "state_changed_at": job.state_changed_at,
+        "container_name": job.container_name,
+        "volume_id": job.volume_id,
+        "volume_fencing_token": job.volume_fencing_token,
+        "volume_operation_id": job.volume_operation_id,
+        "deadline_at": job.deadline_at,
     }
     values.update(changes)
     return JobReleaseProof(**values)
@@ -565,6 +582,18 @@ def absent_proof(job, **changes):
         "heartbeat_at": job.heartbeat_at,
         "stop_requested_at": job.stop_requested_at,
         "helper_absent": True,
+        "state": job.state,
+        "fencing_token": job.fencing_token,
+        "prepare_requested_at": job.prepare_requested_at,
+        "prepared_at": job.prepared_at,
+        "started_at": job.started_at,
+        "start_observed_at": job.start_observed_at,
+        "state_changed_at": job.state_changed_at,
+        "container_name": job.container_name,
+        "volume_id": job.volume_id,
+        "volume_fencing_token": job.volume_fencing_token,
+        "volume_operation_id": job.volume_operation_id,
+        "deadline_at": job.deadline_at,
         "liveness": "stopped",
     }
     values.update(changes)
@@ -675,14 +704,13 @@ async def test_verified_release_rejects_checkpoint_and_executor_drift(committed_
             )
             assert result.error == "proof_rejected"
     unchanged = await load_job(fixture.job_id)
-    # Every rejected proof hands the row off for recovery without releasing it.
-    assert unchanged.state == "recovery_required"
+    assert unchanged.state == "starting"
     assert unchanged.reservation_active is True
     assert (await volume_operation(fixture.job_id)).state == "reserved"
 
 
 @pytest.mark.asyncio
-async def test_absent_release_accepts_a_claim_without_an_executor(committed_admitted_job):
+async def test_absent_release_rejects_unresolved_create_without_an_executor(committed_admitted_job):
     fixture = committed_admitted_job
     driver = fixture.driver
     await set_job(
@@ -704,11 +732,11 @@ async def test_absent_release_accepts_a_claim_without_an_executor(committed_admi
             proof=absent_proof(job),
         )
 
-    assert result.applied is True
+    assert result.error == "proof_rejected"
     released = await load_job(fixture.job_id)
-    assert released.state == "failed"
-    assert released.reservation_active is False
-    assert (await volume_operation(fixture.job_id)).state == "failed"
+    assert released.state == "recovery_required"
+    assert released.reservation_active is True
+    assert (await volume_operation(fixture.job_id)).state == "reserved"
 
 
 @pytest.mark.asyncio
@@ -860,7 +888,8 @@ async def test_absent_release_rechecks_the_process_registry(
     await set_job(
         fixture.job_id,
         state="recovery_required",
-        create_requested_at=utc_now() - timedelta(minutes=5),
+        prepare_requested_at=utc_now() - timedelta(minutes=6),
+        prepared_at=utc_now() - timedelta(minutes=5),
         executor_id=executor_id,
         heartbeat_at=utc_now() - timedelta(minutes=5),
     )

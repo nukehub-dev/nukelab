@@ -281,14 +281,14 @@ async def test_inspect_running_container_is_read_only(committed_admitted_job):
 
 
 @pytest.mark.asyncio
-async def test_inspect_absent_runtime_after_checkpoint_is_reconcilable(committed_admitted_job):
+async def test_inspect_absent_runtime_after_preparation_ack_is_reconcilable(committed_admitted_job):
     fixture = committed_admitted_job
     driver = fixture.driver
     await set_job(
         fixture.job_id,
         state="recovery_required",
-        container_id="job-container",
-        create_requested_at=utc_now() - timedelta(minutes=10),
+        prepare_requested_at=utc_now() - timedelta(minutes=11),
+        prepared_at=utc_now() - timedelta(minutes=10),
         heartbeat_at=stale_heartbeat(),
     )
     job = await load_job(fixture.job_id)
@@ -303,7 +303,7 @@ async def test_inspect_absent_runtime_after_checkpoint_is_reconcilable(committed
     assert decision.runtime_state == "absent"
     assert decision.liveness == "stopped"
     assert decision.exit_code is None
-    assert decision.observed_finished_at is not None
+    assert decision.observed_finished_at is None
     assert decision.release_proof is not None
     assert driver.created == []
     assert driver.started == []

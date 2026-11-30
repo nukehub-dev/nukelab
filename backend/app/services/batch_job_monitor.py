@@ -30,7 +30,6 @@ from app.services.batch_job_runtime import (
     JobStateSnapshot,
     RuntimeStartResult,
     container_status,
-    create_claim_settled,
     executor_liveness,
 )
 from app.services.worker_heartbeat import current_executor_id
@@ -147,7 +146,7 @@ class BatchJobMonitorService:
         if snapshot.state == "recovery_required" and not allow_recovery:
             return JobObservation(job_id=job_id, action="retained", detail="recovery_required")
 
-        lookup = await self.runtime.lookup_container(snapshot)
+        lookup = await self.runtime.lookup_container(snapshot, healthy_poll=True)
         if lookup.status == "unavailable":
             return await self._recovery(snapshot, "runtime_unverifiable")
         if lookup.status == "mismatch":
@@ -161,10 +160,10 @@ class BatchJobMonitorService:
                 snapshot,
                 lookup.container_id,
                 touch_heartbeat=False,
-                replace_existing=True,
             )
-            if adopted is not None:
-                snapshot = adopted
+            if adopted is None:
+                return JobObservation(job_id=job_id, action="noop", detail="observation_changed")
+            snapshot = adopted
 
         status = container_status(lookup.info)
         if status == "created":
@@ -176,57 +175,22 @@ class BatchJobMonitorService:
         return await self._recovery(snapshot, "runtime_unverifiable")
 
     async def _missing(self, snapshot: JobStateSnapshot) -> JobObservation:
-        if snapshot.state == "recovery_required":
-            settled = await self._settle_retained_missing(snapshot)
-            if settled is not None:
-                return settled
-            return JobObservation(
-                job_id=snapshot.job_id,
-                action="retained",
-                detail="runtime_missing",
-            )
-        if (
-            snapshot.state == "cancelling" or snapshot.stop_requested_at is not None
-        ) and snapshot.create_requested_at is None:
-            # Cancellation prevents any later create checkpoint; with no create
-            # claim an absent runtime is enough to settle zero usage.
-            result = await self.runtime.resolve_unstarted(snapshot, cancelled=True)
-            return _from_runtime(snapshot, result)
-        if snapshot.state == "starting" and snapshot.create_requested_at is None:
-            result = await self.runtime.start(snapshot.job_id)
-            return _from_runtime(snapshot, result)
-        if snapshot.create_requested_at is not None:
-            if not create_claim_settled(snapshot):
-                # A create whose response was lost may still be in flight.
-                return await self._recovery(snapshot, "runtime_unverifiable")
-            if await executor_liveness(self.db, snapshot, driver=self.runtime.driver) == "stopped":
-                result = await self.runtime.resolve_unstarted(snapshot)
+        cancelled = snapshot.state == "cancelling" or snapshot.stop_requested_at is not None
+        if snapshot.create_requested_at is None and snapshot.container_id is None:
+            if snapshot.prepare_requested_at is None:
+                if cancelled:
+                    result = await self.runtime.resolve_unstarted(snapshot, cancelled=True)
+                    return _from_runtime(snapshot, result)
+                if snapshot.state == "starting":
+                    result = await self.runtime.start(snapshot.job_id)
+                    return _from_runtime(snapshot, result)
+            elif (
+                await executor_liveness(self.db, snapshot, driver=self.runtime.driver) == "stopped"
+            ):
+                snapshot = await self.runtime.recover_preparation_helper(snapshot)
+                result = await self.runtime.resolve_unstarted(snapshot, cancelled=cancelled)
                 return _from_runtime(snapshot, result)
-        return await self._recovery(snapshot, "runtime_unverifiable")
-
-    async def _settle_retained_missing(self, snapshot: JobStateSnapshot) -> JobObservation | None:
-        """Re-evaluate a retained absent runtime after its executor is resolved.
-
-        Once a job is ``recovery_required`` the scan still revisits it, but a
-        hard-killed worker may only become provably gone after its container is
-        replaced. Settle only pre-start jobs with a cancellation or an aged
-        create claim; a job that may have executed stays retained.
-        """
-        if snapshot.started_at is not None:
-            return None
-        if (
-            snapshot.state == "cancelling" or snapshot.stop_requested_at is not None
-        ) and snapshot.create_requested_at is None:
-            result = await self.runtime.resolve_unstarted(snapshot, cancelled=True)
-            return _from_runtime(snapshot, result)
-        if snapshot.create_requested_at is None:
-            return None
-        if not create_claim_settled(snapshot):
-            return None
-        if await executor_liveness(self.db, snapshot, driver=self.runtime.driver) != "stopped":
-            return None
-        result = await self.runtime.resolve_unstarted(snapshot)
-        return _from_runtime(snapshot, result)
+        return await self._recovery(snapshot, self.runtime.absence_reason(snapshot))
 
     async def _created(self, snapshot: JobStateSnapshot, container_id: str) -> JobObservation:
         if snapshot.state == "cancelling" or snapshot.stop_requested_at is not None:
@@ -303,6 +267,8 @@ class BatchJobMonitorService:
 
     async def _recovery(self, snapshot: JobStateSnapshot, reason: str) -> JobObservation:
         if snapshot.state == "recovery_required":
+            if snapshot.reason_code != reason and reason == "settlement_evidence_untrusted":
+                await self.runtime.mark_recovery(snapshot, reason=reason)
             return JobObservation(
                 job_id=snapshot.job_id,
                 action="retained",
@@ -326,8 +292,9 @@ class BatchJobMonitorService:
 def _owned_claim_active(snapshot: JobStateSnapshot) -> bool:
     if snapshot.state != "starting" or not snapshot.reservation_active:
         return False
-    executor_id = current_executor_id()
-    if executor_id is None or snapshot.executor_id != executor_id:
+    if snapshot.prepare_requested_at is None and snapshot.create_requested_at is None:
+        return False
+    if snapshot.executor_id is None and current_executor_id() is None:
         return False
     if snapshot.heartbeat_at is None:
         return False

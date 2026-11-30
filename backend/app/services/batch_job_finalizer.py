@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import copy
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
@@ -33,13 +33,16 @@ from app.container.driver import ContainerDriver, ContainerDriverError
 from app.core.logging import get_logger
 from app.core.time_utils import utc_now
 from app.models.batch_job import ACTIVE_JOB_STATES, TERMINAL_JOB_STATES, BatchJob
+from app.models.volume import Volume
 from app.models.worker_heartbeat import WorkerHeartbeat
 from app.services.admission_service import acquire_admission_lock
 from app.services.batch_job_admission_service import (
     BatchJobAdmissionService,
     JobAdmissionError,
 )
+from app.services.batch_job_evidence import ExecutionDisposition, JobExecutionEvidence
 from app.services.batch_job_notifications import BatchJobNotifier
+from app.services.credit_hold_service import CreditHoldError
 from app.services.worker_heartbeat import current_executor_id
 
 logger = get_logger(__name__)
@@ -85,6 +88,21 @@ class JobReleaseProof:
     finished_at: datetime | None = None
     stop_applied: bool = False
     claim_owned: bool = False
+    state: str | None = None
+    fencing_token: uuid.UUID | None = None
+    prepare_requested_at: datetime | None = None
+    prepared_at: datetime | None = None
+    started_at: datetime | None = None
+    start_observed_at: datetime | None = None
+    state_changed_at: datetime | None = None
+    container_name: str | None = None
+    volume_id: uuid.UUID | None = None
+    volume_fencing_token: uuid.UUID | None = None
+    volume_operation_id: uuid.UUID | None = None
+    deadline_at: datetime | None = None
+    execution_evidence: JobExecutionEvidence = field(
+        default_factory=lambda: JobExecutionEvidence(ExecutionDisposition.UNKNOWN)
+    )
 
     def __post_init__(self) -> None:
         if self.kind not in ("no_runtime", "removed", "exited", "absent"):
@@ -117,10 +135,35 @@ class JobReleaseProof:
                 self.container_id is None
                 and self.create_requested_at is None
                 and self.start_requested_at is None
+                and self.prepare_requested_at is None
             ):
                 raise ValueError("Absent proof requires a recorded runtime checkpoint")
             if self.liveness != "stopped":
                 raise ValueError("Absent proof requires a resolved executor claim")
+
+
+def journal_matches(job: BatchJob, observation) -> bool:
+    """Compare all release-relevant fields with the actual observed journal."""
+    fields = (
+        "fencing_token",
+        "executor_id",
+        "state",
+        "state_changed_at",
+        "container_id",
+        "container_name",
+        "volume_id",
+        "volume_fencing_token",
+        "volume_operation_id",
+        "deadline_at",
+        "prepare_requested_at",
+        "prepared_at",
+        "create_requested_at",
+        "start_requested_at",
+        "start_observed_at",
+        "started_at",
+        "stop_requested_at",
+    )
+    return all(getattr(job, name) == getattr(observation, name) for name in fields)
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,40 +298,6 @@ class BatchJobFinalizer:
                 log_expires_at=log_expires_at,
                 observed_runtime_identity=observed_runtime_identity,
             )
-        if outcome.executor_unconfirmed:
-            try:
-                await self.admission.mark_recovery_required(
-                    job_id,
-                    fencing_token=fencing_token,
-                    executor_id=current_executor_id(),
-                    reason_code="runtime_unverifiable",
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Batch job executor-unconfirmed handoff deferred",
-                    extra={
-                        "job_id": str(job_id),
-                        "error_class": type(exc).__name__,
-                    },
-                )
-            return outcome
-        if outcome.error in ("proof_rejected", "proof_stale"):
-            try:
-                await self.admission.mark_recovery_required(
-                    job_id,
-                    fencing_token=fencing_token,
-                    executor_id=current_executor_id(),
-                    reason_code="runtime_unverifiable",
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Batch job proof-rejected handoff deferred",
-                    extra={
-                        "job_id": str(job_id),
-                        "error_class": type(exc).__name__,
-                    },
-                )
-            return outcome
         if outcome.error is not None:
             return outcome
 
@@ -369,7 +378,7 @@ class BatchJobFinalizer:
         except JobAdmissionError as exc:
             if exc.code == "executor_unconfirmed":
                 return _ReleaseOutcome(executor_unconfirmed=True, error=exc.code)
-            if exc.code in ("job_not_active", "operation_conflict"):
+            if exc.code in ("job_not_active", "operation_conflict", "proof_required"):
                 return _ReleaseOutcome(error=exc.code)
             raise
         if job is None:
@@ -419,16 +428,31 @@ class BatchJobFinalizer:
                     extra={"job_id": str(job_id), "proof_kind": proof.kind},
                 )
                 return _ReleaseOutcome(error="proof_rejected")
+            if job.state not in _RESERVED_STATES and job.state not in _TERMINAL_STATES:
+                return _ReleaseOutcome(error="job_not_active")
+
+            try:
+                await self.admission._settle_billing(
+                    job, execution_evidence=proof.execution_evidence
+                )
+            except CreditHoldError as exc:
+                if exc.code != "settlement_evidence_untrusted":
+                    raise
+                if job.state not in _TERMINAL_STATES and (
+                    job.state != "recovery_required" or job.reason_code != exc.code
+                ):
+                    job.state = "recovery_required"
+                    job.reason_code = exc.code
+                    job.state_changed_at = now
+                    job.updated_at = now
+                return _ReleaseOutcome(error=exc.code)
             if job.state in _TERMINAL_STATES:
                 job.updated_at = now
-                await self.admission._settle_billing(job, finished_at=job.finished_at or now)
                 await self.admission._release_volume_guard(
                     job, succeeded=job.outcome_code == "succeeded"
                 )
                 job.reservation_active = False
                 return _ReleaseOutcome(job=job, already_terminal=True)
-            if job.state not in _RESERVED_STATES:
-                return _ReleaseOutcome(error="job_not_active")
 
             job.state = state
             job.outcome_code = outcome_code
@@ -444,7 +468,6 @@ class BatchJobFinalizer:
             job.state_changed_at = now
             job.reservation_active = False
             job.updated_at = now
-            await self.admission._settle_billing(job, finished_at=job.finished_at)
             await self.admission._release_volume_guard(job, succeeded=state == "succeeded")
             await self.admission._write_terminal_log(
                 job,
@@ -463,16 +486,10 @@ class BatchJobFinalizer:
             return False
         if job.state not in _RESERVED_STATES and job.state not in _TERMINAL_STATES:
             return False
-        if job.container_id != proof.container_id:
-            return False
-        if job.create_requested_at != proof.create_requested_at:
-            return False
-        if job.start_requested_at != proof.start_requested_at:
-            return False
-        if job.executor_id != proof.executor_id:
+        if not journal_matches(job, proof):
             return False
         observed_at = _as_naive_utc(proof.observed_at)
-        if observed_at is None:
+        if observed_at is None or observed_at > now:
             return False
         if now - observed_at > timedelta(seconds=settings.batch_jobs_heartbeat_stale_seconds):
             logger.warning(
@@ -481,28 +498,34 @@ class BatchJobFinalizer:
             )
             return False
         if proof.kind == "no_runtime":
+            return not (job.prepared_at or job.started_at or job.start_observed_at)
+        if proof.kind == "exited":
             return True
-        if proof.kind in ("removed", "exited"):
-            return True
-        # Absent runtimes require a resolved executor claim. Re-check the
-        # process registry under the lock so a worker that came back to life
-        # cannot release a reservation behind the proof.
+        if proof.kind == "removed":
+            return job.start_requested_at is None or (
+                proof.claim_owned and current_executor_id() == proof.executor_id
+            )
         if proof.liveness != "stopped":
             return False
         if proof.claim_owned:
-            # The finalizer is running in the same process that built the
-            # observation. Accept this only while that process still owns the
-            # fenced claim; a handoff or restart invalidates the witness.
             return (
                 proof.executor_id is not None
-                and job.executor_id == proof.executor_id
                 and current_executor_id() == proof.executor_id
+                and job.start_requested_at is None
             )
-        if job.executor_id is None:
-            return True
+        if (
+            job.executor_id is None
+            or job.prepare_requested_at is None
+            or job.prepared_at is None
+            or job.create_requested_at is not None
+            or job.start_requested_at is not None
+        ):
+            return False
+        # A process proved stopped outside the lock must still own the same
+        # journal claim. A fresh registration invalidates that observation.
         heartbeat = await self.db.get(WorkerHeartbeat, job.executor_id, populate_existing=True)
         if heartbeat is None:
-            return True
+            return False
         if heartbeat.state == "stopped":
             return True
         heartbeat_at = _as_naive_utc(heartbeat.heartbeat_at)
@@ -581,6 +604,15 @@ class BatchJobFinalizer:
             container_name = job.container_name
             fencing_token = job.fencing_token
             attempts = int(job.cleanup_attempts or 0)
+            volume_name = (
+                await self.db.scalar(select(Volume.name).where(Volume.id == job.volume_id))
+                if job.volume_id is not None
+                else None
+            )
+            # Import lazily because the runtime delegates terminal work here.
+            from app.services.batch_job_runtime import BatchJobRuntimeService, _snapshot
+
+            snapshot = _snapshot(job, volume_name=volume_name)
 
         outcome = await self._remove_runtime(
             job_id=job_id,
@@ -588,7 +620,11 @@ class BatchJobFinalizer:
             container_id=container_id,
             container_name=container_name,
         )
-        await self._remove_preparation_helper(job_id=job_id)
+        if outcome.complete:
+            runtime = BatchJobRuntimeService(self.db, self.driver, finalizer=self)
+            snapshot = await runtime.recover_preparation_helper(snapshot)
+            if await runtime.helper_state(snapshot) != "absent":
+                outcome = _CleanupOutcome(complete=False, retained=True)
         now = utc_now()
         await self._clean_session()
         async with self.db.begin():
@@ -632,46 +668,6 @@ class BatchJobFinalizer:
                 state=CLEANUP_COMPLETE if outcome.complete else CLEANUP_PENDING,
                 attempts=job.cleanup_attempts,
                 retained=outcome.retained or not outcome.complete,
-            )
-
-    async def _remove_preparation_helper(self, *, job_id: uuid.UUID) -> None:
-        """Remove an exited deterministic prep helper left by a dead executor.
-
-        A running or created helper is never killed here; the terminal cleanup
-        state stays pending so the guard remains protected until recovery has
-        proven the helper stopped.
-        """
-        name = f"nukelab-job-prep-{job_id}"
-        candidate = None
-        try:
-            candidate = await self.driver.get_container_by_name(name)
-        except Exception:
-            return
-        if candidate is None:
-            return
-        try:
-            info = await self.driver.get_container_info(candidate)
-        except Exception:
-            return
-        labels = _safe_labels(info)
-        if labels.get("nukelab.batch.prep") != str(job_id):
-            return
-        state = info.get("State") if isinstance(info, dict) else None
-        running = state.get("Running") if isinstance(state, dict) else None
-        if running is True:
-            return
-        try:
-            await self.driver.delete_container(candidate, force=False)
-        except ContainerDriverError as exc:
-            if _status(exc) != 404:
-                logger.warning(
-                    "Batch job preparation helper retained",
-                    extra={"job_id": str(job_id), "error_class": type(exc).__name__},
-                )
-        except Exception as exc:
-            logger.warning(
-                "Batch job preparation helper retained",
-                extra={"job_id": str(job_id), "error_class": type(exc).__name__},
             )
 
     async def _remove_runtime(
