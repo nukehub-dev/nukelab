@@ -32,6 +32,7 @@ from app.services.batch_job_admission_service import (
     BatchJobAdmissionService,
     JobAdmission,
 )
+from app.services.batch_job_evidence import ExecutionDisposition, JobExecutionEvidence
 from app.services.batch_job_finalizer import BatchJobFinalizer
 from app.services.batch_job_service import BatchJobService, JobError
 from app.services.credit_hold_service import (
@@ -393,8 +394,11 @@ async def test_terminal_success_charges_observed_runtime_and_refunds(db_session,
         proof_class="observed",
         exit_code=0,
         started_at=started,
-        finished_at=finished,
+        finished_at=finished + timedelta(seconds=60),
         executor_terminated=True,
+        execution_evidence=JobExecutionEvidence(
+            ExecutionDisposition.OBSERVED_START, started, finished
+        ),
     )
     assert released is not None
     assert released.state == "succeeded"
@@ -468,6 +472,9 @@ async def test_terminal_failure_and_timeout_charge_actual_runtime(
         started_at=started,
         finished_at=finished,
         executor_terminated=True,
+        execution_evidence=JobExecutionEvidence(
+            ExecutionDisposition.OBSERVED_START, started, finished
+        ),
     )
     assert released is not None
     assert released.charged_credits == 18
@@ -501,6 +508,9 @@ async def test_partial_balance_settlement_reports_unpaid_on_job_detail(db_sessio
         started_at=finished - timedelta(seconds=3600),
         finished_at=finished,
         executor_terminated=True,
+        execution_evidence=JobExecutionEvidence(
+            ExecutionDisposition.OBSERVED_START, finished - timedelta(seconds=3600), finished
+        ),
     )
     assert released is not None
     assert released.charged_credits == 6
@@ -584,6 +594,9 @@ async def test_zero_cost_job_is_unaffected_by_holds(db_session, test_user):
         started_at=finished - timedelta(seconds=600),
         finished_at=finished,
         executor_terminated=True,
+        execution_evidence=JobExecutionEvidence(
+            ExecutionDisposition.OBSERVED_START, finished - timedelta(seconds=600), finished
+        ),
     )
     assert released is not None
     assert released.charged_credits == 0
@@ -623,6 +636,9 @@ async def test_paid_submit_replay_keeps_one_hold_and_one_transaction(db_session,
             started_at=finished - timedelta(seconds=360),
             finished_at=finished,
             executor_terminated=True,
+            execution_evidence=JobExecutionEvidence(
+                ExecutionDisposition.OBSERVED_START, finished - timedelta(seconds=360), finished
+            ),
         )
     assert await transaction_count(db_session, test_user.id) == 1
 

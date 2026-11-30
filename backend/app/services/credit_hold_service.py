@@ -25,6 +25,7 @@ from app.core.time_utils import utc_now
 from app.models.credit_hold import CreditHold
 from app.models.credit_transaction import CreditTransaction
 from app.models.user import User
+from app.services.batch_job_evidence import ExecutionDisposition, JobExecutionEvidence
 
 logger = get_logger(__name__)
 
@@ -377,9 +378,7 @@ class CreditHoldService:
         job_id: uuid.UUID | str,
         rate_per_hour: int,
         max_runtime_seconds: int,
-        proof_of_start: bool,
-        started_at: datetime | None,
-        finished_at: datetime | None,
+        execution_evidence: JobExecutionEvidence,
         description: str,
         meta: dict[str, Any] | None = None,
     ) -> HoldSettlement:
@@ -406,12 +405,24 @@ class CreditHoldService:
                 unpaid=0,
             )
 
+        if execution_evidence.disposition == ExecutionDisposition.PROVED_UNSTARTED:
+            if (
+                execution_evidence.started_at is not None
+                or execution_evidence.finished_at is not None
+            ):
+                raise CreditHoldError("settlement_evidence_untrusted")
+            proof_of_start = False
+        elif execution_evidence.disposition == ExecutionDisposition.OBSERVED_START:
+            proof_of_start = True
+        else:
+            raise CreditHoldError("settlement_evidence_untrusted")
+
         charge, observed_seconds = batch_job_charge(
             rate_per_hour=rate_per_hour,
             max_runtime_seconds=max_runtime_seconds,
             proof_of_start=proof_of_start,
-            started_at=started_at,
-            finished_at=finished_at,
+            started_at=execution_evidence.started_at,
+            finished_at=execution_evidence.finished_at,
         )
         payload = dict(meta or {})
         payload.update(

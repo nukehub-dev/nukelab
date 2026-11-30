@@ -941,9 +941,13 @@ class BatchJobAdmissionService:
             if job.billing_state != RELEASED:
                 job.billing_state = "none"
             return
-        if execution_evidence is None or execution_evidence.disposition not in (
-            ExecutionDisposition.PROVED_UNSTARTED,
-            ExecutionDisposition.OBSERVED_START,
+        if (
+            execution_evidence is None
+            or execution_evidence.disposition == ExecutionDisposition.UNKNOWN
+        ):
+            raise CreditHoldError("settlement_evidence_untrusted")
+        if execution_evidence.disposition == ExecutionDisposition.PROVED_UNSTARTED and (
+            job.start_observed_at is not None or job.started_at is not None
         ):
             raise CreditHoldError("settlement_evidence_untrusted")
         settlement = await CreditHoldService.settle_batch_job(
@@ -951,9 +955,7 @@ class BatchJobAdmissionService:
             job_id=job.id,
             rate_per_hour=int(job.billing_rate_per_hour or 0),
             max_runtime_seconds=int(job.max_runtime_seconds or 0),
-            proof_of_start=execution_evidence.disposition == ExecutionDisposition.OBSERVED_START,
-            started_at=execution_evidence.started_at,
-            finished_at=execution_evidence.finished_at,
+            execution_evidence=execution_evidence,
             description=f"Batch job usage: '{job.name}'",
             meta={
                 "job_id": str(job.id),

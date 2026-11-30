@@ -25,6 +25,7 @@ from app.models.environment_template import EnvironmentTemplate
 from app.models.server_plan import ServerPlan
 from app.models.user import User
 from app.models.volume import Volume
+from app.services.batch_job_evidence import ExecutionDisposition, JobExecutionEvidence
 from app.services.credit_hold_service import (
     HELD,
     RELEASED,
@@ -362,9 +363,9 @@ async def test_settle_batch_job_charges_one_credit_for_subsecond_run(db_session,
         job_id=job.id,
         rate_per_hour=36,
         max_runtime_seconds=1800,
-        proof_of_start=True,
-        started_at=started,
-        finished_at=finished,
+        execution_evidence=JobExecutionEvidence(
+            ExecutionDisposition.OBSERVED_START, started, finished
+        ),
         description="Subsecond run",
         meta={"authorized_credits": 18},
     )
@@ -415,9 +416,9 @@ async def test_settle_batch_job_uses_exact_fractional_duration(
         job_id=job.id,
         rate_per_hour=36,
         max_runtime_seconds=1800,
-        proof_of_start=True,
-        started_at=started,
-        finished_at=started + elapsed,
+        execution_evidence=JobExecutionEvidence(
+            ExecutionDisposition.OBSERVED_START, started, started + elapsed
+        ),
         description="Fractional run",
         meta={"authorized_credits": 18},
     )
@@ -440,9 +441,7 @@ async def test_settle_batch_job_prestart_outcome_refunds_zero_charge(db_session,
         job_id=job.id,
         rate_per_hour=36,
         max_runtime_seconds=1800,
-        proof_of_start=False,
-        started_at=None,
-        finished_at=utc_now(),
+        execution_evidence=JobExecutionEvidence(ExecutionDisposition.PROVED_UNSTARTED),
         description="Never started",
         meta={},
     )
@@ -471,9 +470,9 @@ async def test_settle_batch_job_replay_after_terminal_settlement_is_idempotent(
         job_id=job.id,
         rate_per_hour=36,
         max_runtime_seconds=1800,
-        proof_of_start=True,
-        started_at=started,
-        finished_at=started + timedelta(milliseconds=500),
+        execution_evidence=JobExecutionEvidence(
+            ExecutionDisposition.OBSERVED_START, started, started + timedelta(milliseconds=500)
+        ),
         description="First settlement",
         meta={},
     )
@@ -482,9 +481,9 @@ async def test_settle_batch_job_replay_after_terminal_settlement_is_idempotent(
         job_id=job.id,
         rate_per_hour=36,
         max_runtime_seconds=1800,
-        proof_of_start=True,
-        started_at=started,
-        finished_at=started + timedelta(days=2),
+        execution_evidence=JobExecutionEvidence(
+            ExecutionDisposition.OBSERVED_START, started, started + timedelta(days=2)
+        ),
         description="Replay",
         meta={},
     )
@@ -512,9 +511,16 @@ async def test_settle_batch_job_preserves_hold_when_evidence_is_untrustworthy(
             job_id=job.id,
             rate_per_hour=36,
             max_runtime_seconds=1800,
-            proof_of_start=True,
-            started_at=None,
-            finished_at=now,
+            execution_evidence=JobExecutionEvidence(ExecutionDisposition.UNKNOWN),
+            description="Start could not be observed",
+        )
+    with pytest.raises(CreditHoldError, match="settlement_evidence_untrusted"):
+        await CreditHoldService.settle_batch_job(
+            db_session,
+            job_id=job.id,
+            rate_per_hour=36,
+            max_runtime_seconds=1800,
+            execution_evidence=JobExecutionEvidence(ExecutionDisposition.OBSERVED_START, None, now),
             description="Lost start evidence",
             meta={},
         )
@@ -524,9 +530,9 @@ async def test_settle_batch_job_preserves_hold_when_evidence_is_untrustworthy(
             job_id=job.id,
             rate_per_hour=36,
             max_runtime_seconds=1800,
-            proof_of_start=True,
-            started_at=now,
-            finished_at=now - timedelta(seconds=1),
+            execution_evidence=JobExecutionEvidence(
+                ExecutionDisposition.OBSERVED_START, now, now - timedelta(seconds=1)
+            ),
             description="Conflicting timestamps",
             meta={},
         )
@@ -556,9 +562,9 @@ async def test_settle_batch_job_clamps_reconciliation_lag_to_max_runtime(db_sess
         job_id=job.id,
         rate_per_hour=36,
         max_runtime_seconds=1800,
-        proof_of_start=True,
-        started_at=started,
-        finished_at=utc_now(),
+        execution_evidence=JobExecutionEvidence(
+            ExecutionDisposition.OBSERVED_START, started, utc_now()
+        ),
         description="Late reconciliation",
         meta={},
     )
@@ -597,9 +603,9 @@ async def test_settlement_cannot_consume_another_jobs_held_credits(db_session, t
         job_id=first_job.id,
         rate_per_hour=10,
         max_runtime_seconds=3600,
-        proof_of_start=True,
-        started_at=utc_now() - timedelta(hours=1),
-        finished_at=utc_now(),
+        execution_evidence=JobExecutionEvidence(
+            ExecutionDisposition.OBSERVED_START, utc_now() - timedelta(hours=1), utc_now()
+        ),
         description="First job",
         meta={},
     )
