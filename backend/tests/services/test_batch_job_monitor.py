@@ -765,6 +765,7 @@ async def test_observe_reports_missing_inactive_and_unobservable_rows(
 async def test_monitor_daemon_unavailable_escalates_to_recovery(committed_admitted_job):
     fixture = committed_admitted_job
     driver = fixture.driver
+    await set_job(fixture.job_id, heartbeat_at=utc_now() - timedelta(hours=1))
 
     async def unavailable(*args, **kwargs):
         raise RuntimeError("daemon unavailable")

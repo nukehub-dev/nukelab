@@ -383,7 +383,8 @@ async def test_reconcile_response_and_audit_never_disclose_payloads(
     job.reason_code = "runtime_unverifiable"
     job.reservation_active = True
     job.heartbeat_at = now - timedelta(seconds=settings.batch_jobs_heartbeat_stale_seconds + 5)
-    job.create_requested_at = now - timedelta(minutes=5)
+    job.prepare_requested_at = now - timedelta(minutes=5)
+    job.prepared_at = now - timedelta(minutes=4)
     job.volume_operation_id = job.id
     guard = VolumeOperation(
         operation_id=job.id,
