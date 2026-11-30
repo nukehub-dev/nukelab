@@ -102,6 +102,8 @@ class BatchJob(Base):
     # Queue and execution checkpoints. Naive UTC.
     queue_expires_at = Column(DateTime, nullable=True)
     reserved_at = Column(DateTime, nullable=True)
+    prepare_requested_at = Column(DateTime, nullable=True)
+    prepared_at = Column(DateTime, nullable=True)
     create_requested_at = Column(DateTime, nullable=True)
     start_requested_at = Column(DateTime, nullable=True)
     start_observed_at = Column(DateTime, nullable=True)

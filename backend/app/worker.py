@@ -41,7 +41,16 @@ _JOURNAL_RELATIONS: dict[str, frozenset[str]] = {
     "server_launch_operations": frozenset({"executor_id", "heartbeat_at"}),
     "volume_backups": frozenset({"executor_id", "heartbeat_at"}),
     "volume_restores": frozenset({"executor_id", "heartbeat_at"}),
-    "batch_jobs": frozenset({"executor_id", "heartbeat_at", "state", "fencing_token"}),
+    "batch_jobs": frozenset(
+        {
+            "executor_id",
+            "heartbeat_at",
+            "state",
+            "fencing_token",
+            "prepare_requested_at",
+            "prepared_at",
+        }
+    ),
 }
 
 _journal_schema_state: bool | None = None

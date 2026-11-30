@@ -40,6 +40,8 @@ def test_batch_tasks_and_beat_entries_are_registered():
         "heartbeat_at",
         "state",
         "fencing_token",
+        "prepare_requested_at",
+        "prepared_at",
     }
 
 

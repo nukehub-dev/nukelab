@@ -21,7 +21,7 @@ from app.db.base import Base
 PREVIOUS_REVISION = "34ce1a62ffe8"
 BATCH_REVISION = "b7d4e1c9a2f5"
 ADMISSION_REVISION = "e2c7a9f4d6b1"
-HEAD_REVISION = "a3b8c1d4e5f6"
+HEAD_REVISION = "d42cf30ea917"
 NEW_TABLES = {
     "environment_revisions",
     "server_launch_records",
