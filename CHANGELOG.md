@@ -16,202 +16,41 @@ section.
 
 ### Added
 
-- Owner single-run batch jobs (pilot): submit one noninteractive command against
-  an eligible CPU plan and an owned private volume, with queued, running,
-  cancellation, recovery, result, and bounded-log views at `/jobs` and
-  `/jobs/{id}`. Zero-cost plans are always available; paid plans are gated.
-  Submissions are opt-in and JWT-only.
-- A durable batch-job journal (`batch_jobs`, `batch_job_logs`) with idempotent
-  submission, fenced admission, shared CPU/memory/disk accounting, owner/fleet
-  caps, and an exclusive `job_writer` volume guard. Job history, retained logs,
-  and cancellation remain available while submission is disabled.
-- Plan-level server/job availability: admins can mark a CPU plan for batch jobs,
-  keep it server-only, or make it job-only in Admin → Plans. Server launch
-  rejects job-only plans, and the Jobs form only offers plans explicitly marked
-  for jobs. The shared hourly cost still determines free versus paid jobs.
-- A faster batch-job form: searchable environment, plan, and private-volume
-  pickers; a link to `/volumes` with list refresh for creating a work volume;
-  second/minute/hour runtime units with a one-minute minimum; and all active
-  CPU plans listed with paid plans disabled and explained while paid jobs are
-  off. Long select labels now wrap instead of creating horizontal scroll.
-- A hardened headless execution profile: approved immutable image identity,
-  owned `/work` preparation before the non-root job, literal argv with no shell
-  parsing, no network, read-only rootfs, dropped capabilities, UID 65532, bounded
-  runtime and logs, and create/start checkpoints with bounded monitor, cleanup
-  retry, and recovery inspection.
-- Guided first launch on the dashboard and deploy dialog: eligible current
-  catalog defaults are preselected, stale saved plan/environment defaults are
-  surfaced instead of submitted, and catalog failures no longer look like a
-  missing catalog.
-- Sanitized cross-owner batch-job visibility at `/admin/jobs` with state,
-  reason, owner/environment/plan/volume labels, reservation and volume-guard
-  flags, heartbeat age, and log/cleanup state. Jobs-specific `jobs:read_all`,
-  `jobs:write_all`, and `jobs:access_others` grants mirror the server
-  cross-owner model; legacy Operations grants remain a compatibility fallback.
-  Operators with manage authority get a reason-audited safe cancel for
-  queued/starting/running rows and a proof-only reconcile action for
-  `recovery_required` rows. Cancel releases a queued job's full hold but never
-  force-releases a started job's reservation, volume guard, or hold; ambiguous
-  reconcile evidence returns 409 and releases nothing.
-- Bounded physical purge of expired batch-job log payloads and one deduplicated
-  owner completion notification per terminal result. Purge preserves the
-  terminal result and metadata; notification failure never changes the result or
-  releases protection.
-- A read-only storage-enforcement capability probe. Capabilities report whether
-  the configured volume storage path has kernel-enforced XFS project quotas, and
-  `BATCH_JOBS_REQUIRE_STORAGE_ENFORCEMENT=true` fails submission/admission closed
-  instead of advertising an unenforced writable limit.
-- An explicit `@jobs-runtime` real-stack browser gate, a disposable fixture
-  seeder, and an opt-in worker/broker interruption drill workflow.
-- A checkpoint-selectable batch-job interruption drill: reserved, prepared,
-  created-before-start, start-requested, post-execution and pre-admission broker
-  loss scenarios, plus a paid interruption settlement check. The drill writes
-  one JSON evidence file per scenario when an evidence directory is configured,
-  keeps the default running scenario unchanged, and uses the production
-  admission lock only as a disposable checkpoint gate without adding a
-  production pause hook.
-- Paid batch jobs (gated): with `BATCH_JOBS_ALLOW_PAID_PLANS=true`, an eligible
-  nonzero-cost plan freezes its hourly rate, creates one spendable-credit hold
-  for the maximum runtime, and settles actual runtime at terminal proof. Unused
-  authorization is refunded; a 1-NUKE minimum applies only after the job starts.
-  Queued cancel/expiry and pre-start failures release the full hold.
-- `credit_holds` with one authorization per paid job, `batch_job_usage` ledger
-  entries, and owner-facing hold/charged/refunded state. Batch job usage is
-  labeled in owner and admin credit history.
-- `./nukelabctl doctor --post-upgrade` verifies a running deployment read-only:
-  service containers, public API health and release version, image identity,
-  Alembic head compatibility, Celery worker/Beat presence, unresolved recovery
-  rows, and optional batch-job tables.
-- Batch-job recovery metrics for queued, active, recovery-required, and
-  cleanup-pending rows.
+- Single-run batch jobs for approved environments, CPU plans, and private work
+  volumes. Owners can submit and cancel jobs, follow their status, and read
+  retained results and logs from Jobs.
+- Opt-in paid batch plans reserve the maximum cost at submission, charge for
+  verified runtime, and release the unused authorization.
+- Admin Jobs gives authorized operators a cross-owner view and reason-audited
+  cancellation and reconciliation.
+- Plans can be configured for servers, batch jobs, or both. The deploy dialog
+  and dashboard preselect current catalog defaults for guided first launch.
+- Batch job completion notifications, bounded log retention, and recovery
+  metrics.
+- `./nukelabctl doctor --post-upgrade` checks deployment health, image and schema
+  compatibility, workers, and unresolved recovery rows.
 
 ### Fixed
 
-- Batch recovery keeps protections for unresolved daemon requests, recovers an
-  exact orphan preparation helper, and requires explicit execution evidence for
-  paid settlement. Routine running-job polling uses one Docker inspect.
-- XFS quota ownership survives concurrent allocations and prevents another
-  volume's project limit from being overwritten or removed. Required batch
-  admission checks the exact daemon volume outside its database transaction.
-- Stopped-server plan moves recheck eligibility before assignment and preserve
-  the original configuration if the move fails or is interrupted.
-- Terminal release now requires fresh, exact runtime proof (fence, container
-  identity, create/start checkpoints, executor claim, helper absence, and
-  observation age). A stale job heartbeat or ambiguous daemon evidence no
-  longer releases the reservation, volume guard, or paid hold; it stays in
-  `recovery_required`.
-- Cancelling or failing a job whose container was created but never started now
-  removes that exact fenced object and proves absence before settling. A
-  deletion conflict or unresolved create claim retains recovery instead of
-  blocking cancellation forever.
-- Deadline expiry now requires the daemon's finish timestamp plus an applied
-  stop, so a natural early exit with code 124/137 is classified as a nonzero
-  result rather than a timeout. OOM still takes precedence.
-- Paid settlement charges at least one credit once a start is proved, uses
-  exact fractional runtime, clamps to the frozen maximum, and refunds the
-  unused authorization. Missing or reverse-ordered timestamps preserve the hold
-  instead of coercing the charge to zero.
-- Concurrent batch submissions and plan availability changes serialize on the
-  shared admission lock, preventing over-admission of queue slots and races
-  with the last-usable/server-in-use plan guards.
-- Admission proves the exact selected volume's XFS project quota before the
-  lock and revalidates it under the lock; capacity overflow fails
-  `quota_exceeded` and required-but-unproven enforcement stays queued.
-- Recovery scans use a persistent cursor so unresolved rows no longer starve
-  later pages, and admin reconciliation audits an attempt before mutation plus
-  the truthful applied/no-change outcome afterward.
-- Absolute admin balance edits are locked, ledger-backed, direction-gated, and
-  aware of active holds.
-- A hard-killed worker that never started its job no longer leaves a permanent
-  `recovery_required` row: the recovery scan resolves worker-container absence,
-  restart, or replacement and settles a pre-start cancellation or aged create
-  claim at zero usage. A job with an observed start remains proof-only.
-
-### Changed
-
-- Batch dispatch, execution, monitoring, recovery, and expired-log purge run
-  from `celery-worker`/Beat with configurable bounded intervals. Active batch
-  reservations participate in the existing resource-pool and quota accounting.
-- Volume mutation, backup/restore, mount intent, and deletion now share the
-  `job_writer` exclusive guard, so a job's `/work` volume cannot change while
-  the runtime outcome is unresolved.
-- The admin Jobs table keeps long owner/environment labels inside their columns
-  instead of overlapping protection evidence, with a browser layout regression.
-- Interactive launch, restart/resume, periodic server billing, and reconciliation
-  now use spendable balance (total balance minus active batch-job holds), so
-  interactive usage cannot consume credits reserved by a queued or running paid
-  job.
+- Interrupted batch operations retain reservations, volume guards, and paid
+  holds until resolved. Recovery can remove an identified preparation helper
+  or never-started container when the daemon evidence supports release.
+- XFS quota ownership keeps project IDs and hard limits independent across
+  volumes. Required batch admission verifies the exact Docker volume and its
+  kernel-enforced cap.
+- Stopped-server plan changes recheck eligibility before committing and
+  preserve the original configuration if interrupted or rejected.
 
 ### Security
 
-- Owner job routes require JWT and `jobs:read_own`/`jobs:write_own`; foreign job
-  IDs return 404. Admin job rows require a JWT session plus `ADMIN_ACCESS` and a
-  cross-owner job read grant (`jobs:read_all` or `jobs:access_others`; legacy
-  `operations:read_all` remains a fallback), and never expose argv, logs,
-  environment values, image references, volume paths, runtime identity, or
-  fencing tokens. Safe cancel and proof-only reconcile require `jobs:write_all`
-  (or legacy `operations:manage_all`), a bounded reason, and a successful audit
-  write; cancel never force-releases a started job's protection and reconcile
-  has no force or manual-release path.
-- Batch containers run without network access, ports, capabilities, rootfs
-  writes, restart policy, or platform credentials. Argument count/bytes, runtime,
-  pids, memory, tmpfs, and log output are bounded; terminal release requires
-  termination proof.
-- Paid submission creates one hold under the admission and user locks, rejects
-  insufficient spendable balance with 402 and no rows, and is idempotent. Foreign
-  owners cannot read or release another owner's hold. Terminal settlement writes
-  at most one `batch_job_usage` transaction; `recovery_required` retains the hold
-  until proof-backed reconciliation. Settlement never changes or rolls back a
-  terminal result.
+- Batch workloads use approved immutable images, bounded resources, a
+  read-only root filesystem, and no network. The work volume is reserved for
+  the job until runtime termination is proved.
+- Job access is owner-scoped by default. Cross-owner operations require
+  explicit permissions, and interactive credit charges respect active holds.
 
-### Deferred
-
-- Batch submission remains disabled by default for the pilot, and paid plans
-  remain off until `BATCH_JOBS_ALLOW_PAID_PLANS=true` is explicitly set. Paid
-  access follows plan visibility; restrict the paid plan to the intended role or
-  cohort.
-- Mixed job/server scale measurements on target storage and staging pinned
-  upgrade, rollback, off-host restore, and registry `preload_only` rehearsals
-  remain. The XFS over-cap quota proof, real-stack CI browser jobs, and the
-  expanded interruption-drill checkpoint set, including paid settlement,
-  passed for the 2.4.0 candidate.
-- The real-stack zero-cost and paid jobs, worker/broker interruption drills, and
-  last-slot/volume race suites passed locally on a disposable Docker stack. A
-  real XFS project-quota volume rejected an over-cap write at its 64 MiB hard
-  limit while an under-cap control write succeeded.
-- Scoped workload secrets remain deferred, so batch jobs stay secrets-disabled.
-  Paid access is a gated pilot, not a general release default.
-
-### Verification
-
-- Backend full suite passed on hosted GitHub Actions: **5,580 passed, 7 skipped,
-  0 failed, 95.31% coverage**. The canonical local run passed 5,580 with 7
-  skipped and 95.24% coverage; `lint all` and `selftest` passed.
-- Hosted `Test Backend`, `CI Gate`, frontend unit, mocked-browser,
-  general/jobs/workspace browser, volume-helper, security, docs, and link checks
-  passed for the 2.4.0 candidate.
-- Frontend unit tests (258), lint, format check, type check, and production build
-  passed.
-- Targeted mocked browser suites passed: jobs UI 18, guided first launch 11,
-  admin jobs UI 16, and the existing queue/admin-setup regressions 10.
-- A real API→PostgreSQL/Redis/Celery/Docker `@jobs-runtime` scenario passed on a
-  rebuilt disposable stack: capacity queueing, one hardened runtime (UID 65532,
-  read-only rootfs, `CapDrop=ALL`, no network, no ports, no restart), output and
-  bounded logs, nonzero exit, cancellation, owner isolation, and cleanup.
-- Worker-death and Redis-broker-loss interruption drills passed with one job row,
-  one create, one start, one terminal result, one released guard, zero negative
-  credit transactions, and cleanup complete. The hosted checkpoint drill also
-  passed reserved, prepared, created-before-start, start-requested,
-  post-execution, pre-admission broker loss, and paid running; pre-start cases
-  recorded zero starts and either a zero-usage terminal result or retained
-  `recovery_required` protection.
-- A real paid job passed on the same stack: a 2-NUKE hold was visible while
-  queued/running, actual runtime settled at 1 NUKE, the unused 1 NUKE was
-  refunded, and exactly one `batch_job_usage` ledger entry was written.
-- Storage capability and last-slot/volume race suites passed; the host storage
-  root is not kernel-enforced, so the over-cap write remains a target-storage
-  gate. Shell lint, `docker compose config -q`, and `./nukelabctl selftest`
-  passed.
+Batch submission and paid plans default to disabled. See the
+[batch job rollout and drain guide](docs/operations/OPERATIONS.md#115-batch-job-rollout-and-drain).
 
 ## [2.3.0] - 2026-11-22
 

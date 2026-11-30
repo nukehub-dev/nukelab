@@ -55,6 +55,7 @@ import { uniqueName } from './helpers/runtime'
 
 const JOBS_RUNTIME_ENABLED = ['1', 'true'].includes(process.env.E2E_JOBS_RUNTIME ?? '')
 const CAPACITY_ENABLED = ['1', 'true'].includes(process.env.E2E_JOBS_CAPACITY ?? '')
+const PAID_REQUIRED = ['1', 'true'].includes(process.env.E2E_JOBS_REQUIRE_PAID ?? '')
 const EXTERNAL_SERVER = ['1', 'true'].includes(process.env.E2E_EXTERNAL_SERVER ?? '')
 const MAIN_TIMEOUT_MS = 20 * 60_000
 const CLEANUP_TIMEOUT_MS = 5 * 60_000
@@ -166,8 +167,8 @@ test.describe('@jobs-runtime batch job', () => {
     try {
       const paidPlan = await getPlanBySlug(request, state.adminToken, JOBS_PAID_PLAN_SLUG)
       state.paidPlanId = paidPlan.id
-    } catch {
-      state.paidPlanId = undefined
+    } catch (error) {
+      if (PAID_REQUIRED) throw error
     }
 
     const environment = await findSeededEnvironment(
@@ -669,7 +670,7 @@ test.describe('@jobs-runtime batch job', () => {
     request,
   }) => {
     test.setTimeout(MAIN_TIMEOUT_MS)
-    test.skip(!state.paidPlanId, 'Paid batch plan was not seeded for this stack.')
+    test.skip(!PAID_REQUIRED && !state.paidPlanId, 'Paid batch plan was not seeded for this stack.')
     const paidPlanId = state.paidPlanId
     const revisionId = state.revisionId
     const volumeId = state.volumeId
@@ -678,7 +679,11 @@ test.describe('@jobs-runtime batch job', () => {
     }
     const token = state.adminToken
     const capabilities = await getJobCapabilities(request, token)
-    test.skip(capabilities.billing_mode !== 'paid', 'Paid batch billing is disabled.')
+    test.skip(
+      !PAID_REQUIRED && capabilities.billing_mode !== 'paid',
+      'Paid batch billing is disabled.'
+    )
+    expect(capabilities.billing_mode).toBe('paid')
 
     const creditsBefore = await apiCall<CreditsResponse>(request, 'GET', '/api/credits/', token)
     expectStatus(creditsBefore, 200, 'read credits before paid job')

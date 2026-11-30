@@ -18,6 +18,8 @@ from tests.db.test_launch_workflow_migration import migration_database as migrat
 PREVIOUS_REVISION = "a4c9e2f7b1d3"
 BATCH_REVISION = "b7d4e1c9a2f5"
 ADMISSION_REVISION = "e2c7a9f4d6b1"
+BEFORE_PLAN_AVAILABILITY = "f1a2b3c4d5e6"
+PLAN_AVAILABILITY = "a3b8c1d4e5f6"
 HEAD_REVISION = "d42cf30ea917"
 
 REQUIRED_JOB_COLUMNS = {
@@ -252,15 +254,55 @@ async def seed_rows(database):
         await connection.close()
 
 
+@pytest.mark.parametrize("flag_exists", [False, True])
+def test_plan_availability_migration_backfills_only_when_adding_flag(
+    migration_database, flag_exists
+):
+    config, database = migration_database
+    command.upgrade(config, BEFORE_PLAN_AVAILABILITY)
+
+    async def seed_plans():
+        connection = await connect(database)
+        try:
+            if flag_exists:
+                await connection.execute(
+                    "ALTER TABLE server_plans ADD COLUMN allow_batch_jobs boolean NOT NULL DEFAULT false"
+                )
+            await connection.executemany(
+                "INSERT INTO server_plans (id, name, slug, gpu_limit) VALUES ($1, $2, $2, $3)",
+                [(uuid.uuid4(), "migration-cpu", 0), (uuid.uuid4(), "migration-gpu", 1)],
+            )
+        finally:
+            await connection.close()
+
+    async def plan_flags():
+        connection = await connect(database)
+        try:
+            rows = await connection.fetch(
+                "SELECT slug, allow_servers, allow_batch_jobs FROM server_plans "
+                "WHERE slug IN ('migration-cpu', 'migration-gpu') ORDER BY slug"
+            )
+            return [tuple(row) for row in rows]
+        finally:
+            await connection.close()
+
+    asyncio.run(seed_plans())
+    command.upgrade(config, PLAN_AVAILABILITY)
+    assert asyncio.run(plan_flags()) == [
+        ("migration-cpu", True, not flag_exists),
+        ("migration-gpu", True, False),
+    ]
+
+
 def test_batch_job_migration_upgrade_downgrade_and_reupgrade(migration_database):
     config, database = migration_database
     script = ScriptDirectory.from_config(config)
     assert script.get_heads() == [HEAD_REVISION]
     assert script.get_revision(BATCH_REVISION).down_revision == PREVIOUS_REVISION
     assert script.get_revision(ADMISSION_REVISION).down_revision == BATCH_REVISION
-    assert script.get_revision(HEAD_REVISION).down_revision == "a3b8c1d4e5f6"
-    assert script.get_revision("a3b8c1d4e5f6").down_revision == "f1a2b3c4d5e6"
-    assert script.get_revision("f1a2b3c4d5e6").down_revision == ADMISSION_REVISION
+    assert script.get_revision(HEAD_REVISION).down_revision == PLAN_AVAILABILITY
+    assert script.get_revision(PLAN_AVAILABILITY).down_revision == BEFORE_PLAN_AVAILABILITY
+    assert script.get_revision(BEFORE_PLAN_AVAILABILITY).down_revision == ADMISSION_REVISION
 
     command.upgrade(config, "head")
     upgraded = asyncio.run(schema_state(database))
@@ -327,7 +369,7 @@ def test_batch_job_migration_upgrade_downgrade_and_reupgrade(migration_database)
     assert hold["transaction_id"] is None
     assert hold["settled_at"] is None
 
-    command.downgrade(config, "a3b8c1d4e5f6")
+    command.downgrade(config, PLAN_AVAILABILITY)
     before_checkpoints = asyncio.run(schema_state(database))
     assert {"prepare_requested_at", "prepared_at"}.isdisjoint(before_checkpoints["columns"])
     command.upgrade(config, "head")

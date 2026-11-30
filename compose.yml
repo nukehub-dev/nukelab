@@ -223,7 +223,7 @@ services:
             # Single-run batch jobs: the API owns submission capabilities and
             # the worker must read the same rollout/limit values at dispatch.
             - BATCH_JOBS_SUBMISSION_ENABLED=${BATCH_JOBS_SUBMISSION_ENABLED:-false}
-            - BATCH_JOBS_ALLOW_PAID_PLANS=${BATCH_JOBS_ALLOW_PAID_PLANS:-false}  # inert; paid jobs unsupported
+            - BATCH_JOBS_ALLOW_PAID_PLANS=${BATCH_JOBS_ALLOW_PAID_PLANS:-false}
             - BATCH_JOBS_ALLOWED_USER_IDS=${BATCH_JOBS_ALLOWED_USER_IDS:-}
             - BATCH_JOBS_MAX_ACTIVE_PER_OWNER=${BATCH_JOBS_MAX_ACTIVE_PER_OWNER:-1}
             - BATCH_JOBS_MAX_QUEUED_PER_OWNER=${BATCH_JOBS_MAX_QUEUED_PER_OWNER:-3}
@@ -508,7 +508,7 @@ services:
             # Single-run batch jobs: keep rollout/limit values identical to the
             # API container so background admission applies the same policy.
             - BATCH_JOBS_SUBMISSION_ENABLED=${BATCH_JOBS_SUBMISSION_ENABLED:-false}
-            - BATCH_JOBS_ALLOW_PAID_PLANS=${BATCH_JOBS_ALLOW_PAID_PLANS:-false}  # inert; paid jobs unsupported
+            - BATCH_JOBS_ALLOW_PAID_PLANS=${BATCH_JOBS_ALLOW_PAID_PLANS:-false}
             - BATCH_JOBS_ALLOWED_USER_IDS=${BATCH_JOBS_ALLOWED_USER_IDS:-}
             - BATCH_JOBS_MAX_ACTIVE_PER_OWNER=${BATCH_JOBS_MAX_ACTIVE_PER_OWNER:-1}
             - BATCH_JOBS_MAX_QUEUED_PER_OWNER=${BATCH_JOBS_MAX_QUEUED_PER_OWNER:-3}

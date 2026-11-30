@@ -89,9 +89,11 @@ remain owned by `.github/workflows/` and their respective domains.
 - The batch-job browser lane runs with `E2E_JOBS_RUNTIME=1` and, in CI,
   `E2E_JOBS_CAPACITY=1`; capacity occupation requires a dedicated stack whose
   `RESOURCE_POOL_CPU` matches the seeded filler plan. The CI lane also sets
-  `BATCH_JOBS_ALLOW_PAID_PLANS=true` so the seeded paid plan exercises the hold,
-  settlement, refund, and one-ledger-entry scenario. Keep it separate from the
-  `@workspace` lane and exclude `@jobs-runtime` from the general browser job.
+  `BATCH_JOBS_ALLOW_PAID_PLANS=true` and `E2E_JOBS_REQUIRE_PAID=1`. The paid
+  scenario must be collected and fail if the paid plan is missing or billing
+  is disabled. Local runs can omit `E2E_JOBS_REQUIRE_PAID` for a zero-cost-only
+  stack. Keep it separate from the `@workspace` lane and exclude `@jobs-runtime`
+  from the general browser job.
 
 ## Work Guidance
 

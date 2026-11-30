@@ -115,8 +115,9 @@ Admins create job plans in Admin → Plans with the **Batch jobs** availability
 checkbox. The same hourly cost applies to servers and jobs; a job-only plan
 unchecks **Servers** and is hidden from server deployment. The plan update guard
 refuses to disable server availability while servers still use that plan.
-Existing CPU plans are backfilled as job-enabled by migration `a3b8c1d4e5f6`;
-GPU plans and new API-created plans opt in explicitly.
+Migration `a3b8c1d4e5f6` backfills existing CPU plans when it adds the batch
+availability flag. Existing values are preserved when the flag is already
+present. New API-created plans require explicit opt-in.
 
 The owner dialog makes the frozen choices searchable. Environment revisions,
 CPU plans, and owned private volumes use a searchable picker; the volume picker
@@ -446,72 +447,15 @@ endpoint.
   `tests/container/test_batch_driver.py`. The security test mapping is in
   [PENETRATION-TEST-PLAN.md](../security/PENETRATION-TEST-PLAN.md#batch-job-controls).
 
-## Verification status
+## Verification
 
-Implemented and executed for the 2.4.0 batch-job change set (2026-11-29):
-
-- Hosted GitHub Actions for the 2.4.0 candidate (2026-11-29): `Test Backend`
-  (5,580 passed, 7 skipped, 0 failed; 95.31% coverage), `CI Gate`, frontend
-  unit, mocked-browser, general browser, jobs browser, workspace browser,
-  volume helper, security, and docs checks passed.
-- Frontend: 258 unit tests passed; lint/format/type-check/build passed.
-- Targeted mocked browser suites passed: `jobs-ui` (18),
-  `guided-first-launch` (11), `admin-jobs-ui` (16), and the existing
-  queue/admin-setup regressions (10).
-- Real API→PostgreSQL/Redis/Celery/Docker `@jobs-runtime` scenario passed on a
-  rebuilt disposable stack. Capacity queueing, exactly one hardened runtime
-  (UID 65532, read-only rootfs, `CapDrop=ALL`, no network, no ports, no restart),
-  `/work` output, bounded logs, nonzero exit, cancellation, owner isolation,
-  post-cleanup results, and zero-cost billing were verified.
-- Worker-death and Redis-broker-loss interruption drills passed: one job row,
-  one create/start event, one terminal result, one released guard, zero negative
-  credit transactions, and cleanup complete.
-- A real paid job passed on the same stack: a 2-NUKE authorization hold was
-  visible during execution, actual runtime settled at 1 NUKE, the unused 1 NUKE
-  was refunded, and exactly one `batch_job_usage` ledger entry was written.
-- Paid integration/concurrency/migration suites passed, including foreign-owner
-  isolation, insufficient spendable balance, queued cancel/expiry, pre-start
-  failure, terminal success/failure/timeout, `recovery_required` hold retention,
-  and partial-balance unpaid settlement.
-- Jobs-specific cross-owner authorization and safe-cancel coverage passed:
-  read-all/access-others/manage grants, queued immediate cancel and hold
-  release, running stop-request retention, recovery-only refusal, terminal
-  idempotency, audit-failure rollback, owner notification, and sanitized
-  response/audit payloads.
-- Plan availability coverage passed: job-only plans are hidden from server
-  deployment, server-only plans are hidden from jobs, server launch and job
-  admission reject mismatched plans, and migration `a3b8c1d4e5f6` backfills
-  existing CPU plans as job-enabled.
-- Last-slot CPU/memory/disk and volume writer/mount/backup/restore/share/delete
-  races passed, including retained `recovery_required` protection.
-- Storage capability, fail-closed submission/admission, and a real XFS
-  project-quota over-cap proof passed: a 64 MiB volume rejected a 128 MiB write
-  with `ENOSPC` (project used 64M / hard 64M), while an 8 MiB control write on
-  an identically provisioned 64 MiB volume succeeded (8M / 64M).
-- The hosted checkpoint-selectable interruption drill passed every scenario:
-  `running`, `reserved`, `prepared`, `created`, `start_requested`,
-  `post_execution`, `before_admission`, and the paid `running` variant. The
-  paid run settled 5 authorized credits, charged 1, refunded 4, wrote exactly
-  one `batch_job_usage` entry, and recorded no unexpected negative transaction.
-  Pre-start scenarios recorded zero starts and either a proof-backed zero-usage
-  result or retained `recovery_required`; `created` recorded one create and
-  zero starts; post-execution retained the natural successful result. A
-  follow-up hardening drill settled `reserved` and `created` at zero usage with
-  zero starts; `prepared` retained until its create claim aged past the settle
-  window, then became eligible for the recovery scan.
-- Local canonical gates from the same head: `./nukelabctl test all --coverage`
-  (5,580 passed, 7 skipped, 0 failed; 95.24% coverage), `./nukelabctl lint all`,
-  `./nukelabctl selftest`, and `docker compose config -q` passed.
-
-Carried gaps:
-
-- Mixed job/server load and scan timing on target storage have not been
-  measured. The over-cap XFS quota gate itself passed.
-- No staging pinned upgrade/rollback/off-host restore rehearsal, and no registry
-  `preload_only` staging proof.
-- Paid plans remain disabled by default and paid access still follows plan
-  visibility. Scoped workload secrets are deferred; the pilot stays
-  secrets-disabled.
+CI runs the backend coverage gate and the required real-stack browser suite
+for zero-cost and paid jobs. The hosted interruption drill exercises daemon
+checkpoints, continued operation after controller loss, and paid settlement.
+The opt-in XFS kernel test verifies independent limits on a disposable
+project-quota mount. See the [CI workflow](../../.github/workflows/ci.yml),
+[interruption drill](../../.github/workflows/jobs-drill.yml), and
+[roadmap](../plan/ROADMAP.md) for deployment readiness.
 
 ## Related documents
 

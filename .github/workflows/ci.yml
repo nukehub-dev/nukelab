@@ -696,6 +696,7 @@ jobs:
           npx playwright test --list --grep "@jobs-runtime" | tee /tmp/nukelab-jobs-list.txt
           grep -q "@jobs-runtime" /tmp/nukelab-jobs-list.txt
           grep -q "runs a zero-cost CPU job" /tmp/nukelab-jobs-list.txt
+          grep -q "holds paid credits, settles actual runtime, and writes one ledger entry" /tmp/nukelab-jobs-list.txt
 
       - name: Run batch job runtime scenario
         working-directory: ./frontend
@@ -705,6 +706,7 @@ jobs:
           E2E_RUNTIME_IMAGE: nukelab-e2e-runtime:a
           E2E_JOBS_RUNTIME: "1"
           E2E_JOBS_CAPACITY: "1"
+          E2E_JOBS_REQUIRE_PAID: "1"
           TEST_ADMIN_USERNAME: admin
           TEST_ADMIN_PASSWORD: admin123
           PLAYWRIGHT_HTML_OPEN: never

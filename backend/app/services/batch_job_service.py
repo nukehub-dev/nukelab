@@ -110,7 +110,7 @@ _REASON_MESSAGES = {
     "revision_unavailable": "The selected environment revision is unavailable.",
     "plan_unavailable": "The selected plan is unavailable.",
     "plan_changed": "The selected plan changed. Submit a new job.",
-    "paid_plan_unsupported": "Paid plans are not supported for batch jobs yet.",
+    "paid_plan_unsupported": "Paid batch jobs are disabled on this deployment.",
     "cohort_not_allowed": "This account is not in the batch job pilot cohort.",
     "permission_revoked": "This account is no longer permitted to run batch jobs.",
     "quota_exceeded": "The job exceeds the account resource quota.",

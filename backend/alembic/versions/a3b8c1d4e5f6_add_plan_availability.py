@@ -36,15 +36,13 @@ def upgrade() -> None:
     if PLAN_TABLE not in _tables():
         return
     existing = _columns(PLAN_TABLE)
-    added_jobs = False
     for column in COLUMNS:
         if column.name not in existing:
             op.add_column(PLAN_TABLE, column)
-            added_jobs = added_jobs or column.name == "allow_batch_jobs"
 
-    # Existing plans were all job-eligible before this flag. Preserve that
-    # behavior once; new plans created through the API default to opt-in.
-    if added_jobs or "allow_batch_jobs" in _columns(PLAN_TABLE):
+    # Backfill the legacy catalog only when introducing the flag. A schema
+    # with the column already present may contain explicit operator choices.
+    if "allow_batch_jobs" not in existing:
         op.execute(
             sa.text(
                 f"UPDATE {PLAN_TABLE} SET allow_batch_jobs = true "
