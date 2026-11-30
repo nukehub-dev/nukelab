@@ -1020,6 +1020,43 @@ async def test_volume_cap_change_between_probe_and_lock_invalidates_proof(
 
 
 @pytest.mark.asyncio
+async def test_failed_quota_writer_invalidates_preflight_even_when_db_cap_is_unchanged(
+    committed_race_world, monkeypatch
+):
+    volume_id = committed_race_world.volume_ids[0]
+    plan_limit_bytes = 2 * 1024**3
+    monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", True)
+    monkeypatch.setattr(settings, "xfs_quota_enabled", True)
+    monkeypatch.setattr(
+        xfs_quota_service,
+        "probe_volume_quota",
+        lambda name, *, expected_limit_bytes, **_kwargs: XfsVolumeQuotaProof(
+            True, "enforced", name, hard_limit_bytes=expected_limit_bytes
+        ),
+    )
+    async with AsyncSession(test_engine) as reader:
+        current = await reader.get(Volume, volume_id)
+        snapshot = StorageCapabilityService.selected_volume_input(current)
+        proof = StorageCapabilityService.probe_selected_volume(
+            snapshot, plan_limit_bytes=plan_limit_bytes
+        )
+        assert proof.ready
+        assert proof.matches(current, plan_limit_bytes=plan_limit_bytes)
+
+    async with AsyncSession(test_engine) as writer:
+        with pytest.raises(RuntimeError, match="simulated commit failure"):
+            async with volume_writer(writer, volume_id, changes_quota=True):
+                # Treat the guarded operation as a native cap change followed by
+                # a database rollback that leaves the persisted cap unchanged.
+                raise RuntimeError("simulated commit failure")
+
+    async with AsyncSession(test_engine) as reader:
+        current = await reader.get(Volume, volume_id)
+        assert current.max_size_bytes == snapshot.max_size_bytes
+        assert not proof.matches(current, plan_limit_bytes=plan_limit_bytes)
+
+
+@pytest.mark.asyncio
 async def test_volume_usage_change_between_probe_and_lock_invalidates_proof(
     committed_race_world, monkeypatch
 ):

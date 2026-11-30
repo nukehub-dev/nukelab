@@ -43,6 +43,7 @@ logger = get_logger(__name__)
 _DEFAULT_STORAGE_PATH = "/var/lib/docker/volumes"
 VOLUME_ID_LABEL = "nukelab.volume.id"
 _PROJECT_ID_SPAN = 1_000_000
+_XFS_REPORT_BLOCK_BYTES = 1024
 _MAX_ALLOCATION_ATTEMPTS = 128
 _MAX_LEGACY_VOLUME_ENTRIES = 4096
 _PROJECT_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,254}")
@@ -583,7 +584,11 @@ class XfsQuotaService:
             if used is None or soft is None or hard is None:
                 return None
             # Without -h, xfs_quota reports block counters in KiB.
-            return used * 1024, soft * 1024, hard * 1024
+            return (
+                used * _XFS_REPORT_BLOCK_BYTES,
+                soft * _XFS_REPORT_BLOCK_BYTES,
+                hard * _XFS_REPORT_BLOCK_BYTES,
+            )
         return ()
 
     def _find_mountpoint(self, path: str) -> str:
@@ -667,6 +672,7 @@ class XfsQuotaService:
         if (
             isinstance(target, str)
             or bytes_limit < 0
+            or bytes_limit % _XFS_REPORT_BLOCK_BYTES
             or not self._xfs_quota_can_query(target.mount.mountpoint)
         ):
             return False

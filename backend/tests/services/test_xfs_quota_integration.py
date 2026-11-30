@@ -235,3 +235,11 @@ def test_mount_with_replaced_inode_refuses_stale_mutation(fixture):
     target.mkdir()
     assert not service.set_quota("fixture", 2 * _LIMIT, "fixture-id", volume)
     assert kernel.limits[10000] == _LIMIT
+
+
+def test_unrepresentable_cap_preserves_prior_quota(fixture):
+    service, kernel, path = fixture
+    volume = create(path, "fixture", "fixture-id")
+    set_and_prove(service, volume, "fixture-id")
+    assert not service.set_quota("fixture", _LIMIT + 1, "fixture-id", volume)
+    assert kernel.limits == {10000: _LIMIT}
