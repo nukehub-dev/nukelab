@@ -385,6 +385,16 @@ async def test_reconcile_response_and_audit_never_disclose_payloads(
     job.heartbeat_at = now - timedelta(seconds=settings.batch_jobs_heartbeat_stale_seconds + 5)
     job.prepare_requested_at = now - timedelta(minutes=5)
     job.prepared_at = now - timedelta(minutes=4)
+    job.create_requested_at = now - timedelta(minutes=3)
+    job.start_requested_at = now - timedelta(minutes=2)
+    fake_runtime.add_job_container(
+        job,
+        container_id=job.container_id,
+        status="exited",
+        started_at=job.start_requested_at,
+        finished_at=now - timedelta(minutes=1),
+        exit_code=3,
+    )
     job.volume_operation_id = job.id
     guard = VolumeOperation(
         operation_id=job.id,
@@ -419,7 +429,7 @@ async def test_reconcile_response_and_audit_never_disclose_payloads(
     response = await client.post(
         f"/api/admin/jobs/{job_id}/reconcile",
         headers=auth(admin_token),
-        json={"reason": "operator verified the absent recorded runtime"},
+        json={"reason": "operator verified the recorded runtime exit"},
     )
     assert response.status_code == 200
     data = response.json()
@@ -427,7 +437,7 @@ async def test_reconcile_response_and_audit_never_disclose_payloads(
     assert data["outcome"] == "applied"
     assert data["terminal_state"] == "failed"
     assert data["proof_source"] == "runtime_inspection"
-    assert data["reason_code"] == "runtime_absent"
+    assert data["reason_code"] == "nonzero_exit"
     assert data["job"]["state"] == "failed"
     assert data["job"]["reservation_active"] is False
     assert data["job"]["guard_active"] is False
