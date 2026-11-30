@@ -228,6 +228,9 @@ export function adminJobReasonPresentation(reasonCode: unknown): AdminJobPresent
   if (code === 'runtime_unverifiable') {
     return { tone: 'warning', label: 'Runtime unverifiable' }
   }
+  if (code === 'settlement_evidence_untrusted') {
+    return { tone: 'warning', label: 'Execution evidence required for settlement' }
+  }
   return { tone: 'info', label: humanizeCode(code) }
 }
 

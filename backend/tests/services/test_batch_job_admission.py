@@ -786,7 +786,6 @@ async def test_recovery_required_retains_counts_until_proven_release(db_session,
     assert await service.mark_recovery_required(
         fixture.job_id,
         fencing_token=admission.fencing_token,
-        executor_id=uuid.uuid4(),
         reason_code="runtime_unverifiable",
     )
     job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
@@ -1698,7 +1697,6 @@ async def test_mark_recovery_required_rejects_missing_and_stale_fences(db_sessio
         await service.mark_recovery_required(
             uuid.uuid4(),
             fencing_token=uuid.uuid4(),
-            executor_id=uuid.uuid4(),
         )
         is False
     )
@@ -1709,7 +1707,6 @@ async def test_mark_recovery_required_rejects_missing_and_stale_fences(db_sessio
         await service.mark_recovery_required(
             fixture.job_id,
             fencing_token=uuid.uuid4(),
-            executor_id=uuid.uuid4(),
         )
 
 

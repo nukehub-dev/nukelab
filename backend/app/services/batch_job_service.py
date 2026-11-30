@@ -126,6 +126,7 @@ _REASON_MESSAGES = {
     "request_cancelled": "Job cancelled.",
     "cancellation_requested": "Cancellation requested.",
     "runtime_unverifiable": "The runtime outcome could not be verified.",
+    "settlement_evidence_untrusted": "Credits remain held until execution can be verified.",
 }
 
 

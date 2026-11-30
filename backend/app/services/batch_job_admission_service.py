@@ -40,9 +40,11 @@ from app.models.volume import Volume
 from app.models.volume_operation import VolumeOperation
 from app.schemas.environment_manifest import ImageIdentity
 from app.services.admission_service import acquire_admission_lock
+from app.services.batch_job_evidence import ExecutionDisposition, JobExecutionEvidence
 from app.services.credit_hold_service import (
     HELD,
     RELEASED,
+    CreditHoldError,
     CreditHoldService,
 )
 from app.services.environment_revision_service import (
@@ -810,10 +812,9 @@ class BatchJobAdmissionService:
         job_id: uuid.UUID,
         *,
         fencing_token: uuid.UUID,
-        executor_id: uuid.UUID | None,
         reason_code: str = "runtime_unverifiable",
     ) -> bool:
-        """Retain capacity and the volume guard for an unresolved runtime outcome."""
+        """Retain protections without changing the executor claim or heartbeat."""
         await self._clean_session()
         async with self.db.begin():
             await acquire_admission_lock(self.db)
@@ -826,8 +827,6 @@ class BatchJobAdmissionService:
             job.state = "recovery_required"
             job.reason_code = reason_code
             job.state_changed_at = now
-            job.executor_id = executor_id or job.executor_id
-            job.heartbeat_at = now
             job.updated_at = now
             return True
 
@@ -928,21 +927,33 @@ class BatchJobAdmissionService:
         if log_expires_at is not None:
             job.log_expires_at = log_expires_at
 
-    async def _settle_billing(self, job: BatchJob, *, finished_at: datetime) -> None:
-        """Settle the hold from start proof and exact observed timestamps.
+    async def _settle_billing(
+        self, job: BatchJob, *, execution_evidence: JobExecutionEvidence | None
+    ) -> None:
+        """Settle from evidence supplied by the locked terminal transition.
 
         Untrusted timestamp evidence raises before any write. The caller's
         fenced transaction rolls back, leaving the reservation, guard and hold
         protected for recovery instead of coercing the charge to zero.
         """
+        if job.billing_mode != "paid" and job.billing_state != HELD:
+            job.charged_credits = 0
+            if job.billing_state != RELEASED:
+                job.billing_state = "none"
+            return
+        if execution_evidence is None or execution_evidence.disposition not in (
+            ExecutionDisposition.PROVED_UNSTARTED,
+            ExecutionDisposition.OBSERVED_START,
+        ):
+            raise CreditHoldError("settlement_evidence_untrusted")
         settlement = await CreditHoldService.settle_batch_job(
             self.db,
             job_id=job.id,
             rate_per_hour=int(job.billing_rate_per_hour or 0),
             max_runtime_seconds=int(job.max_runtime_seconds or 0),
-            proof_of_start=job.started_at is not None,
-            started_at=job.started_at,
-            finished_at=finished_at,
+            proof_of_start=execution_evidence.disposition == ExecutionDisposition.OBSERVED_START,
+            started_at=execution_evidence.started_at,
+            finished_at=execution_evidence.finished_at,
             description=f"Batch job usage: '{job.name}'",
             meta={
                 "job_id": str(job.id),
@@ -977,13 +988,15 @@ class BatchJobAdmissionService:
         log_size_bytes: int | None = None,
         log_expires_at: datetime | None = None,
         observed_runtime_identity: dict | None = None,
+        execution_evidence: JobExecutionEvidence | None = None,
     ) -> BatchJob | None:
-        """Apply one terminal result and release capacity/guard only with proof.
+        """Apply a terminal result for a reservation that never dispatched I/O.
 
         A caller without confirmed executor termination receives
         ``executor_unconfirmed`` and the reservation/guard remain untouched.
         The bounded log payload and observed runtime identity commit atomically
-        with the terminal state and guard release.
+        with the terminal state and guard release. Runtime-backed reservations
+        must present a journal-bound proof through the finalizer.
         """
         if state not in _TERMINAL_JOB_STATES or outcome_code not in _OUTCOME_STATES:
             raise JobAdmissionError("invalid_operation")
@@ -995,22 +1008,32 @@ class BatchJobAdmissionService:
                 return None
             if job.fencing_token != fencing_token:
                 raise JobAdmissionError("operation_conflict")
+            if job.state in _TERMINAL_JOB_STATES and not job.reservation_active:
+                return job
+            if not executor_terminated:
+                raise JobAdmissionError("executor_unconfirmed")
+            if any(
+                (
+                    job.container_id,
+                    job.prepare_requested_at,
+                    job.prepared_at,
+                    job.create_requested_at,
+                    job.start_requested_at,
+                    job.start_observed_at,
+                    job.started_at,
+                )
+            ):
+                raise JobAdmissionError("proof_required")
             if job.state in _TERMINAL_JOB_STATES:
-                if not job.reservation_active:
-                    return job
-                if not executor_terminated:
-                    raise JobAdmissionError("executor_unconfirmed")
                 job.updated_at = utc_now()
-                await self._settle_billing(job, finished_at=job.finished_at or job.updated_at)
+                await self._settle_billing(job, execution_evidence=execution_evidence)
                 await self._release_volume_guard(job, succeeded=job.outcome_code == "succeeded")
                 job.reservation_active = False
                 return job
             if job.state not in _RESERVED_JOB_STATES:
                 raise JobAdmissionError("job_not_active")
-            if not executor_terminated:
-                raise JobAdmissionError("executor_unconfirmed")
-
             now = utc_now()
+            await self._settle_billing(job, execution_evidence=execution_evidence)
             job.state = state
             job.outcome_code = outcome_code
             job.reason_code = reason_code
@@ -1025,7 +1048,6 @@ class BatchJobAdmissionService:
             job.state_changed_at = now
             job.reservation_active = False
             job.updated_at = now
-            await self._settle_billing(job, finished_at=job.finished_at)
             await self._release_volume_guard(job, succeeded=state == "succeeded")
             await self._write_terminal_log(
                 job,
