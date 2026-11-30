@@ -656,7 +656,6 @@ async def test_duplicate_start_claims_preparation_before_runtime_io(
     driver = fixture.driver
     executor_id = uuid.uuid4()
     monkeypatch.setattr("app.services.batch_job_runtime.current_executor_id", lambda: executor_id)
-    monkeypatch.setattr("app.services.batch_job_monitor.current_executor_id", lambda: executor_id)
 
     entered = asyncio.Event()
     release = asyncio.Event()
