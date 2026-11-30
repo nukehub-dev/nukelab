@@ -1161,12 +1161,26 @@ async def test_admission_starting_then_cancel_sets_cancelling_and_keeps_guard(
 async def test_job_heartbeat_refreshes_starting_and_stops_on_recovery(committed_job_fixture):
     fixture = committed_job_fixture
     session_factory = async_sessionmaker(test_engine, expire_on_commit=False)
+    executor_id = uuid.uuid4()
     async with AsyncSession(test_engine) as db:
         admission = await BatchJobAdmissionService(db, admission_driver()).admit(
-            fixture.job_id, executor_id=uuid.uuid4()
+            fixture.job_id, executor_id=executor_id
         )
     assert isinstance(admission, JobAdmission)
-    executor_id = uuid.uuid4()
+
+    previous = await _load_job(fixture.job_id)
+    async with operation_heartbeat(
+        session_factory,
+        kind="job",
+        operation_id=fixture.job_id,
+        fencing_token=admission.fencing_token,
+        executor_id=uuid.uuid4(),
+        interval=0.05,
+    ):
+        await asyncio.sleep(0.15)
+        unchanged = await _load_job(fixture.job_id)
+        assert unchanged.executor_id == executor_id
+        assert unchanged.heartbeat_at == previous.heartbeat_at
 
     async with operation_heartbeat(
         session_factory,
@@ -1397,17 +1411,25 @@ async def test_admission_after_cancellation_returns_none_without_a_guard(
 @pytest.mark.asyncio
 async def test_storage_probe_failure_defers_the_queued_job(db_session, test_user, monkeypatch):
     fixture = await _make_job(db_session, test_user)
+    observed = []
 
     @staticmethod
-    def broken_probe(_volume, _plan):
+    async def broken_probe(volume, *, plan_limit_bytes, driver):
+        observed.append((db_session.in_transaction(), volume.id, plan_limit_bytes, driver))
         raise RuntimeError("xfs probe failed")
 
     monkeypatch.setattr(
-        "app.services.batch_job_admission_service.StorageCapabilityService.probe_selected_volume_for_plan",
+        "app.services.batch_job_admission_service.StorageCapabilityService.probe_selected_volume_async",
         broken_probe,
     )
     service = BatchJobAdmissionService(db_session, admission_driver())
     assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+    assert len(observed) == 1
+    in_transaction, volume_id, plan_limit, driver = observed[0]
+    assert in_transaction is False
+    assert volume_id == fixture.volume_id
+    assert plan_limit > 0
+    assert driver is service.driver
 
     job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
     assert job.state == "queued"
@@ -1427,11 +1449,11 @@ async def test_storage_deferral_after_cancellation_is_ignored(committed_job_fixt
     driver.resolve_image.side_effect = cancel_first
 
     @staticmethod
-    def broken_probe(_volume, _plan):
+    async def broken_probe(_volume, **_kwargs):
         raise RuntimeError("xfs probe failed")
 
     monkeypatch.setattr(
-        "app.services.batch_job_admission_service.StorageCapabilityService.probe_selected_volume_for_plan",
+        "app.services.batch_job_admission_service.StorageCapabilityService.probe_selected_volume_async",
         broken_probe,
     )
     async with AsyncSession(test_engine, expire_on_commit=False) as db:

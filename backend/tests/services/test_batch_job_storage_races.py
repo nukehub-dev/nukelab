@@ -20,6 +20,8 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.container.driver import ContainerDriverError
+from app.core.time_utils import utc_now
 from app.models.batch_job import BatchJob
 from app.models.environment_revision import EnvironmentRevision
 from app.models.environment_template import EnvironmentTemplate
@@ -38,6 +40,7 @@ from app.services.batch_job_admission_service import (
     JobAdmissionError,
 )
 from app.services.batch_job_finalizer import BatchJobFinalizer
+from app.services.batch_job_runtime import BatchJobRuntimeService, RuntimeEvidence
 from app.services.batch_job_service import BatchJobService, JobError
 from app.services.resource_pool_service import ResourcePoolService
 from app.services.server_launch_service import LaunchReservation, ServerLaunchService
@@ -929,6 +932,12 @@ async def test_finalize_replay_does_not_release_or_cleanup_twice(committed_race_
         async def delete_container(self, identifier, force=False):
             self.deleted.append((identifier, force))
 
+        async def get_container_info(self, identifier):
+            raise ContainerDriverError("missing", status=404)
+
+        async def list_containers(self, **kwargs):
+            return []
+
     driver = CleanupDriver()
     admission = await _admit(job_id)
     assert isinstance(admission, JobAdmission)
@@ -937,6 +946,16 @@ async def test_finalize_replay_does_not_release_or_cleanup_twice(committed_race_
         job.container_id = "race-container"
 
     async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        runtime = BatchJobRuntimeService(db, driver)
+        snapshot = await runtime.load(job_id)
+        evidence = RuntimeEvidence(
+            "present",
+            "race-container",
+            {"State": {"Status": "exited", "ExitCode": 0, "FinishedAt": utc_now().isoformat()}},
+            "absent",
+        )
+        proof = await runtime.build_release_proof(snapshot, kind="exited", evidence=evidence)
+        assert proof is not None
         first = await BatchJobFinalizer(db, driver).finalize(
             job_id,
             fencing_token=admission.fencing_token,
@@ -945,6 +964,7 @@ async def test_finalize_replay_does_not_release_or_cleanup_twice(committed_race_
             proof_class="observed",
             exit_code=0,
             executor_terminated=True,
+            proof=proof,
         )
     assert first.applied is True
     assert first.already_terminal is False
@@ -961,6 +981,7 @@ async def test_finalize_replay_does_not_release_or_cleanup_twice(committed_race_
             proof_class="observed",
             exit_code=1,
             executor_terminated=True,
+            proof=proof,
         )
         assert second.applied is False
         assert second.already_terminal is True

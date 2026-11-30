@@ -249,35 +249,33 @@ class BatchJobAdmissionService:
         the snapshot under the lock before taking the writer guard.
         """
         await self._clean_session()
-        job = await self.db.scalar(
-            select(BatchJob).where(BatchJob.id == job_id).execution_options(populate_existing=True)
-        )
-        if job is None or job.state != "queued":
-            await self.db.rollback()
-            return None
-        plan = await self.db.scalar(
-            select(ServerPlan)
-            .where(ServerPlan.id == job.plan_id)
-            .execution_options(populate_existing=True)
-        )
-        volume = await self.db.scalar(
-            select(Volume)
-            .where(Volume.id == job.volume_id)
-            .execution_options(populate_existing=True)
-        )
-        if plan is None:
-            await self.db.rollback()
-            raise _ProofFailure("plan_unavailable", _POLICY_PROOF)
-        if volume is None:
-            await self.db.rollback()
-            raise _ProofFailure("volume_unavailable", _POLICY_PROOF)
         try:
-            proof = StorageCapabilityService.probe_selected_volume_for_plan(volume, plan)
-        except (TypeError, ValueError) as exc:
+            result = await self.db.execute(
+                select(ServerPlan, Volume)
+                .select_from(BatchJob)
+                .outerjoin(ServerPlan, ServerPlan.id == BatchJob.plan_id)
+                .outerjoin(Volume, Volume.id == BatchJob.volume_id)
+                .where(BatchJob.id == job_id, BatchJob.state == "queued")
+                .execution_options(populate_existing=True)
+            )
+            row = result.one_or_none()
+            if row is None:
+                return None
+            plan, volume = row
+            if plan is None:
+                raise _ProofFailure("plan_unavailable", _POLICY_PROOF)
+            if volume is None:
+                raise _ProofFailure("volume_unavailable", _POLICY_PROOF)
+            try:
+                plan_limit = StorageCapabilityService.plan_storage_bytes(plan)
+            except (TypeError, ValueError) as exc:
+                raise _ProofFailure("plan_changed", _POLICY_PROOF) from exc
+            storage_input = StorageCapabilityService.selected_volume_input(volume)
+        finally:
             await self.db.rollback()
-            raise _ProofFailure("plan_changed", _POLICY_PROOF) from exc
-        await self.db.rollback()
-        return proof
+        return await StorageCapabilityService.probe_selected_volume_async(
+            storage_input, plan_limit_bytes=plan_limit, driver=self.driver
+        )
 
     async def _load_proof_input(self, job_id: uuid.UUID) -> _ProofInput | None:
         """Read the frozen submission snapshot and immutable revision metadata."""

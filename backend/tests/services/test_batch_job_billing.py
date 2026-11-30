@@ -16,6 +16,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.container.driver import ContainerDriverError
 from app.core.time_utils import utc_now
 from app.models.batch_job import BatchJob
 from app.models.credit_hold import CreditHold
@@ -34,6 +35,8 @@ from app.services.batch_job_admission_service import (
 )
 from app.services.batch_job_evidence import ExecutionDisposition, JobExecutionEvidence
 from app.services.batch_job_finalizer import BatchJobFinalizer
+from app.services.batch_job_monitor import BatchJobMonitorService
+from app.services.batch_job_runtime import BatchJobRuntimeService, RuntimeEvidence
 from app.services.batch_job_service import BatchJobService, JobError
 from app.services.credit_hold_service import (
     HELD,
@@ -551,25 +554,77 @@ async def test_recovery_required_retains_the_hold(db_session, test_user):
     admission = await admit(db_session, detail.id)
     assert isinstance(admission, JobAdmission)
 
-    driver = admission_driver()
-    result = await BatchJobFinalizer(db_session, driver).finalize(
-        detail.id,
-        fencing_token=admission.fencing_token,
-        state="succeeded",
-        outcome_code="succeeded",
-        executor_terminated=False,
-    )
-    assert result.executor_unconfirmed is True
-
     job = await db_session.get(BatchJob, detail.id, populate_existing=True)
-    assert job.state == "recovery_required"
+    job.container_id = "paid-runtime"
+    job.start_requested_at = utc_now()
+    job.heartbeat_at = utc_now() - timedelta(minutes=5)
+    await db_session.commit()
+    driver = admission_driver()
+    driver.get_container_info.side_effect = ContainerDriverError("missing", status=404)
+    driver.list_containers = AsyncMock(return_value=[])
+
+    result = await BatchJobMonitorService(db_session, driver).observe_job(detail.id)
+    assert result.action == "recovery_required"
+    job = await db_session.get(BatchJob, detail.id, populate_existing=True)
+    assert job.reason_code == "settlement_evidence_untrusted"
     assert job.billing_state == HELD
     assert job.charged_credits == 0
     assert job.reservation_active is True
     hold = await hold_for(db_session, detail.id)
     assert hold.state == HELD
+    assert hold.amount == 5
     assert await CreditHoldService.spendable_balance(db_session, user_id) == 95
+    assert await transaction_count(db_session, user_id) == 0
+    guard = await db_session.scalar(
+        select(VolumeOperation).where(VolumeOperation.operation_id == detail.id)
+    )
+    assert guard.state == "reserved"
+    assert guard.completed_at is None
     driver.delete_container.assert_not_awaited()
+
+    runtime = BatchJobRuntimeService(db_session, driver)
+    snapshot = await runtime.load(detail.id)
+    finished = utc_now()
+    started = finished - timedelta(milliseconds=100)
+    evidence = RuntimeEvidence(
+        "present",
+        snapshot.container_id,
+        {
+            "State": {
+                "Status": "exited",
+                "StartedAt": started.isoformat(),
+                "FinishedAt": finished.isoformat(),
+                "ExitCode": 0,
+            }
+        },
+        "absent",
+    )
+    proof = await runtime.build_release_proof(snapshot, kind="exited", evidence=evidence)
+    assert proof is not None
+    driver.delete_container.side_effect = None
+    finalizer = BatchJobFinalizer(db_session, driver)
+    for expected_applied in (True, False):
+        result = await finalizer.finalize(
+            detail.id,
+            fencing_token=admission.fencing_token,
+            state="succeeded",
+            outcome_code="succeeded",
+            started_at=started,
+            finished_at=finished,
+            exit_code=0,
+            proof=proof,
+        )
+        assert result.applied is expected_applied
+    settled = await hold_for(db_session, detail.id)
+    assert settled.state == SETTLED
+    assert settled.charged_credits == 1
+    assert await CreditHoldService.spendable_balance(db_session, user_id) == 99
+    assert await transaction_count(db_session, user_id) == 1
+    transaction = await db_session.scalar(
+        select(CreditTransaction).where(CreditTransaction.id == settled.transaction_id)
+    )
+    assert transaction.meta["refunded"] == 4
+    assert transaction.meta["observed_seconds"] == 0.1
 
 
 @pytest.mark.asyncio
