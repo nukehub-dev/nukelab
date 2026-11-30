@@ -982,14 +982,20 @@ class ServerLaunchService:
                     labels={
                         "nukelab.managed": "true",
                         "nukelab.user.id": str(reservation.owner_id),
+                        "nukelab.volume.id": mount["volume_id"],
                     },
                 )
-                if mount.get("max_size_bytes"):
-                    quota_set = xfs_quota_service.set_quota(
-                        mount["volume_name"], mount["max_size_bytes"]
+                if (
+                    settings.xfs_quota_enabled
+                    and mount.get("max_size_bytes")
+                    and not await xfs_quota_service.set_volume_quota(
+                        self.driver,
+                        uuid.UUID(mount["volume_id"]),
+                        mount["volume_name"],
+                        mount["max_size_bytes"],
                     )
-                    if settings.xfs_quota_enabled and not quota_set:
-                        raise LaunchError("volume_quota_unavailable", 503)
+                ):
+                    raise LaunchError("volume_quota_unavailable", 503)
         # Spawner receives only service-resolved volume names; no new DB/client loop.
         spawned = await self.spawner.spawn(
             user_id=str(reservation.owner_id),

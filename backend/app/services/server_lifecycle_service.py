@@ -59,6 +59,8 @@ COMPUTE_STATES = ("running", "starting", "stopping")
 
 async def discard_offline_update(db, driver, operation_id, token, *, executor_id, reason):
     """Discard verified staging and release only the offline edit's own intents."""
+    from app.services.xfs_quota_service import xfs_quota_service
+
     async with db.begin():
         operation = await db.get(ServerLaunchOperation, operation_id, populate_existing=True)
         if (
@@ -115,6 +117,10 @@ async def discard_offline_update(db, driver, operation_id, token, *, executor_id
                 return False
         except ContainerDriverError:
             return False
+
+    if settings.xfs_quota_enabled:
+        for volume_id, name in staged:
+            await xfs_quota_service.remove_volume_quota(name, uuid.UUID(volume_id))
 
     async with db.begin():
         await acquire_admission_lock(db)
@@ -824,11 +830,15 @@ class ServerLifecycleService(ServerLaunchService):
                         mount["volume_name"],
                         labels={"nukelab.managed": "true", "nukelab.volume.id": mount["volume_id"]},
                     )
-                    if mount.get("max_size_bytes") and (
-                        not xfs_quota_service.set_quota(
-                            mount["volume_name"], mount["max_size_bytes"]
+                    if (
+                        settings.xfs_quota_enabled
+                        and mount.get("max_size_bytes")
+                        and not await xfs_quota_service.set_volume_quota(
+                            self.driver,
+                            uuid.UUID(mount["volume_id"]),
+                            mount["volume_name"],
+                            mount["max_size_bytes"],
                         )
-                        and settings.xfs_quota_enabled
                     ):
                         raise LaunchError("volume_quota_unavailable", 503)
             if any(mount["staged_volume"] for mount in mounts):
