@@ -1,183 +1,237 @@
 # SPDX-FileCopyrightText: 2023-2026 NukeHub Developers
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Integration-style tests for XFS quota service using mocked subprocess.
+"""Project ownership tests with real file locking and a fake quota driver."""
 
-These tests simulate the full xfs_quota command flow without requiring
-an actual XFS filesystem. They verify that the service constructs the
-correct commands and handles all output formats.
-"""
-
-import os
-import tempfile
-from unittest import mock
+import multiprocessing
+import subprocess
+from pathlib import Path
 
 import pytest
 
+from app.config import settings
+from app.services import xfs_quota_service as xfs
+from app.services.xfs_quota_service import VOLUME_ID_LABEL, XfsQuotaService
 
-class TestXfsQuotaFullFlow:
-    """Simulate the complete set_quota → get_quota_usage → remove_quota cycle."""
+_LIMIT = 8 * 1024**2
 
-    @pytest.fixture
-    def service(self):
-        with mock.patch("app.services.xfs_quota_service.settings") as mock_settings:
-            mock_settings.xfs_quota_enabled = True
-            mock_settings.xfs_project_id_start = 10000
-            mock_settings.xfs_projects_file = "/tmp/test-projects"
-            mock_settings.volume_storage_path = "/tmp/test-volumes"
-            from app.services.xfs_quota_service import XfsQuotaService
 
-            svc = XfsQuotaService()
-            # Bypass the availability check
-            svc._xfs_checked = True
-            svc._xfs_available = True
-            yield svc
-            # Cleanup temp file
-            if os.path.exists(svc.projects_file):
-                os.unlink(svc.projects_file)
+class FakeQuotaKernel:
+    def __init__(self, service, monkeypatch):
+        self.projects = {}
+        self.limits = {}
+        self.fail = None
+        self.commands = []
+        monkeypatch.setattr(service, "_project_quota_state", self.read)
+        monkeypatch.setattr(service, "_read_project_identity", self.identity)
+        monkeypatch.setattr(service, "_run_xfs_quota", self.run)
 
-    def test_full_quota_lifecycle(self, service):
-        """Set, verify, and remove a quota — simulating xfs_quota responses."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            service.projects_file = os.path.join(tmpdir, "projects")
-            vol_path = os.path.join(tmpdir, "vol1", "_data")
-            os.makedirs(vol_path, exist_ok=True)
+    def identity(self, path):
+        return self.projects.get(path, (0, False))
 
-            # Mock _get_volume_path to return our test path
-            with mock.patch.object(service, "_get_volume_path", return_value=vol_path):
-                # Mock _find_mountpoint
-                with mock.patch.object(service, "_find_mountpoint", return_value=tmpdir):
-                    call_log = []
+    def read(self, project, _mount):
+        return (0, 0, self.limits[project]) if project in self.limits else ()
 
-                    def mock_run(cmd, **kwargs):
-                        """Simulate xfs_quota and xfs_io commands."""
-                        call_log.append(" ".join(cmd))
-                        m = mock.MagicMock()
-                        m.returncode = 0
-                        m.stderr = ""
+    def run(self, command, *, mountpoint, project_file=None):
+        self.commands.append(command)
+        if self.fail and command.startswith(self.fail):
+            return subprocess.CompletedProcess([], 1, "", "quota operation failed")
+        if command.startswith("project "):
+            number, path = Path(project_file).read_text().strip().split(":", 1)
+            self.projects[path] = (int(number), True)
+        else:
+            _action, _projects, limit, project = command.split()
+            self.limits[int(project)] = int(limit.removeprefix("bhard="))
+        return subprocess.CompletedProcess([], 0, "", "")
 
-                        if "xfs_io" in cmd:
-                            m.stdout = ""
-                        elif "project -s" in " ".join(cmd):
-                            m.stdout = "Setting up project... done"
-                        elif "limit -p" in " ".join(cmd) and "bhard=" in " ".join(cmd):
-                            m.stdout = ""
-                        elif "report -p" in " ".join(cmd):
-                            # Simulate xfs_quota -N output
-                            m.stdout = "#10000    1048576   5242880   5242880   00 [--------]"
-                        elif "limit -p bhard=0" in " ".join(cmd):
-                            m.stdout = ""
-                        else:
-                            m.stdout = ""
-                        return m
 
-                    with mock.patch("subprocess.run", side_effect=mock_run):
-                        # 1. Set quota
-                        result = service.set_quota("vol1", 5 * 1024**3)
-                        assert result is True
-                        assert any("project -s" in c for c in call_log)
-                        assert any("limit -p bhard=" in c for c in call_log)
-                        # Verify -D flag is passed for custom projects file
-                        assert any("-D" in c for c in call_log)
+@pytest.fixture
+def fixture(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "xfs_quota_enabled", True)
+    monkeypatch.setattr(settings, "volume_storage_path", str(tmp_path))
+    monkeypatch.setattr(settings, "xfs_projects_file", str(tmp_path / "projects"))
+    monkeypatch.setattr(settings, "xfs_project_id_start", 10000)
+    service = XfsQuotaService()
+    monkeypatch.setattr(service, "_xfs_quota_available", lambda: True)
+    monkeypatch.setattr(service, "_xfs_quota_can_query", lambda _mount: True)
+    monkeypatch.setattr(service, "_project_id", lambda _name: 10000)
+    monkeypatch.setattr(xfs.shutil, "which", lambda tool: tool)
+    monkeypatch.setattr(xfs, "_has_effective_cap_sys_admin", lambda: True)
+    monkeypatch.setattr(xfs, "_read_project_inode", lambda _path: 0)
+    monkeypatch.setattr(
+        xfs,
+        "_mount_record",
+        lambda _path: xfs._MountRecord(
+            str(tmp_path), "/dev/fixture", "xfs", frozenset({"prjquota"})
+        ),
+    )
+    return service, FakeQuotaKernel(service, monkeypatch), tmp_path
 
-                        # 2. Verify project file was written
-                        expected_pid = str(service._project_id("vol1"))
-                        with open(service.projects_file) as f:
-                            projects = f.read()
-                        assert f"{expected_pid}:" in projects
-                        assert vol_path in projects
 
-                        # 3. Get usage
-                        usage = service.get_quota_usage("vol1")
-                        assert usage is not None
-                        assert usage["used_bytes"] == 1048576
-                        assert usage["hard_limit_bytes"] == 5242880
+def create(root, name, identifier, **overrides):
+    path = root / name / "_data"
+    path.mkdir(parents=True)
+    return {
+        "Name": name,
+        "Driver": "local",
+        "Mountpoint": str(path),
+        "Options": None,
+        "Labels": {VOLUME_ID_LABEL: identifier},
+        **overrides,
+    }
 
-                        # 4. Remove quota
-                        result = service.remove_quota("vol1")
-                        assert result is True
-                        assert any("limit -p bhard=0" in c for c in call_log)
 
-                        # Verify project entries cleaned up
-                        with open(service.projects_file) as f:
-                            assert expected_pid not in f.read()
+def set_and_prove(service, volume, identifier, cap=_LIMIT):
+    assert service.set_quota(volume["Name"], cap, identifier, volume)
+    return service.probe_volume_quota(
+        volume["Name"], volume_id=identifier, daemon_volume=volume, expected_limit_bytes=cap
+    )
 
-    def test_quota_set_fails_when_project_setup_errors(self, service):
-        """Should return False if xfs_quota project setup fails."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            service.projects_file = os.path.join(tmpdir, "projects")
-            vol_path = os.path.join(tmpdir, "vol2", "_data")
-            os.makedirs(vol_path, exist_ok=True)
 
-            with mock.patch.object(service, "_get_volume_path", return_value=vol_path):
-                with mock.patch.object(service, "_find_mountpoint", return_value=tmpdir):
+def test_collision_resize_and_remove_are_bound_to_registered_owner(fixture):
+    service, kernel, path = fixture
+    left = create(path, "left", "left-id")
+    right = create(path, "right", "right-id")
+    proof_left = set_and_prove(service, left, "left-id")
+    proof_right = set_and_prove(service, right, "right-id", 2 * _LIMIT)
+    assert proof_left.enforced and proof_right.enforced
+    assert (proof_left.project_id, proof_right.project_id) == (10000, 10001)
 
-                    def mock_run(cmd, **kwargs):
-                        m = mock.MagicMock()
-                        if "project -s" in " ".join(cmd):
-                            m.returncode = 1
-                            m.stderr = "xfs_quota: cannot setup path: No such file or directory"
-                        else:
-                            m.returncode = 0
-                            m.stderr = ""
-                        m.stdout = ""
-                        return m
+    assert not service.set_quota("left", 0, "stale-id", left)
+    assert not service.remove_quota("left", "left-id")
+    assert service.set_quota("left", _LIMIT // 2, "left-id", left)
+    Path(left["Mountpoint"]).rmdir()
+    assert not service.remove_quota("left", "right-id")
+    assert kernel.limits == {10000: _LIMIT // 2, 10001: 2 * _LIMIT}
 
-                    with mock.patch("subprocess.run", side_effect=mock_run):
-                        result = service.set_quota("vol2", 10 * 1024**3)
-                        assert result is False
+    kernel.fail = "limit"
+    assert not service.remove_quota("left", "left-id")
+    assert [owner.project_id for owner in service._read_owners()] == [10000, 10001]
+    kernel.fail = None
+    assert service.remove_quota("left", "left-id")
+    assert kernel.limits == {10000: 0, 10001: 2 * _LIMIT}
+    assert [owner.project_id for owner in service._read_owners()] == [10001]
 
-    def test_quota_set_fails_when_limit_command_errors(self, service):
-        """Should return False if xfs_quota limit command fails."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            service.projects_file = os.path.join(tmpdir, "projects")
-            vol_path = os.path.join(tmpdir, "vol3", "_data")
-            os.makedirs(vol_path, exist_ok=True)
 
-            with mock.patch.object(service, "_get_volume_path", return_value=vol_path):
-                with mock.patch.object(service, "_find_mountpoint", return_value=tmpdir):
+@pytest.mark.parametrize("failure", ["write", "project", "limit", "after_limit"])
+def test_setup_retries_resume_same_ownership_after_partial_mutation(fixture, monkeypatch, failure):
+    service, kernel, path = fixture
+    volume = create(path, "fixture", "fixture-id")
+    with monkeypatch.context() as failed_setup:
+        if failure == "write":
 
-                    def mock_run(cmd, **kwargs):
-                        m = mock.MagicMock()
-                        if "limit -p" in " ".join(cmd) and "bhard=" in " ".join(cmd):
-                            m.returncode = 1
-                            m.stderr = "xfs_quota: cannot set limit: Invalid argument"
-                        else:
-                            m.returncode = 0
-                            m.stderr = ""
-                        m.stdout = ""
-                        return m
+            def fail_write(_owners):
+                raise OSError("simulated interrupted inventory write")
 
-                    with mock.patch("subprocess.run", side_effect=mock_run):
-                        result = service.set_quota("vol3", 10 * 1024**3)
-                        assert result is False
+            failed_setup.setattr(service, "_write_owners", fail_write)
+        elif failure == "after_limit":
 
-    def test_get_quota_usage_handles_various_output_formats(self, service):
-        """Should parse different xfs_quota -N output formats."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            service.projects_file = os.path.join(tmpdir, "projects")
+            def fail_readback(*args, **kwargs):
+                assert kernel.run(*args, **kwargs).returncode == 0
+                raise OSError("simulated lost native response")
 
-            with mock.patch.object(service, "_get_volume_path", return_value="/fake/path"):
-                with mock.patch.object(service, "_find_mountpoint", return_value=tmpdir):
-                    test_cases = [
-                        # (stdout, expected_used, expected_hard)
-                        ("#10000    1048576   5242880   5242880   00 [--------]", 1048576, 5242880),
-                        ("10000     2097152   10485760  10485760  00", 2097152, 10485760),
-                        ("#10000    0         none      5242880   00", 0, 5242880),
-                        ("#10000    0         0         0         00", 0, 0),
-                    ]
+            failed_setup.setattr(
+                service,
+                "_set_hard_limit",
+                lambda n, m, b: fail_readback(f"limit -p bhard={b} {n}", mountpoint=m),
+            )
+        else:
+            kernel.fail = failure
+        assert not service.set_quota("fixture", _LIMIT, "fixture-id", volume)
+    owners = service._read_owners()
+    assert len(owners) == int(failure != "write")
+    if failure == "write":
+        assert kernel.commands == []
+    kernel.fail = None
+    assert set_and_prove(service, volume, "fixture-id").project_id == 10000
+    assert len(service._read_owners()) == 1
 
-                    for stdout, expected_used, expected_hard in test_cases:
 
-                        def mock_run(cmd, stdout=stdout, **kwargs):
-                            m = mock.MagicMock()
-                            m.returncode = 0
-                            m.stdout = stdout
-                            m.stderr = ""
-                            return m
+def _allocate_in_child(path, gate, result, volume, identifier):
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(settings, "xfs_quota_enabled", True)
+        monkeypatch.setattr(settings, "xfs_project_id_start", 10000)
+        monkeypatch.setattr(settings, "xfs_projects_file", str(path / "projects"))
+        monkeypatch.setattr(settings, "volume_storage_path", str(path))
+        service = XfsQuotaService()
+        mount = xfs._MountRecord(str(path), "/dev/test", "xfs", frozenset({"prjquota"}))
+        monkeypatch.setattr(xfs, "_mount_record", lambda _path: mount)
+        monkeypatch.setattr(service, "_xfs_quota_available", lambda: True)
+        monkeypatch.setattr(service, "_xfs_quota_can_query", lambda _mount: True)
+        monkeypatch.setattr(service, "_project_id", lambda _name: 10000)
+        FakeQuotaKernel(service, monkeypatch)
+        gate.wait(timeout=10)
+        result.put(service.set_quota(volume["Name"], _LIMIT, identifier, volume))
 
-                        with mock.patch("subprocess.run", side_effect=mock_run):
-                            usage = service.get_quota_usage("vol-format-test")
-                            assert usage is not None, f"Failed to parse: {stdout}"
-                            assert usage["used_bytes"] == expected_used
-                            assert usage["hard_limit_bytes"] == expected_hard
+
+def test_two_processes_allocate_distinct_projects_on_same_filesystem(fixture):
+    service, _kernel, path = fixture
+    volumes = [create(path, f"fixture-{i}", f"id-{i}") for i in range(2)]
+    context = multiprocessing.get_context("spawn")
+    gate, result = context.Barrier(2), context.Queue()
+    workers = [
+        context.Process(target=_allocate_in_child, args=(path, gate, result, volume, f"id-{i}"))
+        for i, volume in enumerate(volumes)
+    ]
+    for worker in workers:
+        worker.start()
+    try:
+        assert [result.get(timeout=15) for _ in workers] == [True, True]
+        assert sorted(owner.project_id for owner in service._read_owners()) == [10000, 10001]
+    finally:
+        for worker in workers:
+            worker.join(timeout=10)
+            if worker.is_alive():
+                worker.kill()
+                worker.join()
+        result.close()
+
+
+def test_legacy_owner_is_preserved_only_when_exclusive(fixture, monkeypatch):
+    service, kernel, path = fixture
+    left = create(path, "left", "left-id", Labels={})
+    right = create(path, "right", "right-id", Labels={})
+    Path(service.projects_file).write_text(f"12124:{left['Mountpoint']}\n")
+    kernel.projects[left["Mountpoint"]] = (12124, True)
+    kernel.projects[right["Mountpoint"]] = (12124, True)
+    kernel.limits[12124] = _LIMIT
+    monkeypatch.setattr(xfs, "_read_project_inode", lambda path: kernel.identity(str(path))[0])
+
+    proof = service.probe_volume_quota("left", volume_id="left-id", daemon_volume=left)
+    assert not proof.enforced and proof.reason == "project_ownership_conflict"
+    assert not service.set_quota("left", 2 * _LIMIT, "left-id", left)
+    assert not service.set_quota("right", 2 * _LIMIT, "right-id", right)
+    assert kernel.commands == []
+    assert service._read_owners() == []
+
+    kernel.projects[right["Mountpoint"]] = (0, False)
+    proof = service.probe_volume_quota("left", volume_id="left-id", daemon_volume=left)
+    assert proof.enforced and proof.project_id == 12124
+    assert service._read_owners() == []
+    assert set_and_prove(service, left, "left-id", 2 * _LIMIT).project_id == 12124
+    assert len(service._read_owners()) == 1
+    assert Path(service.projects_file).read_text() == f"12124:{left['Mountpoint']}\n"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"Mountpoint": "/unverified/_data"}, {"Options": {"device": "/other"}}, {"Driver": "nfs"}],
+)
+def test_unverified_daemon_volume_never_mutates_or_passes_proof(fixture, overrides):
+    service, kernel, path = fixture
+    volume = create(path, "fixture", "fixture-id", **overrides)
+    assert not service.set_quota("fixture", _LIMIT, "fixture-id", volume)
+    proof = service.probe_volume_quota("fixture", volume_id="fixture-id", daemon_volume=volume)
+    assert proof.reason == "volume_mount_unverified"
+    assert kernel.commands == []
+
+
+def test_mount_with_replaced_inode_refuses_stale_mutation(fixture):
+    service, kernel, path = fixture
+    volume = create(path, "fixture", "fixture-id")
+    set_and_prove(service, volume, "fixture-id")
+    target = Path(volume["Mountpoint"])
+    target.rename(target.with_name("retained"))
+    target.mkdir()
+    assert not service.set_quota("fixture", 2 * _LIMIT, "fixture-id", volume)
+    assert kernel.limits[10000] == _LIMIT

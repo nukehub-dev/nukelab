@@ -747,12 +747,12 @@ class TestVolumeQuotaApplication:
         monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", False)
         order = []
 
-        def fake_set_quota(name, size):
+        async def fake_set_quota(_driver, _id, name, size):
             order.append(("quota", name, size))
             return True
 
         monkeypatch.setattr(
-            "app.services.volume_service.xfs_quota_service.set_quota", fake_set_quota
+            "app.services.volume_service.xfs_quota_service.set_volume_quota", fake_set_quota
         )
         original_commit = db_session.commit
 
@@ -778,6 +778,11 @@ class TestVolumeQuotaApplication:
         self, db_session, test_user, monkeypatch
     ):
         client = mock.AsyncMock()
+
+        async def create(name, *, labels):
+            client.get_volume.side_effect = [{"Name": name, "Labels": labels}, None]
+
+        client.create_volume.side_effect = create
         monkeypatch.setattr(
             "app.services.volume_service.get_container_client",
             mock.AsyncMock(return_value=client),
@@ -785,8 +790,8 @@ class TestVolumeQuotaApplication:
         monkeypatch.setattr(settings, "xfs_quota_enabled", True)
         monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", True)
         monkeypatch.setattr(
-            "app.services.volume_service.xfs_quota_service.set_quota",
-            lambda *_args: False,
+            "app.services.volume_service.xfs_quota_service.set_volume_quota",
+            mock.AsyncMock(return_value=False),
         )
 
         with pytest.raises(HTTPException) as failure:
@@ -819,8 +824,8 @@ class TestVolumeQuotaApplication:
         monkeypatch.setattr(settings, "xfs_quota_enabled", True)
         monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", False)
         monkeypatch.setattr(
-            "app.services.volume_service.xfs_quota_service.set_quota",
-            lambda *_args: False,
+            "app.services.volume_service.xfs_quota_service.set_volume_quota",
+            mock.AsyncMock(return_value=False),
         )
 
         volume = await VolumeService(db_session).create_volume(
@@ -847,11 +852,12 @@ class TestVolumeQuotaApplication:
         db_session.add(volume)
         await db_session.commit()
         await db_session.refresh(volume)
+        monkeypatch.setattr("app.services.volume_service.get_container_client", mock.AsyncMock())
         monkeypatch.setattr(settings, "xfs_quota_enabled", True)
         monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", True)
         monkeypatch.setattr(
-            "app.services.volume_service.xfs_quota_service.update_quota",
-            lambda *_args: False,
+            "app.services.volume_service.xfs_quota_service.set_volume_quota",
+            mock.AsyncMock(return_value=False),
         )
 
         with pytest.raises(HTTPException) as failure:
@@ -876,11 +882,12 @@ class TestVolumeQuotaApplication:
         db_session.add(volume)
         await db_session.commit()
         await db_session.refresh(volume)
+        monkeypatch.setattr("app.services.volume_service.get_container_client", mock.AsyncMock())
         monkeypatch.setattr(settings, "xfs_quota_enabled", True)
         monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", False)
         monkeypatch.setattr(
-            "app.services.volume_service.xfs_quota_service.update_quota",
-            lambda *_args: False,
+            "app.services.volume_service.xfs_quota_service.set_volume_quota",
+            mock.AsyncMock(return_value=False),
         )
 
         updated = await vol_service.update_volume(str(volume.id), max_size_bytes=2 * 1024**3)
@@ -900,10 +907,12 @@ class TestVolumeQuotaApplication:
         monkeypatch.setattr(settings, "xfs_quota_enabled", True)
         monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", False)
 
-        def broken(*_args):
+        async def broken(*_args):
             raise OSError("xfs_quota disappeared")
 
-        monkeypatch.setattr("app.services.volume_service.xfs_quota_service.set_quota", broken)
+        monkeypatch.setattr(
+            "app.services.volume_service.xfs_quota_service.set_volume_quota", broken
+        )
 
         volume = await VolumeService(db_session).create_volume(
             name="quota-exception-vol",

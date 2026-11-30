@@ -11,14 +11,22 @@ without exposing host paths to API clients.
 
 from __future__ import annotations
 
+import asyncio
+import threading
 import uuid
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from datetime import datetime
 
 from app.config import settings
+from app.container.driver import ContainerDriverError
 from app.core.logging import get_logger
 from app.services.xfs_quota_service import xfs_quota_service
 
 logger = get_logger(__name__)
+_PROBE_LIMIT = 4
+_probe_slots = threading.BoundedSemaphore(_PROBE_LIMIT)
+_probe_executor = ThreadPoolExecutor(max_workers=_PROBE_LIMIT, thread_name_prefix="xfs-quota")
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +36,17 @@ class StorageLimitCapability:
     enforced: bool
     required: bool
     reason_code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SelectedVolumeStorageInput:
+    """Detached admission inputs that can be used after the DB read transaction."""
+
+    id: uuid.UUID
+    name: str
+    max_size_bytes: int | None
+    size_bytes: int
+    updated_at: datetime | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +75,7 @@ class SelectedVolumeStorageProof:
     required: bool
     enforced: bool
     reason_code: str | None
+    volume_updated_at: datetime | None = None
     project_id: int | None = None
     hard_limit_bytes: int | None = None
     mountpoint: str | None = None
@@ -75,6 +95,13 @@ class SelectedVolumeStorageProof:
             and self.known_usage_bytes == int(volume.size_bytes or 0)
             and self.plan_limit_bytes == int(plan_limit_bytes)
             and self.required == bool(settings.batch_jobs_require_storage_enforcement)
+            and (
+                not self.enforced
+                or (
+                    settings.xfs_quota_enabled
+                    and self.volume_updated_at == getattr(volume, "updated_at", None)
+                )
+            )
         )
 
 
@@ -88,10 +115,46 @@ class StorageCapabilityService:
 
         return parse_size_bytes(str(plan.disk_limit))
 
+    @staticmethod
+    def selected_volume_input(volume) -> SelectedVolumeStorageInput:
+        return SelectedVolumeStorageInput(
+            id=volume.id,
+            name=volume.name,
+            max_size_bytes=volume.max_size_bytes,
+            size_bytes=int(volume.size_bytes or 0),
+            updated_at=getattr(volume, "updated_at", None),
+        )
+
     @classmethod
-    def probe_selected_volume_for_plan(cls, volume, plan) -> SelectedVolumeStorageProof:
-        """Convenience wrapper that applies the plan's launch byte semantics."""
-        return cls.probe_selected_volume(volume, plan_limit_bytes=cls.plan_storage_bytes(plan))
+    async def probe_selected_volume_async(
+        cls, volume: SelectedVolumeStorageInput, *, plan_limit_bytes: int, driver
+    ) -> SelectedVolumeStorageProof:
+        """Run only required native checks, with bounded work across task loops."""
+        snapshot = cls.probe_selected_volume(
+            volume, plan_limit_bytes=plan_limit_bytes, probe_native=False
+        )
+        if not snapshot.required or snapshot.reason_code is not None:
+            return snapshot
+        slots = _probe_slots
+        if not slots.acquire(blocking=False):
+            return replace(snapshot, reason_code="storage_probe_busy")
+
+        # Release the slot on early I/O failure or cancellation. Once submitted,
+        # the future owns the slot until all native commands have returned.
+        submitted = False
+        try:
+            try:
+                async with asyncio.timeout(5):
+                    daemon_volume = await driver.get_volume(volume.name)
+            except (ContainerDriverError, TimeoutError):
+                return replace(snapshot, reason_code="volume_mount_unverified")
+            future = _probe_executor.submit(cls._probe_selected_native, snapshot, daemon_volume)
+            submitted = True
+            future.add_done_callback(lambda _future: slots.release())
+            return await asyncio.shield(asyncio.wrap_future(future))
+        finally:
+            if not submitted:
+                slots.release()
 
     @staticmethod
     def probe() -> StorageLimitCapability:
@@ -118,7 +181,13 @@ class StorageCapabilityService:
         )
 
     @staticmethod
-    def probe_selected_volume(volume, *, plan_limit_bytes: int) -> SelectedVolumeStorageProof:
+    def probe_selected_volume(
+        volume,
+        *,
+        plan_limit_bytes: int,
+        probe_native: bool = True,
+        daemon_volume: dict | None = None,
+    ) -> SelectedVolumeStorageProof:
         """Validate a selected volume's cap/usage and prove its exact quota.
 
         This performs native quota queries, so callers must invoke it outside
@@ -147,6 +216,7 @@ class StorageCapabilityService:
             return SelectedVolumeStorageProof(
                 volume_id=volume.id,
                 volume_name=volume.name,
+                volume_updated_at=getattr(volume, "updated_at", None),
                 plan_limit_bytes=plan,
                 declared_limit_bytes=declared,
                 known_usage_bytes=usage,
@@ -176,27 +246,31 @@ class StorageCapabilityService:
             return proof(capacity_ok=False, reason_code="volume_capacity_exceeded")
         capacity = max(usage, declared)
 
-        if not required:
-            # Kernel enforcement is optional: validate accounting only and do
-            # not add subprocess work to the default pilot admission path.
-            return proof(capacity_bytes=capacity, capacity_ok=True)
+        snapshot = proof(capacity_bytes=capacity, capacity_ok=True)
+        if required and probe_native:
+            return StorageCapabilityService._probe_selected_native(snapshot, daemon_volume)
+        return snapshot
 
+    @staticmethod
+    def _probe_selected_native(
+        snapshot: SelectedVolumeStorageProof, daemon_volume: dict | None
+    ) -> SelectedVolumeStorageProof:
         try:
-            quota = xfs_quota_service.probe_volume_quota(volume.name, expected_limit_bytes=declared)
+            quota = xfs_quota_service.probe_volume_quota(
+                snapshot.volume_name,
+                volume_id=snapshot.volume_id,
+                daemon_volume=daemon_volume,
+                expected_limit_bytes=snapshot.declared_limit_bytes,
+            )
         except Exception as exc:
             logger.warning(
                 "Selected volume storage probe failed",
                 extra={"error_class": type(exc).__name__},
             )
-            return proof(
-                capacity_bytes=capacity,
-                capacity_ok=True,
-                reason_code="storage_probe_failed",
-            )
+            return replace(snapshot, reason_code="storage_probe_failed")
 
-        return proof(
-            capacity_bytes=capacity,
-            capacity_ok=True,
+        return replace(
+            snapshot,
             enforced=quota.enforced,
             reason_code=None if quota.enforced else quota.reason,
             project_id=quota.project_id,
@@ -207,6 +281,7 @@ class StorageCapabilityService:
 
 
 __all__ = [
+    "SelectedVolumeStorageInput",
     "SelectedVolumeStorageProof",
     "StorageCapabilityService",
     "StorageLimitCapability",

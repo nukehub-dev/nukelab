@@ -3,8 +3,11 @@
 
 """Kernel storage-limit capability: truthful probe and fail-closed pilot gates."""
 
+import asyncio
+import threading
 import uuid
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import func, select
@@ -12,6 +15,7 @@ from sqlalchemy import func, select
 from app.config import settings
 from app.models.batch_job import BatchJob
 from app.schemas.batch_job import BatchJobSubmitRequest
+from app.services import storage_capability_service as storage_module
 from app.services import xfs_quota_service as xfs_module
 from app.services.batch_job_admission_service import BatchJobAdmissionService
 from app.services.batch_job_service import BatchJobService, JobError
@@ -64,6 +68,7 @@ def _selected_storage_proof(
         required=required,
         enforced=enforced,
         reason_code=None if enforced else "storage_not_xfs",
+        volume_updated_at=volume.updated_at,
     )
 
 
@@ -74,17 +79,18 @@ def _patch_selected_proof(
     enforced: bool = True,
     stale_name: bool = False,
 ) -> None:
-    monkeypatch.setattr(
-        StorageCapabilityService,
-        "probe_selected_volume_for_plan",
-        lambda volume, plan: _selected_storage_proof(
+    monkeypatch.setattr(settings, "xfs_quota_enabled", enforced)
+
+    async def probe(volume, *, plan_limit_bytes, driver):
+        return _selected_storage_proof(
             volume,
-            plan,
+            SimpleNamespace(disk_limit=str(plan_limit_bytes)),
             capacity_ok=capacity_ok,
             enforced=enforced,
             stale_name=stale_name,
-        ),
-    )
+        )
+
+    monkeypatch.setattr(StorageCapabilityService, "probe_selected_volume_async", probe)
 
 
 @pytest.fixture(autouse=True)
@@ -106,7 +112,7 @@ def test_xfs_probe_success_is_read_only(monkeypatch, tmp_path):
     monkeypatch.setattr(service, "_xfs_quota_can_query", lambda _path: True)
     monkeypatch.setattr(
         service,
-        "_write_project_entry",
+        "_write_owners",
         lambda *_args: (_ for _ in ()).throw(AssertionError("probe must not write")),
     )
     monkeypatch.setattr(
@@ -165,21 +171,19 @@ def test_xfs_probe_helpers_are_read_only(tmp_path):
     assert isinstance(XfsQuotaService._mount_options("/"), set)
 
 
-def test_xfs_quota_query_uses_read_only_state_command(monkeypatch):
+@pytest.mark.parametrize("enforcement", ["ON", "OFF"])
+def test_xfs_quota_query_uses_read_only_state_command(monkeypatch, enforcement):
     calls = []
-
-    class Result:
-        returncode = 0
 
     def fake_run(command, **kwargs):
         calls.append((command, kwargs))
-        return Result()
+        return SimpleNamespace(
+            returncode=0, stdout=f"  Accounting: ON\n  Enforcement: {enforcement}\n", stderr=""
+        )
 
     monkeypatch.setattr(xfs_module.subprocess, "run", fake_run)
-    assert XfsQuotaService._xfs_quota_can_query("/data") is True
-    assert calls[0][0] == ["xfs_quota", "-x", "-c", "state", "/data"]
-    assert "limit" not in calls[0][0]
-    assert "project" not in calls[0][0]
+    assert XfsQuotaService._xfs_quota_can_query("/data") is (enforcement == "ON")
+    assert calls[0][0] == ["xfs_quota", "-x", "-c", "state -p", "/data"]
 
 
 @pytest.mark.asyncio
@@ -422,7 +426,7 @@ def _volume_proof(
 def _patch_volume_probe(monkeypatch, proof: XfsVolumeQuotaProof) -> list[tuple]:
     calls: list[tuple] = []
 
-    def fake(name, *, expected_limit_bytes=None):
+    def fake(name, *, expected_limit_bytes=None, **_kwargs):
         calls.append((name, expected_limit_bytes))
         return proof
 
@@ -597,7 +601,9 @@ def test_plan_storage_bytes_uses_interactive_launch_semantics(monkeypatch):
     plan = SimpleNamespace(disk_limit="1.5g")
     assert StorageCapabilityService.plan_storage_bytes(plan) == int(1.5 * 1024**3)
     volume = _selected_volume(max_size_bytes=512 * MIB)
-    proof = StorageCapabilityService.probe_selected_volume_for_plan(volume, plan)
+    proof = StorageCapabilityService.probe_selected_volume(
+        volume, plan_limit_bytes=StorageCapabilityService.plan_storage_bytes(plan)
+    )
     assert proof.ready is True
     assert proof.plan_limit_bytes == int(1.5 * 1024**3)
 
@@ -608,8 +614,66 @@ def test_plan_storage_bytes_uses_interactive_launch_semantics(monkeypatch):
     assert StorageCapabilityService.plan_storage_bytes(plan) == 2048
 
 
+@pytest.mark.asyncio
+async def test_optional_async_storage_proof_skips_daemon_and_native_work(monkeypatch):
+    monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", False)
+    snapshot = StorageCapabilityService.selected_volume_input(
+        _selected_volume(max_size_bytes=512 * MIB)
+    )
+    driver = AsyncMock()
+    proof = await StorageCapabilityService.probe_selected_volume_async(
+        snapshot, plan_limit_bytes=1024 * MIB, driver=driver
+    )
+    assert proof.ready
+    driver.get_volume.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_probe_keeps_slot_until_native_work_returns(monkeypatch):
+    monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", True)
+    monkeypatch.setattr(storage_module, "_probe_slots", threading.BoundedSemaphore(1))
+    snapshot = StorageCapabilityService.selected_volume_input(
+        _selected_volume(max_size_bytes=512 * MIB)
+    )
+    driver = AsyncMock()
+    started, release = threading.Event(), threading.Event()
+
+    def native(proof, _daemon_volume):
+        started.set()
+        assert release.wait(timeout=5)
+        return proof
+
+    monkeypatch.setattr(StorageCapabilityService, "_probe_selected_native", staticmethod(native))
+    args = {"plan_limit_bytes": 1024 * MIB, "driver": driver}
+    abandoned = asyncio.create_task(
+        StorageCapabilityService.probe_selected_volume_async(snapshot, **args)
+    )
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        abandoned.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await abandoned
+        refused = await StorageCapabilityService.probe_selected_volume_async(snapshot, **args)
+        assert refused.reason_code == "storage_probe_busy"
+        driver.get_volume.assert_awaited_once()
+    finally:
+        release.set()
+
+
 class TestXfsVolumeQuotaProof:
     """Exact-volume project quota proof without touching a real XFS mount."""
+
+    @staticmethod
+    def _daemon(path):
+        return {"Name": "volume", "Driver": "local", "Mountpoint": str(path), "Options": None}
+
+    def _probe(self, service, path):
+        return service.probe_volume_quota(
+            "volume",
+            volume_id="volume-id",
+            daemon_volume=self._daemon(path),
+            expected_limit_bytes=5 * MIB,
+        )
 
     def _service(self, monkeypatch, tmp_path):
         monkeypatch.setattr(settings, "xfs_quota_enabled", True)
@@ -619,7 +683,6 @@ class TestXfsVolumeQuotaProof:
         service = XfsQuotaService()
         volume_path = tmp_path / "volume" / "_data"
         volume_path.mkdir(parents=True)
-        monkeypatch.setattr(service, "_get_volume_path", lambda _name: str(volume_path))
         monkeypatch.setattr(service, "_is_xfs", lambda _path: True)
         monkeypatch.setattr(xfs_module.shutil, "which", lambda _name: "/usr/bin/tool")
         monkeypatch.setattr(
@@ -630,7 +693,14 @@ class TestXfsVolumeQuotaProof:
         monkeypatch.setattr(xfs_module, "_has_effective_cap_sys_admin", lambda: True)
         monkeypatch.setattr(service, "_xfs_quota_can_query", lambda _path: True)
         project_id = service._project_id("volume")
-        service._write_project_entry(project_id, str(volume_path))
+        target = service._volume_target("volume", "volume-id", self._daemon(volume_path))
+        service._write_owners(
+            [
+                xfs_module._ProjectOwner(
+                    target.filesystem, project_id, "volume-id", target.path, target.inode
+                )
+            ]
+        )
         monkeypatch.setattr(service, "_read_project_identity", lambda _path: (project_id, True))
         monkeypatch.setattr(service, "_read_project_quota", lambda _pid, _mount: (1024, 5 * MIB))
         return service, volume_path, project_id
@@ -638,7 +708,7 @@ class TestXfsVolumeQuotaProof:
     def test_successful_exact_volume_proof(self, monkeypatch, tmp_path):
         service, volume_path, project_id = self._service(monkeypatch, tmp_path)
 
-        proof = service.probe_volume_quota("volume", expected_limit_bytes=5 * MIB)
+        proof = self._probe(service, tmp_path / "volume" / "_data")
 
         assert proof.enforced is True
         assert proof.reason == "enforced"
@@ -652,11 +722,6 @@ class TestXfsVolumeQuotaProof:
         "mutate,expected",
         [
             (lambda s, p: setattr(s, "enabled", False), "xfs_quota_disabled"),
-            (
-                lambda s, p: setattr(s, "_get_volume_path", lambda _n: None),
-                "volume_path_unavailable",
-            ),
-            (lambda s, p: setattr(s, "_is_xfs", lambda _p: False), "storage_not_xfs"),
             (
                 lambda s, p: setattr(s, "_read_project_identity", lambda _p: (1, True)),
                 "project_assignment_mismatch",
@@ -691,7 +756,7 @@ class TestXfsVolumeQuotaProof:
         service, _volume_path, project_id = self._service(monkeypatch, tmp_path)
         mutate(service, project_id)
 
-        proof = service.probe_volume_quota("volume", expected_limit_bytes=5 * MIB)
+        proof = self._probe(service, tmp_path / "volume" / "_data")
 
         assert proof.enforced is False
         assert proof.reason == expected
@@ -705,7 +770,7 @@ class TestXfsVolumeQuotaProof:
 
         monkeypatch.setattr(xfs_module, "_mount_record", fake_mount)
 
-        proof = service.probe_volume_quota("volume", expected_limit_bytes=5 * MIB)
+        proof = self._probe(service, tmp_path / "volume" / "_data")
 
         assert proof.enforced is False
         assert proof.reason == "storage_backing_mismatch"
@@ -714,10 +779,10 @@ class TestXfsVolumeQuotaProof:
         service, _volume_path, _project_id = self._service(monkeypatch, tmp_path)
         monkeypatch.setattr(settings, "volume_storage_path", str(tmp_path / "missing"))
 
-        proof = service.probe_volume_quota("volume", expected_limit_bytes=5 * MIB)
+        proof = self._probe(service, tmp_path / "volume" / "_data")
 
         assert proof.enforced is False
-        assert proof.reason == "storage_path_unavailable"
+        assert proof.reason == "volume_mount_unverified"
 
     def test_proof_rejects_project_quota_not_enabled(self, monkeypatch, tmp_path):
         service, _volume_path, _project_id = self._service(monkeypatch, tmp_path)
@@ -727,7 +792,7 @@ class TestXfsVolumeQuotaProof:
             lambda _path: _MountRecord(str(tmp_path), "/dev/sdb1", "xfs", frozenset({"rw"})),
         )
 
-        proof = service.probe_volume_quota("volume", expected_limit_bytes=5 * MIB)
+        proof = self._probe(service, tmp_path / "volume" / "_data")
 
         assert proof.enforced is False
         assert proof.reason == "project_quota_not_enabled"
@@ -736,7 +801,7 @@ class TestXfsVolumeQuotaProof:
         service, _volume_path, _project_id = self._service(monkeypatch, tmp_path)
         monkeypatch.setattr(xfs_module, "_has_effective_cap_sys_admin", lambda: False)
 
-        proof = service.probe_volume_quota("volume", expected_limit_bytes=5 * MIB)
+        proof = self._probe(service, tmp_path / "volume" / "_data")
 
         assert proof.enforced is False
         assert proof.reason == "cap_sys_admin_missing"
@@ -745,7 +810,7 @@ class TestXfsVolumeQuotaProof:
         service, _volume_path, _project_id = self._service(monkeypatch, tmp_path)
         service.projects_file = str(tmp_path / "other-projects")
 
-        proof = service.probe_volume_quota("volume", expected_limit_bytes=5 * MIB)
+        proof = self._probe(service, tmp_path / "volume" / "_data")
 
         assert proof.enforced is False
         assert proof.reason == "project_assignment_mismatch"
@@ -769,7 +834,7 @@ class TestXfsVolumeQuotaProof:
 
         class Result:
             returncode = 0
-            stdout = "#9999    1    0    2    00\n#10001    1024    0    5242880    00\n"
+            stdout = "#9999    1    0    2    00\n#10001    1    0    5120    00\n"
 
         def fake_run(*commands, mountpoint):
             calls.append((commands, mountpoint))
@@ -799,7 +864,7 @@ class TestXfsVolumeQuotaProof:
             lambda name: None if name == tool else "/usr/bin/tool",
         )
 
-        proof = service.probe_volume_quota("volume", expected_limit_bytes=5 * MIB)
+        proof = self._probe(service, tmp_path / "volume" / "_data")
 
         assert proof.enforced is False
         assert proof.reason == expected
@@ -812,7 +877,7 @@ class TestXfsVolumeQuotaProof:
             lambda _path: _MountRecord(str(tmp_path), "/dev/sdb1", "ext4", frozenset({"rw"})),
         )
 
-        proof = service.probe_volume_quota("volume", expected_limit_bytes=5 * MIB)
+        proof = self._probe(service, tmp_path / "volume" / "_data")
 
         assert proof.enforced is False
         assert proof.reason == "storage_not_xfs"

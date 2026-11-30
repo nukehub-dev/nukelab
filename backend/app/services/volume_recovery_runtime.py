@@ -315,7 +315,16 @@ class VolumeRecoveryRuntime:
         }
 
     async def _execute(
-        self, operation_id, fencing_token, volume_name, backup_id, *, maximum, action, checksum=None
+        self,
+        operation_id,
+        fencing_token,
+        volume_name,
+        backup_id,
+        *,
+        maximum,
+        action,
+        checksum=None,
+        volume_id=None,
     ):
         operation, fence, backup = map(self._uuid, (operation_id, fencing_token, backup_id))
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}", volume_name):
@@ -402,13 +411,20 @@ class VolumeRecoveryRuntime:
                 # names. Neither behavior establishes fresh destination ownership.
                 if volume is not None:
                     raise RuntimeRecoveryError("recovery_required")
-                await self.driver.create_volume(volume_name, labels=labels)
+                volume_labels = dict(labels)
+                if volume_id is not None:
+                    from app.services.xfs_quota_service import VOLUME_ID_LABEL
+
+                    volume_labels[VOLUME_ID_LABEL] = self._uuid(volume_id)
+                await self.driver.create_volume(volume_name, labels=volume_labels)
                 volume = await self.driver.get_volume(volume_name)
                 if (
                     not isinstance(volume, dict)
                     or volume.get("Name") != volume_name
                     or not isinstance(volume.get("Labels"), dict)
-                    or any(volume["Labels"].get(key) != value for key, value in labels.items())
+                    or any(
+                        volume["Labels"].get(key) != value for key, value in volume_labels.items()
+                    )
                 ):
                     raise RuntimeRecoveryError("recovery_required")
             try:
@@ -503,6 +519,7 @@ class VolumeRecoveryRuntime:
         expected_sha256,
         *,
         max_logical_bytes,
+        volume_id=None,
     ):
         return await self._execute(
             operation_id,
@@ -512,6 +529,7 @@ class VolumeRecoveryRuntime:
             maximum=max_logical_bytes,
             action="restore",
             checksum=expected_sha256,
+            volume_id=volume_id,
         )
 
     async def delete_artifact(self, backup_id):

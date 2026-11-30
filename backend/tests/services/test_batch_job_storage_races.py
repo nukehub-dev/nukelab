@@ -701,7 +701,6 @@ async def test_recovery_required_reservation_and_guard_cannot_be_stolen_or_clean
         assert await service.mark_recovery_required(
             job_id,
             fencing_token=initial.fencing_token,
-            executor_id=uuid.uuid4(),
             reason_code="runtime_unverifiable",
         )
 
@@ -991,7 +990,7 @@ async def test_volume_cap_change_between_probe_and_lock_invalidates_proof(
     monkeypatch.setattr(
         xfs_quota_service,
         "probe_volume_quota",
-        lambda _name, *, expected_limit_bytes=None: XfsVolumeQuotaProof(
+        lambda _name, *, expected_limit_bytes=None, **_kwargs: XfsVolumeQuotaProof(
             enforced=True,
             reason="enforced",
             volume_name=str(volume_id),

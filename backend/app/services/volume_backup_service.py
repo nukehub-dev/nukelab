@@ -741,14 +741,22 @@ class VolumeBackupService:
                 executor_id=current_executor_id(),
             ):
                 metadata = await self.runtime.restore(
-                    restore_id, token, name, backup_id, digest, max_logical_bytes=maximum
+                    restore_id,
+                    token,
+                    name,
+                    backup_id,
+                    digest,
+                    max_logical_bytes=maximum,
+                    volume_id=volume_id,
                 )
                 self._check_metadata(metadata, maximum)
                 if metadata["sha256"] != digest or metadata.get("executor_terminated") is not True:
                     raise BackupError("artifact_corrupt")
                 if settings.xfs_quota_enabled:
                     try:
-                        quota_set = xfs_quota_service.set_quota(name, destination_size)
+                        quota_set = await xfs_quota_service.set_volume_quota(
+                            self.runtime.driver, volume_id, name, destination_size
+                        )
                     except Exception:
                         quota_set = False
                     if not quota_set:

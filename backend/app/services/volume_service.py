@@ -6,6 +6,7 @@ Volume management service with quota enforcement.
 """
 
 import re
+import uuid
 from datetime import UTC, datetime
 from typing import Any
 
@@ -22,7 +23,7 @@ from app.models.shared_workspace import SharedWorkspace, WorkspaceMember
 from app.models.volume import Volume
 from app.models.workspace_volume import WorkspaceVolume
 from app.services.volume_mutation_service import guarded_volume_metadata
-from app.services.xfs_quota_service import xfs_quota_service
+from app.services.xfs_quota_service import VOLUME_ID_LABEL, xfs_quota_service
 
 logger = get_logger(__name__)
 
@@ -179,6 +180,8 @@ class VolumeService:
 
         container_client = await get_container_client()
 
+        volume_id = uuid.uuid4()
+
         # Create Docker volume
         try:
             await container_client.create_volume(
@@ -186,6 +189,7 @@ class VolumeService:
                 labels={
                     "nukelab.managed": "true",
                     "nukelab.user.id": owner_id,
+                    VOLUME_ID_LABEL: str(volume_id),
                 },
             )
         except ContainerDriverError as e:
@@ -200,6 +204,7 @@ class VolumeService:
 
         # Create database record
         volume = Volume(
+            id=volume_id,
             name=name,
             display_name=display_name,
             owner_id=owner_id,
@@ -216,11 +221,13 @@ class VolumeService:
 
         # Set XFS project quota if enabled and limit specified
         if max_size_bytes:
-            quota_ok = self._set_volume_quota(name, max_size_bytes)
+            quota_ok = await self._set_volume_quota(
+                container_client, volume.id, name, max_size_bytes
+            )
             if not quota_ok and settings.xfs_quota_enabled:
                 if settings.batch_jobs_require_storage_enforcement:
                     await self.db.rollback()
-                    await self._discard_uncommitted_volume(container_client, name)
+                    await self._discard_uncommitted_volume(container_client, name, volume_id)
                     raise HTTPException(
                         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                         detail={"code": "volume_quota_unavailable"},
@@ -236,21 +243,27 @@ class VolumeService:
         return volume
 
     @staticmethod
-    def _set_volume_quota(name: str, max_size_bytes: int, *, update: bool = False) -> bool:
+    async def _set_volume_quota(driver, volume_id, name: str, max_size_bytes: int) -> bool:
         """Install the volume quota, treating probe/command faults as failure."""
         try:
-            if update:
-                return xfs_quota_service.update_quota(name, max_size_bytes)
-            return xfs_quota_service.set_quota(name, max_size_bytes)
+            return await xfs_quota_service.set_volume_quota(driver, volume_id, name, max_size_bytes)
         except Exception:
             logger.exception("XFS quota application failed for volume %s", name)
             return False
 
     @staticmethod
-    async def _discard_uncommitted_volume(container_client, name: str) -> None:
-        """Best-effort removal of a runtime volume whose DB row will not commit."""
+    async def _discard_uncommitted_volume(container_client, name: str, volume_id) -> None:
+        """Remove only an uncommitted volume that is still owned by this request."""
         try:
-            await container_client.delete_volume(name)
+            runtime = await container_client.get_volume(name)
+            if runtime is not None:
+                labels = runtime.get("Labels") or {}
+                if runtime.get("Name") != name or labels.get(VOLUME_ID_LABEL) != str(volume_id):
+                    return
+                await container_client.delete_volume(name)
+                if await container_client.get_volume(name) is not None:
+                    return
+            await xfs_quota_service.remove_volume_quota(name, volume_id)
         except ContainerDriverError:
             logger.exception("Failed to remove uncommitted runtime volume %s", name)
 
@@ -428,7 +441,12 @@ class VolumeService:
         if visibility is not None:
             volume.visibility = visibility
         if max_size_bytes is not None:
-            quota_ok = self._set_volume_quota(volume.name, max_size_bytes, update=True)
+            quota_ok = True
+            if settings.xfs_quota_enabled:
+                driver = await get_container_client()
+                quota_ok = await self._set_volume_quota(
+                    driver, volume.id, volume.name, max_size_bytes
+                )
             if not quota_ok and settings.xfs_quota_enabled:
                 if settings.batch_jobs_require_storage_enforcement:
                     # Never persist a cap that the kernel does not enforce.
@@ -451,8 +469,6 @@ class VolumeService:
 
     async def delete_volume(self, volume_id: str) -> bool:
         """Delete only an unattached volume; retain uncertainty instead of orphaning data."""
-        import uuid
-
         from sqlalchemy import delete
 
         from app.models.server import Server
@@ -541,7 +557,7 @@ class VolumeService:
                 current = await self.db.get(Volume, identifier, populate_existing=True)
                 await self.db.delete(current)
             try:
-                xfs_quota_service.remove_quota(name)
+                await xfs_quota_service.remove_volume_quota(name, identifier)
             except Exception:
                 logger.exception("Failed to remove quota after verified volume deletion")
             return True

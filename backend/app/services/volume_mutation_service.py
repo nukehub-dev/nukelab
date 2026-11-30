@@ -11,6 +11,7 @@ from fastapi import HTTPException
 
 from app.core.permissions import Permission
 from app.core.security import has_permission
+from app.core.time_utils import utc_now
 from app.models.user import User
 from app.models.volume import Volume
 from app.services.admission_service import acquire_admission_lock
@@ -23,7 +24,7 @@ from app.services.volume_operation_service import (
 
 
 @asynccontextmanager
-async def volume_writer(db, volume_id, *, actor_id=None):
+async def volume_writer(db, volume_id, *, actor_id=None, changes_quota=False):
     if db.new or db.dirty or db.deleted:
         raise RuntimeError("Volume mutation requires a clean session")
     if db.in_transaction():
@@ -75,6 +76,13 @@ async def volume_writer(db, volume_id, *, actor_id=None):
         if db.in_transaction():
             await db.commit()
         async with db.begin():
+            if changes_quota:
+                # Invalidate native proof observed before a quota writer finished,
+                # including a kernel change followed by a failed DB commit.
+                volume = await db.get(
+                    Volume, identifier, populate_existing=True, with_for_update=True
+                )
+                volume.updated_at = utc_now()
             await transition_volume_operation(
                 db,
                 operation_id=operation_id,
@@ -97,7 +105,10 @@ def guarded_volume_metadata(method):
                 else args[0]
             )
         try:
-            async with volume_writer(self.db, volume_id):
+            changes_quota = method.__name__ == "update_volume" and (
+                kwargs.get("max_size_bytes") is not None or (len(args) > 4 and args[4] is not None)
+            )
+            async with volume_writer(self.db, volume_id, changes_quota=changes_quota):
                 return await method(self, *args, **kwargs)
         except HTTPException as error:
             if error.status_code == 404 and method.__name__ == "update_volume":
