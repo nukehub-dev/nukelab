@@ -18,9 +18,12 @@
 # Options:
 #   --scenario running           Reach running, interrupt, settle (default).
 #   --scenario reserved          Interrupt after admission before preparation.
-#   --scenario prepared          Interrupt after the create claim, before create.
+#   --scenario helper_present    Interrupt while the preparation helper is running.
+#   --scenario prepared          Interrupt after the helper exits, before create.
 #   --scenario created           Interrupt after create, before start.
 #   --scenario start_requested   Interrupt after the observed start.
+#   --scenario missing_start     Retain a paid hold after losing start evidence.
+#   --scenario watchdog          Leave the controller offline through the deadline.
 #   --scenario post_execution    Interrupt after exit, before terminal recording.
 #   --scenario before_admission  Broker loss while the job is still queued.
 #   --scenario all               Run the checkpoint sequence in one invocation.
@@ -46,6 +49,7 @@
 #   JOBS_DRILL_POLL_SECONDS     API terminal poll interval (default: 1)
 #   JOBS_DRILL_WATCH_SECONDS    Checkpoint poll interval (default: 0.05)
 #   JOBS_DRILL_EVIDENCE_DIR     Same as --evidence-dir
+#   JOBS_DRILL_SOURCE_COMMIT    Source SHA when running an archive checkout
 #
 # Example (disposable host or CI runner):
 #   ./scripts/ci/jobs-drill.sh --build --stop
@@ -91,6 +95,8 @@ INTERRUPT_TARGET="worker"
 SCENARIO="running"
 BILLING="zero_cost"
 EVIDENCE_DIR="${JOBS_DRILL_EVIDENCE_DIR:-}"
+SOURCE_COMMIT="${JOBS_DRILL_SOURCE_COMMIT:-$(git rev-parse HEAD 2> /dev/null || echo unknown)}"
+ZERO_COST_SCENARIOS=(running reserved helper_present prepared created start_requested post_execution watchdog before_admission)
 
 TMP_DIR=""
 EVENTS_PID=""
@@ -118,6 +124,10 @@ INTERRUPT_AT_MS=0
 TERMINAL_AT_MS=0
 WORKER_INTERRUPTED=false
 BEAT_INTERRUPTED=false
+REDIS_INTERRUPTED=false
+PREP_IMAGE=""
+HELPER_ID=""
+ACTIVE_LABEL=""
 GATE_ACTIVE=false
 GATE_FIFO=""
 GATE_PID=""
@@ -173,9 +183,12 @@ Run the opt-in batch-job interruption drill against a dedicated disposable stack
 ${BOLD}Scenarios:${RESET}
   running           Interrupt after the job reaches running (default).
   reserved          Interrupt after admission, before preparation/create.
-  prepared          Interrupt after the create claim, before create.
+  helper_present    Interrupt while the preparation helper is running.
+  prepared          Interrupt after the helper exits, before create.
   created           Interrupt after create, before start.
   start_requested   Interrupt after the observed start.
+  missing_start     Retain a paid hold after losing start evidence.
+  watchdog          Leave the controller offline through the deadline.
   post_execution    Interrupt after exit, before terminal recording.
   before_admission  Broker loss while the job is still queued.
   all               Run the checkpoint sequence in one invocation.
@@ -204,6 +217,7 @@ ${BOLD}Environment:${RESET}
   JOBS_DRILL_POLL_SECONDS     API terminal poll interval (default: ${POLL_INTERVAL_SECONDS})
   JOBS_DRILL_WATCH_SECONDS    Checkpoint poll interval (default: ${WATCH_INTERVAL_SECONDS})
   JOBS_DRILL_EVIDENCE_DIR     Same as --evidence-dir
+  JOBS_DRILL_SOURCE_COMMIT    Source SHA when running an archive checkout
 
 ${BOLD}Examples:${RESET}
   ./scripts/ci/jobs-drill.sh --build --stop
@@ -236,6 +250,10 @@ _cleanup() {
         _gate_stop
     fi
 
+    if [ "$REDIS_INTERRUPTED" = true ]; then
+        _start_redis
+    fi
+
     if [ "$DRY_RUN" = false ] && [ "$STOP_STACK" = false ]; then
         _ensure_worker_running
     fi
@@ -245,6 +263,16 @@ _cleanup() {
         if [ "$HTTP_STATUS" = "200" ]; then
             local job_state=""
             job_state="$(_json_path "$HTTP_BODY" state || true)"
+            if [ "$status" -ne 0 ] && [ -n "$ACTIVE_LABEL" ]; then
+                _write_evidence "${ACTIVE_LABEL}-failure" \
+                    "commit=${SOURCE_COMMIT}" \
+                    "job=${JOB_ID}" \
+                    "observed_state=${job_state}" \
+                    "reason_code=$(_json_path "$HTTP_BODY" reason_code || true)" \
+                    "guard_state=$(_db_scalar "SELECT state FROM volume_operations WHERE operation_id = '${JOB_ID}'" || true)" \
+                    "hold_state=$(_db_scalar "SELECT state FROM credit_holds WHERE job_id = '${JOB_ID}'" || true)" \
+                    "failed=true"
+            fi
             case "$job_state" in
                 queued | starting | running | cancelling)
                     warn "Cancelling drill job ${JOB_ID} during cleanup"
@@ -267,6 +295,9 @@ _cleanup() {
     fi
     if [ "$DRY_RUN" = false ] && [ -n "$VOLUME_ID" ] && [ -n "$ADMIN_TOKEN" ]; then
         _delete_volume || warn "Drill volume ${VOLUME_ID} was not removed; the disposable stack owns it"
+    fi
+    if [ -n "$PREP_IMAGE" ]; then
+        "$ENGINE" image rm "$PREP_IMAGE" > /dev/null 2>&1 || true
     fi
     if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
         rm -rf "$TMP_DIR"
@@ -397,7 +428,7 @@ _preflight() {
         zero_cost | paid) ;;
         *) die "job billing mode: expected zero_cost or paid" ;;
     esac
-    if [ "$BILLING" = "paid" ]; then
+    if [ "$BILLING" = "paid" ] || [ "$SCENARIO" = "missing_start" ]; then
         _assert_eq "paid job capability" "$(_json_path "$HTTP_BODY" billing_mode)" "paid"
     fi
 
@@ -481,7 +512,7 @@ _start_events() {
     EVENTS_FILE="${TMP_DIR}/events.jsonl"
     "$ENGINE" events \
         --filter type=container \
-        --filter 'label=nukelab.workload=job' \
+        --filter 'label=nukelab.managed=true' \
         --format '{{json .}}' > "$EVENTS_FILE" 2> /dev/null &
     EVENTS_PID=$!
     sleep 1
@@ -556,7 +587,7 @@ _wait_job_state() {
     return 1
 }
 
-_wait_job_decision() {
+_wait_terminal_result() {
     local timeout="${1:-$DRILL_TIMEOUT_SECONDS}"
     local deadline=$((SECONDS + timeout))
     local job_state=""
@@ -565,7 +596,7 @@ _wait_job_decision() {
         if [ "$HTTP_STATUS" = "200" ]; then
             job_state="$(_json_path "$HTTP_BODY" state)"
             case "$job_state" in
-                succeeded | failed | cancelled | timed_out | expired | recovery_required)
+                succeeded | failed | cancelled | timed_out | expired)
                     return 0
                     ;;
             esac
@@ -658,6 +689,18 @@ _reset_broker() {
     sleep 1
 }
 
+_stop_redis() {
+    REDIS_INTERRUPTED=true
+    "$ENGINE" stop --time 1 nukelab-redis > /dev/null
+    _wait_container_stopped nukelab-redis 60 || die "redis did not stop"
+}
+
+_start_redis() {
+    "$ENGINE" start nukelab-redis > /dev/null
+    _wait_redis_ready || die "redis did not become ready after the interruption"
+    REDIS_INTERRUPTED=false
+}
+
 _stop_worker() {
     step "Stopping celery-worker for controlled admission"
     "$ENGINE" stop --time 5 nukelab-celery-worker > /dev/null
@@ -673,10 +716,11 @@ _start_worker() {
 }
 
 _stop_worker_for_checkpoint() {
-    step "Stopping celery-worker at the recorded checkpoint"
-    "$ENGINE" stop --time 1 nukelab-celery-worker > /dev/null
+    step "Hard-killing celery-worker at the recorded checkpoint"
+    "$ENGINE" stop --signal KILL --time 0 nukelab-celery-worker > /dev/null
     _wait_container_stopped nukelab-celery-worker 60 \
         || die "celery-worker did not stop at the recorded checkpoint"
+    _assert_eq "interrupted worker exit" "$("$ENGINE" inspect --format '{{.State.ExitCode}}' nukelab-celery-worker)" "137"
     WORKER_INTERRUPTED=true
 }
 
@@ -813,6 +857,7 @@ create = 0
 start = 0
 die = 0
 destroy = 0
+helper = {"create": 0, "start": 0, "die": 0, "destroy": 0}
 with open(path, encoding="utf-8") as handle:
     for line in handle:
         line = line.strip()
@@ -824,6 +869,11 @@ with open(path, encoding="utf-8") as handle:
             continue
         actor = event.get("Actor") or {}
         attributes = actor.get("Attributes") or {}
+        action = event.get("Action")
+        if attributes.get("nukelab.batch.prep") == job_id:
+            if action in helper:
+                helper[action] += 1
+            continue
         event_job_id = attributes.get("nukelab.job.id")
         if not event_job_id:
             name = (attributes.get("name") or "").lstrip("/")
@@ -832,7 +882,6 @@ with open(path, encoding="utf-8") as handle:
                 event_job_id = name[len(prefix) :]
         if event_job_id != job_id:
             continue
-        action = event.get("Action")
         actor_id = actor.get("ID")
         if action == "create":
             create += 1
@@ -851,6 +900,7 @@ print(
             "start": start,
             "die": die,
             "destroy": destroy,
+            "helper": helper,
             "create_ids": sorted(value for value in create_ids if value),
             "start_ids": sorted(value for value in start_ids if value),
         },
@@ -1227,8 +1277,8 @@ _wait_reserved_checkpoint() {
     local deadline=$((SECONDS + timeout))
     local row=""
     while [ "$SECONDS" -lt "$deadline" ]; do
-        row="$(_db_scalar "SELECT state || '|' || reservation_active::text || '|' || coalesce(create_requested_at::text, '') || '|' || coalesce(container_id, '') FROM batch_jobs WHERE id = '${JOB_ID}'")"
-        if [ "$row" = "starting|true||" ]; then
+        row="$(_db_scalar "SELECT state || '|' || reservation_active::text || '|' || coalesce(prepare_requested_at::text, '') || '|' || coalesce(create_requested_at::text, '') || '|' || coalesce(container_id, '') FROM batch_jobs WHERE id = '${JOB_ID}'")"
+        if [ "$row" = "starting|true|||" ]; then
             return 0
         fi
         sleep "$WATCH_INTERVAL_SECONDS"
@@ -1337,7 +1387,7 @@ print((json.loads(sys.argv[1]).get("start_ids") or [""])[0])
         "billing=${billing}" \
         "interrupt=${INTERRUPT_TARGET}" \
         "checkpoint=running" \
-        "commit=$(git rev-parse HEAD 2> /dev/null || echo unknown)" \
+        "commit=${SOURCE_COMMIT}" \
         "engine=${ENGINE}" \
         "engine_version=$("$ENGINE" version --format '{{.Server.Version}}')" \
         "image=${RUNTIME_IMAGE}" \
@@ -1369,17 +1419,79 @@ print((json.loads(sys.argv[1]).get("start_ids") or [""])[0])
     ok "Scenario ${label} passed: one runtime, one terminal result, one released guard"
 }
 
+_build_prep_fixture() {
+    local context="${TMP_DIR}/helper-image"
+    mkdir -p "$context"
+    PREP_IMAGE="nukelab-e2e-runtime:jobs-prep-${STAMP,,}"
+    cat > "${context}/Dockerfile" << 'EOF'
+ARG RUNTIME_IMAGE
+FROM ${RUNTIME_IMAGE}
+USER root
+RUN mv /bin/chmod /bin/chmod-real
+COPY --chmod=0755 chmod /bin/chmod
+EOF
+    cat > "${context}/chmod" << 'EOF'
+#!/bin/sh
+if [ "$#" = 2 ] && [ "$1" = 0777 ] && [ "$2" = /work ]; then
+    trap 'exit 0' TERM INT
+    sleep 300 &
+    wait
+    exit 1
+fi
+exec /bin/chmod-real "$@"
+EOF
+    "$ENGINE" build --build-arg "RUNTIME_IMAGE=${RUNTIME_IMAGE}" -t "$PREP_IMAGE" "$context" > /dev/null
+}
+
+_advance_checkpoint() {
+    local target="$1"
+    local deadline=$((SECONDS + 90))
+    local reached=""
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        case "$target" in
+            helper_present)
+                HELPER_ID="$("$ENGINE" ps --no-trunc --filter "label=nukelab.batch.prep=${JOB_ID}" --format '{{.ID}}')"
+                [ -z "$HELPER_ID" ] || return 0
+                ;;
+            prepared)
+                reached="$(_db_scalar "SELECT count(*) FROM batch_jobs WHERE id = '${JOB_ID}' AND prepared_at IS NOT NULL AND create_requested_at IS NULL")"
+                [ "$reached" != 1 ] || return 0
+                ;;
+            created)
+                if _wait_job_container_exists 1; then
+                    return 0
+                fi
+                ;;
+            missing_start)
+                reached="$(_db_scalar "SELECT count(*) FROM batch_jobs WHERE id = '${JOB_ID}' AND start_requested_at IS NOT NULL AND started_at IS NULL")"
+                if [ "$reached" = 1 ] && _wait_job_container_running 1; then
+                    return 0
+                fi
+                ;;
+        esac
+        if _wait_gate_waiting 2; then
+            _gate_release_and_reacquire
+            _wait_gate_held 30 || die "Admission gate did not reacquire while seeking ${target}"
+        fi
+    done
+    die "Job ${JOB_ID} did not reach the ${target} checkpoint"
+}
+
 _run_gated_scenario() {
     local label="$1"
     local stage="$2"
     local plan_id="$3"
     local job_argv='["/bin/sh","-c","printf drill-gated-ok > /work/drill-output.txt"]'
     local max_runtime=60
-    if [ "$stage" = "start_requested" ]; then
+    if [ "$stage" = "start_requested" ] || [ "$stage" = "missing_start" ]; then
         job_argv='["/bin/sh","-c","sleep 20; printf drill-start-requested-ok > /work/start-requested.txt"]'
     fi
 
     _create_volume "$label"
+    if [ "$stage" = "helper_present" ]; then
+        _build_prep_fixture
+        RUNTIME_IMAGE="$PREP_IMAGE" _seed_fixture
+    fi
     _stop_worker
     _stop_beat
     _reset_broker
@@ -1397,80 +1509,66 @@ _run_gated_scenario() {
     _wait_reserved_checkpoint 30 \
         || die "Reserved checkpoint changed while the worker was gated"
 
-    local checkpoint="reserved"
-    if [ "$stage" = "prepared" ] || [ "$stage" = "created" ] || [ "$stage" = "start_requested" ]; then
-        local prepare_deadline=$((SECONDS + 90))
-        while [ "$SECONDS" -lt "$prepare_deadline" ]; do
-            _wait_gate_waiting 30 || true
-            _gate_release_and_reacquire
-            if _wait_until_create_claim 20; then
-                break
-            fi
-            _wait_gate_held 30 || true
-        done
-        _wait_until_create_claim 1 \
-            || die "Job ${JOB_ID} did not record the create claim after the gate release"
-        _wait_gate_held 30 \
-            || die "Admission gate did not reacquire before preparation"
-        _wait_gate_waiting 90 \
-            || die "Worker did not block at pre-create after preparation"
-        checkpoint="prepared"
-    fi
-
-    if [ "$stage" = "created" ] || [ "$stage" = "start_requested" ]; then
-        local create_deadline=$((SECONDS + 90))
-        while [ "$SECONDS" -lt "$create_deadline" ]; do
-            if _wait_job_container_exists 1; then
-                break
-            fi
-            if _wait_gate_waiting 10; then
-                _gate_release_and_reacquire
-                if _wait_job_container_exists 20; then
-                    break
-                fi
-                _wait_gate_held 30 || true
+    local checkpoint="$stage"
+    case "$stage" in
+        helper_present | prepared | created)
+            _advance_checkpoint "$stage"
+            ;;
+        start_requested | missing_start)
+            _advance_checkpoint "created"
+            if [ "$stage" = "missing_start" ]; then
+                _advance_checkpoint "missing_start"
             else
-                sleep 0.2
+                checkpoint="created"
             fi
-        done
-        _wait_job_container_exists 1 \
-            || die "Job ${JOB_ID} did not create the main container after pre-create"
-        _wait_gate_held 30 \
-            || die "Admission gate did not reacquire before the start checkpoint"
-        if [ "$stage" = "created" ]; then
-            local created_running=""
-            created_running="$("$ENGINE" inspect --format '{{.State.Running}}' "$CONTAINER_ID" 2> /dev/null || true)"
-            _assert_eq "created container running" "$created_running" "false"
-        fi
-        checkpoint="created"
-    fi
+            ;;
+    esac
 
     local cp_row=""
     local cp_state=""
     local cp_reserved=""
+    local cp_prepare=""
+    local cp_prepared=""
     local cp_create=""
     local cp_start=""
     local cp_container=""
     local cp_started=""
     cp_row="$(
-        _db_scalar "SELECT state || '|' || reservation_active::text || '|' || coalesce(create_requested_at::text, '') || '|' || coalesce(start_requested_at::text, '') || '|' || coalesce(container_id, '') || '|' || coalesce(started_at::text, '') FROM batch_jobs WHERE id = '${JOB_ID}'"
+        _db_scalar "SELECT state || '|' || reservation_active::text || '|' || coalesce(prepare_requested_at::text, '') || '|' || coalesce(prepared_at::text, '') || '|' || coalesce(create_requested_at::text, '') || '|' || coalesce(start_requested_at::text, '') || '|' || coalesce(container_id, '') || '|' || coalesce(started_at::text, '') FROM batch_jobs WHERE id = '${JOB_ID}'"
     )"
     _assert_nonempty "checkpoint job row" "$cp_row"
-    IFS='|' read -r cp_state cp_reserved cp_create cp_start cp_container cp_started <<< "$cp_row"
+    IFS='|' read -r cp_state cp_reserved cp_prepare cp_prepared cp_create cp_start cp_container cp_started <<< "$cp_row"
     _assert_eq "checkpoint job state" "$cp_state" "starting"
-    _assert_eq "checkpoint start request" "$cp_start" ""
+    _assert_eq "checkpoint observed start" "$cp_started" ""
+    if [ "$stage" != "missing_start" ]; then
+        _assert_eq "checkpoint start request" "$cp_start" ""
+    fi
     _assert_eq "checkpoint reservation" "$cp_reserved" "true"
     case "$stage" in
         reserved)
+            _assert_eq "reserved preparation request" "$cp_prepare" ""
             _assert_eq "reserved create request" "$cp_create" ""
             _assert_eq "reserved container identity" "$cp_container" ""
             ;;
-        prepared)
-            _assert_nonempty "prepared create request" "$cp_create"
-            _assert_eq "prepared container identity" "$cp_container" ""
+        helper_present)
+            _assert_nonempty "helper preparation request" "$cp_prepare"
+            _assert_eq "preparation acknowledgement" "$cp_prepared" ""
+            _assert_eq "helper checkpoint main create request" "$cp_create" ""
+            _assert_eq "helper checkpoint main identity" "$cp_container" ""
             ;;
-        created | start_requested)
-            _assert_nonempty "created create request" "$cp_create"
+        prepared)
+            _assert_nonempty "prepared preparation request" "$cp_prepare"
+            _assert_nonempty "preparation acknowledgement" "$cp_prepared"
+            _assert_eq "prepared main create request" "$cp_create" ""
+            _assert_eq "prepared main identity" "$cp_container" ""
+            _assert_eq "prepared helper count" "$("$ENGINE" ps -aq --filter "label=nukelab.batch.prep=${JOB_ID}")" ""
+            ;;
+        created | start_requested | missing_start)
+            _assert_nonempty "created main create request" "$cp_create"
+            if [ "$stage" = "missing_start" ]; then
+                _assert_nonempty "unobserved start request" "$cp_start"
+                _assert_eq "recorded runtime identity" "$cp_container" "$CONTAINER_ID"
+            fi
             ;;
     esac
 
@@ -1493,21 +1591,26 @@ _run_gated_scenario() {
         return 0
     fi
 
-    # Interrupt the worker before releasing the gate, so no create/start can be
-    # issued after the checkpoint evidence is recorded. A manual stop keeps the
-    # container down; a kill would let the compose restart policy race the
-    # cancellation.
+    # Keep new daemon requests behind the gate until the interrupted worker is gone.
     INTERRUPT_AT_MS="$(_now_ms)"
     _stop_worker_for_checkpoint
     _gate_stop
+
+    if [ "$stage" = "missing_start" ]; then
+        _finish_missing_start "$label"
+        return
+    fi
+    if [ "$stage" = "helper_present" ]; then
+        _assert_eq "orphan helper still running" "$("$ENGINE" inspect --format '{{.State.Running}}' "$HELPER_ID")" "true"
+    fi
 
     _api POST "/api/jobs/${JOB_ID}/cancel" "$ADMIN_TOKEN" ""
     _assert_eq "job cancel status" "$HTTP_STATUS" "200"
     _start_worker
     _start_beat
 
-    _wait_job_decision "$DRILL_TIMEOUT_SECONDS" \
-        || die "Job ${JOB_ID} did not reach a decision after the ${stage} interruption"
+    _wait_terminal_result "$DRILL_TIMEOUT_SECONDS" \
+        || die "Job ${JOB_ID} did not prove a terminal result after the ${stage} interruption"
     TERMINAL_AT_MS="$(_now_ms)"
 
     _api GET "/api/jobs/${JOB_ID}" "$ADMIN_TOKEN"
@@ -1534,38 +1637,27 @@ _run_gated_scenario() {
     _api GET "/api/jobs/${JOB_ID}" "$ADMIN_TOKEN"
     _assert_eq "final job status" "$HTTP_STATUS" "200"
     _assert_eq "final job state" "$(_json_path "$HTTP_BODY" state)" "$DB_STATE"
+    case "$DB_STATE" in
+        cancelled | failed) ;;
+        *) die "Unexpected job state after ${stage} interruption: ${DB_STATE}" ;;
+    esac
     _assert_eq "job rows" "$(_db_scalar "SELECT count(*) FROM batch_jobs WHERE id = '${JOB_ID}'")" "1"
     _assert_eq "volume guard rows" "$DB_GUARDS" "1"
     _assert_eq "volume guard kind" "$DB_GUARD_KIND" "job_writer"
 
-    local settlement="retained_recovery"
-    local cleanup="purged_recovery"
-    local terminal_results=0
-    case "$DB_STATE" in
-        cancelled | failed)
-            settlement="terminal"
-            cleanup="terminal"
-            terminal_results=1
-            _assert_nonempty "database result timestamp" "$DB_RESULT_AT"
-            _assert_eq "reservation released" "$DB_RESERVED" "false"
-            _assert_zero_cost_billing
-            _assert_eq "negative credit transactions" "$DB_NEGATIVE_TRANSACTIONS" "0"
-            _assert_nonempty "volume guard completion" "$DB_GUARD_COMPLETED"
-            _assert_eq "volume guard state" "$DB_GUARD_STATE" "failed"
-            _assert_eq "database cleanup state" "$DB_CLEANUP" "complete"
-            ;;
-        recovery_required)
-            settlement="retained_recovery"
-            _assert_eq "reservation retained" "$DB_RESERVED" "true"
-            _assert_eq "volume guard state" "$DB_GUARD_STATE" "reserved"
-            _assert_eq "volume guard completion" "$DB_GUARD_COMPLETED" ""
-            _assert_zero_cost_billing
-            _assert_eq "negative credit transactions" "$DB_NEGATIVE_TRANSACTIONS" "0"
-            ;;
-        *)
-            die "Unexpected job state after ${stage} interruption: ${DB_STATE}"
-            ;;
-    esac
+    _assert_nonempty "database result timestamp" "$DB_RESULT_AT"
+    _assert_eq "reservation released" "$DB_RESERVED" "false"
+    _assert_zero_cost_billing
+    _assert_eq "negative credit transactions" "$DB_NEGATIVE_TRANSACTIONS" "0"
+    _assert_nonempty "volume guard completion" "$DB_GUARD_COMPLETED"
+    _assert_eq "volume guard state" "$DB_GUARD_STATE" "failed"
+    _assert_eq "database cleanup state" "$DB_CLEANUP" "complete"
+    if [ "$stage" = "helper_present" ] || [ "$stage" = "prepared" ]; then
+        _assert_eq "helper create events" "$(_json_path "$event_summary" helper.create)" "1"
+        _assert_eq "helper start events" "$(_json_path "$event_summary" helper.start)" "1"
+        _assert_eq "helper destroy events" "$(_json_path "$event_summary" helper.destroy)" "1"
+        _assert_eq "remaining helper containers" "$("$ENGINE" ps -aq --filter "label=nukelab.batch.prep=${JOB_ID}")" ""
+    fi
 
     if [ "$stage" = "created" ]; then
         _assert_eq "runtime create events" "$EVENT_CREATES" "1"
@@ -1577,15 +1669,19 @@ _run_gated_scenario() {
         "scenario=${stage}" \
         "billing=zero_cost" \
         "interrupt=worker" \
-        "interrupt_method=stop" \
+        "interrupt_method=kill" \
         "checkpoint=${checkpoint}" \
-        "commit=$(git rev-parse HEAD 2> /dev/null || echo unknown)" \
+        "commit=${SOURCE_COMMIT}" \
         "engine=${ENGINE}" \
         "engine_version=$("$ENGINE" version --format '{{.Server.Version}}')" \
-        "image=${RUNTIME_IMAGE}" \
-        "image_id=$(image_identity)" \
+        "image=${PREP_IMAGE:-$RUNTIME_IMAGE}" \
+        "image_id=$(RUNTIME_IMAGE="${PREP_IMAGE:-$RUNTIME_IMAGE}" image_identity)" \
         "job=${JOB_ID}" \
         "state_at_interrupt=${cp_state}" \
+        "prepare_requested_at=${cp_prepare:+true}" \
+        "prepare_acknowledged=${cp_prepared:+true}" \
+        "helper_present_at_interrupt=${HELPER_ID:+true}" \
+        "helper_destroy_events=$(_json_path "$event_summary" helper.destroy)" \
         "create_requested_at=${cp_create:+true}" \
         "container_id_recorded=${cp_container:+true}" \
         "docker_container_present=${CONTAINER_ID:+true}" \
@@ -1600,34 +1696,20 @@ _run_gated_scenario() {
         "start_events=${EVENT_STARTS}" \
         "die_events=${EVENT_DIES}" \
         "destroy_events=${EVENT_DESTROYS}" \
-        "terminal_results=${terminal_results}" \
+        "terminal_results=1" \
         "observed_state=${DB_STATE}" \
-        "settlement=${settlement}" \
+        "settlement=terminal" \
         "volume_guards=${DB_GUARDS}" \
         "guard_state=${DB_GUARD_STATE}" \
-        "cleanup=${cleanup}"
+        "cleanup=terminal"
 
-    if [ "$settlement" = "terminal" ]; then
-        _cleanup_job_resources "terminal"
-        ok "Scenario ${label} passed: zero starts, terminal zero-usage result, one released guard"
-    else
-        _cleanup_job_resources "purge"
-        ok "Scenario ${label} passed: zero starts, retained recovery protection (honest ambiguity)"
+    _cleanup_job_resources "terminal"
+    if [ "$stage" = "helper_present" ]; then
+        "$ENGINE" image rm "$PREP_IMAGE" > /dev/null
+        PREP_IMAGE=""
+        _seed_fixture
     fi
-}
-
-_wait_until_create_claim() {
-    local timeout="${1:-90}"
-    local deadline=$((SECONDS + timeout))
-    local create_at=""
-    while [ "$SECONDS" -lt "$deadline" ]; do
-        create_at="$(_db_scalar "SELECT coalesce(create_requested_at::text, '') FROM batch_jobs WHERE id = '${JOB_ID}'")"
-        if [ -n "$create_at" ]; then
-            return 0
-        fi
-        sleep "$WATCH_INTERVAL_SECONDS"
-    done
-    return 1
+    ok "Scenario ${label} passed: zero workload starts, one terminal result, one released guard"
 }
 
 _finish_started_scenario() {
@@ -1670,7 +1752,7 @@ _finish_started_scenario() {
         "billing=zero_cost" \
         "interrupt=${INTERRUPT_TARGET}" \
         "checkpoint=${checkpoint}" \
-        "commit=$(git rev-parse HEAD 2> /dev/null || echo unknown)" \
+        "commit=${SOURCE_COMMIT}" \
         "engine=${ENGINE}" \
         "engine_version=$("$ENGINE" version --format '{{.Server.Version}}')" \
         "image=${RUNTIME_IMAGE}" \
@@ -1693,16 +1775,96 @@ _finish_started_scenario() {
     ok "Scenario ${label} passed: one start, one terminal result, one released guard"
 }
 
+_finish_missing_start() {
+    local label="$1"
+    _job_facts
+    local original_hold="$DB_HOLD_AMOUNT"
+    local original_balance="$DB_BALANCE"
+    _assert_eq "paid hold exists before runtime loss" "$DB_HOLD_STATE" "held"
+
+    step "Simulating loss of a runtime with a recorded but unobserved start"
+    "$ENGINE" rm -f "$CONTAINER_ID" > /dev/null
+    _start_worker
+    _start_beat
+    _wait_job_state "recovery_required" "$DRILL_TIMEOUT_SECONDS" \
+        || die "Job ${JOB_ID} did not retain paid recovery protection"
+    TERMINAL_AT_MS="$(_now_ms)"
+
+    _api POST "/api/admin/jobs/${JOB_ID}/reconcile" "$ADMIN_TOKEN" '{"reason":"Check unavailable runtime for this disposable drill"}'
+    _assert_eq "proof-only reconciliation status" "$HTTP_STATUS" "409"
+    _assert_eq "proof-only reconciliation code" "$(_json_path "$HTTP_BODY" detail.code)" "proof_insufficient"
+    _job_facts
+    _assert_eq "retained reason" "$DB_REASON" "settlement_evidence_untrusted"
+    _assert_eq "retained reservation" "$DB_RESERVED" "true"
+    _assert_eq "retained result timestamp" "$DB_RESULT_AT" ""
+    _assert_eq "retained guard count" "$DB_GUARDS" "1"
+    _assert_eq "retained guard kind" "$DB_GUARD_KIND" "job_writer"
+    _assert_eq "retained guard state" "$DB_GUARD_STATE" "reserved"
+    _assert_eq "retained guard completion" "$DB_GUARD_COMPLETED" ""
+    _assert_eq "retained billing state" "$DB_BILLING_STATE" "held"
+    _assert_eq "retained hold state" "$DB_HOLD_STATE" "held"
+    _assert_eq "retained hold amount" "$DB_HOLD_AMOUNT" "$original_hold"
+    _assert_eq "unchanged credit balance" "$DB_BALANCE" "$original_balance"
+    _assert_eq "job usage ledger entries" "$DB_USAGE_COUNT" "0"
+
+    _stop_events
+    local event_summary=""
+    event_summary="$(_events_summary)"
+    _assert_eq "runtime create events" "$(_json_path "$event_summary" create)" "1"
+    _assert_eq "runtime start events" "$(_json_path "$event_summary" start)" "1"
+    _assert_eq "runtime destroy events" "$(_json_path "$event_summary" destroy)" "1"
+    _write_evidence "$label" \
+        "scenario=missing_start" \
+        "billing=paid" \
+        "interrupt=worker" \
+        "commit=${SOURCE_COMMIT}" \
+        "job=${JOB_ID}" \
+        "start_requested_at=true" \
+        "started_at_interrupt=false" \
+        "create_events=1" \
+        "start_events=1" \
+        "destroy_events=1" \
+        "admin_reconcile_code=proof_insufficient" \
+        "interrupt_to_decision_ms=$((TERMINAL_AT_MS - INTERRUPT_AT_MS))" \
+        "observed_state=${DB_STATE}" \
+        "reason_code=${DB_REASON}" \
+        "reservation_active=${DB_RESERVED}" \
+        "hold_amount=${DB_HOLD_AMOUNT}" \
+        "hold_state=${DB_HOLD_STATE}" \
+        "balance_unchanged=true" \
+        "usage_count=${DB_USAGE_COUNT}" \
+        "guard_state=${DB_GUARD_STATE}" \
+        "terminal_results=0" \
+        "cleanup=purged_recovery"
+    _cleanup_job_resources "purge"
+    ok "Scenario ${label} passed: missing start evidence retained reservation, guard, balance, and hold"
+}
+
 _run_post_execution_scenario() {
     local label="$1"
     local plan_id="$2"
+    local scenario="$3"
     local job_argv='["/bin/sh","-c","sleep 10; printf drill-post-execution-ok > /work/post-execution.txt"]'
+    local state="succeeded"
+    local guard_state="succeeded"
+    local expected_reason=""
+    local expected_exit=0
+    local interrupt="worker"
+    local watchdog_runtime=""
+    local max_runtime=60
+    if [ "$scenario" = "watchdog" ]; then
+        job_argv='["/bin/sleep","300"]'
+        state="failed"
+        guard_state="failed"
+        expected_reason="runtime_unverifiable"
+        interrupt="worker_beat_broker"
+    fi
 
     _create_volume "$label"
     _stop_worker
     _stop_beat
     _reset_broker
-    _submit_job "$label" "$plan_id" 60 "$job_argv"
+    _submit_job "$label" "$plan_id" "$max_runtime" "$job_argv"
     _manual_dispatch
     _wait_reserved_checkpoint 90 \
         || die "Job ${JOB_ID} did not reach the reserved checkpoint"
@@ -1712,16 +1874,55 @@ _run_post_execution_scenario() {
     _wait_job_container_running 120 \
         || die "Job ${JOB_ID} did not start a runtime"
 
+    if [ "$scenario" = "watchdog" ]; then
+        _wait_job_state "running" 30 || die "Job ${JOB_ID} start was not observed"
+        STATE_AT_INTERRUPT="running"
+        INTERRUPT_AT_MS="$(_now_ms)"
+        _stop_worker_for_checkpoint
+        _stop_redis
+    fi
     _wait_job_container_exited 120 \
-        || die "Job ${JOB_ID} did not exit before the post-execution interruption"
+        || die "Job ${JOB_ID} did not exit at the ${scenario} checkpoint"
+
+    if [ "$scenario" = "watchdog" ]; then
+        local watchdog_row=""
+        local watchdog_start=""
+        local watchdog_finish=""
+        watchdog_row="$("$ENGINE" inspect --format '{{.State.ExitCode}}|{{.State.StartedAt}}|{{.State.FinishedAt}}' "$CONTAINER_ID")"
+        IFS='|' read -r expected_exit watchdog_start watchdog_finish <<< "$watchdog_row"
+        case "$expected_exit" in
+            124 | 137) ;;
+            *) die "Expected a watchdog-compatible daemon exit, got ${expected_exit}" ;;
+        esac
+        watchdog_runtime="$(
+            python3 - "$watchdog_start" "$watchdog_finish" "$max_runtime" << 'PY'
+from datetime import datetime
+from sys import argv
+
+started = datetime.fromisoformat(argv[1])
+finished = datetime.fromisoformat(argv[2])
+limit = int(argv[3])
+seconds = (finished - started).total_seconds()
+if not limit - 1 <= seconds <= limit + 15:
+    raise SystemExit(f"Watchdog runtime {seconds:.3f}s outside bounded deadline window")
+print(f"{seconds:.3f}")
+PY
+        )"
+        _wait_container_stopped nukelab-celery-worker 5 || die "Worker restarted during watchdog observation"
+        _wait_container_stopped nukelab-celery-beat 5 || die "Beat restarted during watchdog observation"
+        _wait_container_stopped nukelab-redis 5 || die "Redis restarted during watchdog observation"
+    fi
 
     local result_before=""
     result_before="$(_db_scalar "SELECT coalesce(result_recorded_at::text, '') FROM batch_jobs WHERE id = '${JOB_ID}'")"
     _assert_eq "terminal result before interruption" "$result_before" ""
-    STATE_AT_INTERRUPT="$(_db_scalar "SELECT state FROM batch_jobs WHERE id = '${JOB_ID}'")"
-
-    INTERRUPT_AT_MS="$(_now_ms)"
-    _stop_worker_for_checkpoint
+    if [ "$scenario" = "watchdog" ]; then
+        _start_redis
+    else
+        STATE_AT_INTERRUPT="$(_db_scalar "SELECT state FROM batch_jobs WHERE id = '${JOB_ID}'")"
+        INTERRUPT_AT_MS="$(_now_ms)"
+        _stop_worker_for_checkpoint
+    fi
     _start_worker
     _start_beat
 
@@ -1731,21 +1932,22 @@ _run_post_execution_scenario() {
 
     _api GET "/api/jobs/${JOB_ID}" "$ADMIN_TOKEN"
     _assert_eq "final job status" "$HTTP_STATUS" "200"
-    _assert_eq "final job state" "$(_json_path "$HTTP_BODY" state)" "succeeded"
-    _assert_eq "final job outcome" "$(_json_path "$HTTP_BODY" result.outcome_code)" "succeeded"
-    _assert_eq "final job exit code" "$(_json_path "$HTTP_BODY" result.exit_code)" "0"
+    _assert_eq "final job state" "$(_json_path "$HTTP_BODY" state)" "$state"
+    _assert_eq "final job outcome" "$(_json_path "$HTTP_BODY" result.outcome_code)" "$state"
+    _assert_eq "final job exit code" "$(_json_path "$HTTP_BODY" result.exit_code)" "$expected_exit"
 
     _wait_cleanup || die "Job ${JOB_ID} cleanup did not complete"
     _job_facts
     _assert_eq "job rows" "$(_db_scalar "SELECT count(*) FROM batch_jobs WHERE id = '${JOB_ID}'")" "1"
-    _assert_eq "database job state" "$DB_STATE" "succeeded"
-    _assert_eq "database outcome" "$DB_OUTCOME" "succeeded"
-    _assert_eq "database exit code" "$DB_EXIT" "0"
+    _assert_eq "database job state" "$DB_STATE" "$state"
+    _assert_eq "database outcome" "$DB_OUTCOME" "$state"
+    _assert_eq "database exit code" "$DB_EXIT" "$expected_exit"
+    _assert_eq "database terminal reason" "$DB_REASON" "$expected_reason"
     _assert_nonempty "database result timestamp" "$DB_RESULT_AT"
     _assert_nonempty "database start timestamp" "$DB_STARTED_AT"
     _assert_eq "reservation released" "$DB_RESERVED" "false"
     _assert_eq "volume guard rows" "$DB_GUARDS" "1"
-    _assert_eq "volume guard state" "$DB_GUARD_STATE" "succeeded"
+    _assert_eq "volume guard state" "$DB_GUARD_STATE" "$guard_state"
     _assert_nonempty "volume guard completion" "$DB_GUARD_COMPLETED"
     _assert_eq "database cleanup state" "$DB_CLEANUP" "complete"
     _assert_zero_cost_billing
@@ -1763,12 +1965,12 @@ _run_post_execution_scenario() {
     _assert_eq "runtime die events" "$EVENT_DIES" "1"
 
     _write_evidence "$label" \
-        "scenario=post_execution" \
+        "scenario=${scenario}" \
         "billing=zero_cost" \
-        "interrupt=worker" \
-        "interrupt_method=stop" \
-        "checkpoint=post_execution" \
-        "commit=$(git rev-parse HEAD 2> /dev/null || echo unknown)" \
+        "interrupt=${interrupt}" \
+        "interrupt_method=kill" \
+        "checkpoint=${scenario}" \
+        "commit=${SOURCE_COMMIT}" \
         "engine=${ENGINE}" \
         "engine_version=$("$ENGINE" version --format '{{.Server.Version}}')" \
         "image=${RUNTIME_IMAGE}" \
@@ -1782,6 +1984,9 @@ _run_post_execution_scenario() {
         "die_events=${EVENT_DIES}" \
         "terminal_results=1" \
         "observed_state=${DB_STATE}" \
+        "reason_code=${DB_REASON}" \
+        "exit_code=${DB_EXIT}" \
+        "watchdog_runtime_seconds=${watchdog_runtime}" \
         "state_at_interrupt=${STATE_AT_INTERRUPT:-running}" \
         "create_requested_at=${DB_CREATE_AT:+true}" \
         "start_requested_at=${DB_START_AT:+true}" \
@@ -1790,7 +1995,7 @@ _run_post_execution_scenario() {
         "guard_state=${DB_GUARD_STATE}" \
         "cleanup_state=${DB_CLEANUP}"
     _cleanup_job_resources "terminal"
-    ok "Scenario ${label} passed: natural result preserved, one start, one terminal row"
+    ok "Scenario ${label} passed: one start, one terminal result, one released guard"
 }
 
 _run_before_admission_scenario() {
@@ -1854,7 +2059,7 @@ _run_before_admission_scenario() {
         "billing=zero_cost" \
         "interrupt=broker_before_admission" \
         "checkpoint=before_admission" \
-        "commit=$(git rev-parse HEAD 2> /dev/null || echo unknown)" \
+        "commit=${SOURCE_COMMIT}" \
         "engine=${ENGINE}" \
         "engine_version=$("$ENGINE" version --format '{{.Server.Version}}')" \
         "image=${RUNTIME_IMAGE}" \
@@ -1882,10 +2087,12 @@ _run_one_scenario() {
     local billing="$2"
     local label=""
     label="$(_scenario_label "$scenario" "$billing")"
+    ACTIVE_LABEL="$label"
 
     _login
     _start_events
     CONTAINER_ID=""
+    HELPER_ID=""
     STATE_AT_INTERRUPT=""
     case "$scenario" in
         running)
@@ -1895,11 +2102,14 @@ _run_one_scenario() {
             fi
             _run_running_scenario "$label" "$plan_id" "$billing"
             ;;
-        reserved | prepared | created | start_requested)
+        reserved | helper_present | prepared | created | start_requested)
             _run_gated_scenario "$label" "$scenario" "$PLAN_ID"
             ;;
-        post_execution)
-            _run_post_execution_scenario "$label" "$PLAN_ID"
+        missing_start)
+            _run_gated_scenario "$label" "$scenario" "$PAID_PLAN_ID"
+            ;;
+        post_execution | watchdog)
+            _run_post_execution_scenario "$label" "$PLAN_ID" "$scenario"
             ;;
         before_admission)
             _run_before_admission_scenario "$label" "$PLAN_ID"
@@ -1912,15 +2122,15 @@ _run_one_scenario() {
 }
 
 _run_all_scenarios() {
-    local -a sequence=(running reserved prepared created start_requested post_execution before_admission)
     local scenario=""
-    for scenario in "${sequence[@]}"; do
+    for scenario in "${ZERO_COST_SCENARIOS[@]}"; do
         _run_one_scenario "$scenario" "zero_cost"
     done
 
     _api GET "/api/jobs/capabilities" "$ADMIN_TOKEN"
     if [ "$(_json_path "$HTTP_BODY" billing_mode)" = "paid" ]; then
         _run_one_scenario "running" "paid"
+        _run_one_scenario "missing_start" "paid"
     else
         warn "Skipping the paid interruption scenario: paid plans are disabled on this stack"
         _write_evidence "running-paid" \
@@ -1928,21 +2138,21 @@ _run_all_scenarios() {
             "billing=paid" \
             "skipped=true" \
             "reason=paid_plans_disabled" \
-            "commit=$(git rev-parse HEAD 2> /dev/null || echo unknown)"
+            "commit=${SOURCE_COMMIT}"
     fi
 }
 
 _validate_selection() {
     case "$SCENARIO" in
-        running | reserved | prepared | created | start_requested | post_execution | before_admission | all) ;;
+        running | reserved | helper_present | prepared | created | start_requested | missing_start | post_execution | watchdog | before_admission | all) ;;
         *) die "Unsupported --scenario value: ${SCENARIO}" ;;
     esac
     case "$BILLING" in
         zero_cost | paid) ;;
         *) die "Unsupported --billing value: ${BILLING}" ;;
     esac
-    if [ "$BILLING" = "paid" ] && [ "$SCENARIO" != "running" ] && [ "$SCENARIO" != "all" ]; then
-        die "--billing paid is only supported with --scenario running or all"
+    if [ "$BILLING" = "paid" ] && [ "$SCENARIO" != "running" ] && [ "$SCENARIO" != "missing_start" ] && [ "$SCENARIO" != "all" ]; then
+        die "--billing paid is only supported with --scenario running, missing_start, or all"
     fi
     case "$INTERRUPT_TARGET" in
         worker | broker) ;;
@@ -2007,6 +2217,8 @@ while [ $# -gt 0 ]; do
 done
 
 case "$SCENARIO" in
+    helper-present | helper_present) SCENARIO="helper_present" ;;
+    missing-start | missing_start) SCENARIO="missing_start" ;;
     start-requested | start_requested) SCENARIO="start_requested" ;;
     post-execution | post_execution) SCENARIO="post_execution" ;;
     before-admission | before_admission) SCENARIO="before_admission" ;;
@@ -2015,6 +2227,9 @@ case "$BILLING" in
     zero-cost | zero_cost) BILLING="zero_cost" ;;
     paid) BILLING="paid" ;;
 esac
+if [ "$SCENARIO" = "missing_start" ]; then
+    BILLING="paid"
+fi
 
 _validate_selection
 
@@ -2035,9 +2250,8 @@ fi
 _preflight
 
 if [ "$DRY_RUN" = true ]; then
-    local_sequence="running reserved prepared created start_requested post_execution before_admission"
     if [ "$SCENARIO" = "all" ]; then
-        log "Dry run: would run scenarios ${local_sequence} and, when paid plans are enabled, running with --billing paid"
+        log "Dry run: would run scenarios ${ZERO_COST_SCENARIOS[*]} and, when paid plans are enabled, running and missing_start with paid billing"
     else
         log "Dry run: would run scenario ${SCENARIO} with ${BILLING} billing and ${INTERRUPT_TARGET} interruption"
     fi
@@ -2050,7 +2264,7 @@ if [ "$DRY_RUN" = true ]; then
         "scenario=${SCENARIO}" \
         "billing=${BILLING}" \
         "interrupt=${INTERRUPT_TARGET}" \
-        "commit=$(git rev-parse HEAD 2> /dev/null || echo unknown)"
+        "commit=${SOURCE_COMMIT}"
     exit 0
 fi
 

@@ -18,10 +18,13 @@ on:
           - all
           - running
           - reserved
+          - helper_present
           - prepared
           - created
           - start_requested
+          - missing_start
           - post_execution
+          - watchdog
           - before_admission
         default: all
       billing:
