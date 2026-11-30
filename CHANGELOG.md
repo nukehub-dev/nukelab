@@ -87,6 +87,14 @@ section.
 
 ### Fixed
 
+- Batch recovery keeps protections for unresolved daemon requests, recovers an
+  exact orphan preparation helper, and requires explicit execution evidence for
+  paid settlement. Routine running-job polling uses one Docker inspect.
+- XFS quota ownership survives concurrent allocations and prevents another
+  volume's project limit from being overwritten or removed. Required batch
+  admission checks the exact daemon volume outside its database transaction.
+- Stopped-server plan moves recheck eligibility before assignment and preserve
+  the original configuration if the move fails or is interrupted.
 - Terminal release now requires fresh, exact runtime proof (fence, container
   identity, create/start checkpoints, executor claim, helper absence, and
   observation age). A stale job heartbeat or ambiguous daemon evidence no

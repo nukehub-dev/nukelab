@@ -313,8 +313,8 @@ history.
   cascaded for owned child rows, or set to null for optional references.
 - Alembic revisions form exactly one head. Migration tests assert the single
   head, and mixed or branched heads are unsupported for deployment. The batch
-  job additions extend the chain through `a3b8c1d4e5f6`, including
-  `server_plans.allow_servers` and `server_plans.allow_batch_jobs`.
+  job additions extend the chain through `d42cf30ea917`, including plan
+  availability flags and separate batch preparation checkpoints.
 
 `credit_holds` stores one authorization per paid batch job: owner/job references,
 held amount, state (`held`/`settled`/`released`), captured charge, unpaid

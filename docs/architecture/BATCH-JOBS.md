@@ -48,8 +48,8 @@ cohort, so removing access does not erase existing history.
 - Public state: `queued`, `starting`, `running`, `cancelling`,
   `recovery_required`, `succeeded`, `failed`, `cancelled`, `timed_out`,
   `expired`; plus a sanitized `reason_code`.
-- Checkpoints: queue expiry, reservation, create request, start request, start
-  observation, runtime deadline, stop request, finish.
+- Checkpoints cover queue expiry, reservation, preparation request and resolution,
+  create request, start request and observation, deadline, stop request and finish.
 - Immutable submission snapshots for the approved revision, plan values, and
   volume display identity.
 - Reservation and exclusion: `reservation_active`, reserved CPU/memory/disk,
@@ -74,8 +74,8 @@ authorizations; `(user_id, state)` serves spendable-balance sums.
 
 The migrations are `b7d4e1c9a2f5` (tables/indexes), `e2c7a9f4d6b1`
 (reservation columns and `job_writer` exclusion), `f1a2b3c4d5e6` (billing
-journal and `credit_holds`), and `a3b8c1d4e5f6` (plan availability flags). The
-current Alembic head is `a3b8c1d4e5f6`. See
+journal and `credit_holds`), `a3b8c1d4e5f6` (plan availability flags), and
+`d42cf30ea917` (preparation checkpoints). See
 [DATA-MODEL.md](DATA-MODEL.md) for field-level detail.
 
 ## Lifecycle
@@ -158,14 +158,15 @@ platform. The same proof applies to an approved toolchain image. A missing
 artifact fails the queued job without reserving anything. A `preload_only`
 registry policy never pulls during this step.
 
-Also outside the lock, admission proves the exact selected volume: its declared
-cap and known usage fit the plan's disk allocation, and — when
-`BATCH_JOBS_REQUIRE_STORAGE_ENFORCEMENT=true` — the volume's `_data` path has a
-positive XFS project hard limit on the expected backing filesystem with project
-inheritance. Native quota queries never run under the admission lock. A capacity
-overflow fails `quota_exceeded`; missing or unprovable required enforcement
-leaves the job queued. Volume creation/update applies quota before committing the
-capacity row.
+Admission snapshots the selected volume and plan disk limit, closes the database
+transaction, and checks the snapshot before taking the admission lock. When
+`BATCH_JOBS_REQUIRE_STORAGE_ENFORCEMENT=true`, the daemon's named volume must
+resolve to the verified local XFS directory. The directory must inherit its
+owned project ID and have a positive hard limit matching the declared capacity.
+Native checks run off the event loop with bounded concurrency. Optional mode
+uses capacity accounting without a native quota probe. A capacity overflow
+fails `quota_exceeded`. Missing or unprovable required enforcement leaves the
+job queued.
 
 Under the admission lock, admission rechecks:
 
@@ -176,7 +177,7 @@ Under the admission lock, admission rechecks:
 - for a paid plan, one `held` authorization whose amount matches
   `authorized_credits` and a freshly locked user balance that still covers it;
 - owned private active volume and availability;
-- selected-volume identity, declared cap, known usage and enforcement policy
+- selected-volume identity, change timestamp, declared cap, known usage and policy
   still match the pre-lock proof; otherwise the job remains queued;
 - per-owner active cap and the optional fleet cap (submission separately bounds
   the queued count under the same admission lock);
@@ -210,10 +211,12 @@ bounded observed interval:
   `[0, max_runtime_seconds]`; reconciliation lag cannot inflate the bill.
 - `charge = min(authorized, max(1, ceil(rate × seconds / 3600)))` for a started
   paid job. The unused authorization is refunded.
-- A started job with missing, invalid or reverse-ordered timestamps raises
-  `settlement_evidence_untrusted` before any write. The fenced terminal
-  transaction rolls back and the reservation, guard and hold stay protected for
-  recovery; evidence is never coerced to zero.
+- A missing runtime after a possible start leaves execution unknown. Unknown,
+  unavailable or contradictory execution evidence moves a paid job to
+  `recovery_required` with `settlement_evidence_untrusted`. Settlement waits
+  for the exact runtime to establish that it never started or to supply a
+  trustworthy start-to-finish interval. The reservation, guard, hold, balance
+  and ledger remain protected during recovery.
 - A charge may consume only the balance not reserved by other active holds. The
   captured charge is clamped to that spendable amount and any remainder is
   stored as unpaid debt without raising.
@@ -264,38 +267,33 @@ image, and name before any stop, start adoption, or finalization.
 
 ## Monitoring and finalization
 
-`monitor_batch_jobs` scans bounded active rows, oldest heartbeat first. It
-inspects the recorded runtime and the deterministic name; an ambiguous identity
-requires recovery. It may start a created container that has no start
-checkpoint, but never creates another runtime after a create checkpoint. A
-batch-job heartbeat may adopt the task executor's fenced claim at dispatch
-handoff; launch, backup, and restore heartbeats refresh only their own claim.
+`monitor_batch_jobs` scans bounded active rows, oldest heartbeat first. For an
+already observed running job it checks the immutable container ID with one Docker
+inspect. Adoption, uncertainty and release also check the deterministic name and
+preparation helper. Heartbeats refresh their own fenced claim. Execution changes
+claims at a separately checked transition.
 
-Finalization is one fenced transaction owned by
-`BatchJobAdmissionService.release_terminal()`: it writes the terminal
-state/outcome/exit code and observed runtime identity, stores the bounded log
-payload, settles the credit hold from the observed runtime, and releases the
-volume guard. Every production lane calls it through
-`BatchJobFinalizer.finalize(..., proof=JobReleaseProof)`; the finalizer re-checks
-the freshly locked row for fence, reservation, state, executor claim, container
-identity, create/start checkpoints, helper absence, and observation age before
-mutating. A stale, mismatched, or ambiguous proof retains the reservation,
-volume guard, and hold and moves the row to `recovery_required`. When the same
-live fenced executor observes that no runtime exists after a pre-create cancel,
-a definitive start failure, or a confirmed stop, it may witness its own
-absence; the finalizer accepts that witness only while the process still owns
-the row's executor claim, so a handoff or restart invalidates it.
-Repeated terminal release is idempotent and never rewrites the recorded result.
-An OOM kill is recorded as failed and a nonzero exit as `nonzero_exit`; deadline
-expiry requires the daemon's actual finish timestamp plus a positively applied
-stop, so a natural early exit with code 124/137 stays a nonzero result. Missing
-exit evidence is `runtime_unverifiable`.
+`BatchJobFinalizer` writes the terminal state, daemon evidence, bounded logs,
+credit settlement and guard release in one fenced transaction. Monitor and
+admin reconciliation use the same release rules. The finalizer compares the
+observation's original job state, fence, executor, volume and runtime identity,
+and operation checkpoints under admission. A material change requires a fresh
+observation. A live executor can witness its own resolved operation only while
+it owns the recorded claim. Repeated finalization returns the recorded result.
 
-A created-but-unstarted object is resolved by exact identity and fence: the
-runtime records the object, deletes it without force, re-proves absence, and
-journals a zero-usage cancel or start failure. Absence is accepted only when a
-recorded create claim is older than `BATCH_JOBS_STOP_TIMEOUT_SECONDS` and the
-executor claim is resolved; otherwise recovery is retained.
+Preparation and main create have separate durable checkpoints. When the
+original executor is proved stopped, recovery can clean up an exact prep helper
+identified by its image, job and fence labels, name and writable `/work` mount.
+After cleanup, it re-inspects the daemon before releasing protection. An
+unacknowledged request can still complete after executor death. A missing
+container or helper during that window keeps the reservation, guard and hold.
+An exact never-started job container can be removed safely by ID and verified
+absent before a zero-usage result. Removal conflicts retain recovery.
+
+OOM is reported from daemon evidence. A confirmed deadline stop uses the
+daemon's finish timestamp. An early natural exit with code 124 or 137 stays
+`nonzero_exit`. If the independent watchdog and the workload could account for
+the same exit at the deadline, the cause is reported as `runtime_unverifiable`.
 
 Container cleanup is separate from the result. `cleanup_state` starts `pending`;
 the finalizer attempts deletion, records attempts, and leaves a retained
@@ -303,30 +301,24 @@ container for a bounded retry. A cleanup failure never changes the execution
 outcome. Cleanup also verifies job labels before deleting a name match.
 
 `reconcile_batch_jobs` inspects stale starting/running/cancelling rows and
-retries bounded cleanup. A stale heartbeat is an inspection trigger, not
-termination proof; there is no TTL takeover. A retained pre-start job is
-re-evaluated when the worker container is absent, stopped, restarted, or
-replaced on the same incarnation; cancellation or an aged create claim then
-settles zero usage. A job with an observed start remains retained. A persistent
+retries bounded cleanup. A stale heartbeat schedules inspection. A dead worker
+or a known successor can establish executor liveness, while a separately
+resolved daemon operation is required for release. A persistent
 `batch_jobs_recovery_scan_cursor` rotates
 the stale page and state-anchored retry eligibility so unresolved rows cannot
 occupy every tick. The scan also persists bounded, identifier-free freshness
 state in `system_settings` (`batch_jobs_recovery_scan_state`). Worker startup
-refuses journal work when `batch_jobs` lacks `executor_id`, `heartbeat_at`,
-`state`, or `fencing_token`.
+refuses journal work when required fencing, liveness or preparation columns
+are missing.
 
 Celery Beat schedules `dispatch_batch_jobs`, `monitor_batch_jobs`,
 `reconcile_batch_jobs`, and the bounded `purge_batch_job_logs` using the
 `BATCH_JOBS_*_INTERVAL_SECONDS` settings. Metrics expose queued, active,
 recovery-required, and cleanup-pending job gauges.
 
-Executed or otherwise ambiguous `recovery_required` rows are settled through
-the proof-only admin reconcile route; a retained pre-start row may first settle
-automatically once worker-container replacement is proved. The route reruns a
-read-only classifier and then invokes the same proof-bearing fenced finalizer. The classifier accepts an exited runtime
-with its recorded identity and exit evidence, or an absent runtime behind a
-recorded create/start checkpoint when the executor claim is resolved. Running,
-unrecorded, mismatched, or otherwise ambiguous evidence returns 409
+The proof-only admin reconcile route reruns the shared evidence checks and
+invokes the fenced finalizer. Running, unrecorded, mismatched or unresolved
+runtime operations return 409
 `proof_insufficient` and changes nothing. A non-`recovery_required` active row
 returns 409 `job_not_reconcilable`; an already-terminal row is an idempotent
 200. The route audits an `attempt` before mutation and the truthful

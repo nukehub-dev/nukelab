@@ -596,10 +596,12 @@ reservation and volume guard; inspect it in `/jobs` or `/admin/jobs` and follow
 the [uncertain-work procedure](#113-investigating-uncertain-work). An operator
 with `jobs:write_all` (or the legacy `operations:manage_all`) and `ADMIN_ACCESS`
 can open the job in `/admin/jobs` and choose **Reconcile**. The action requires a
-bounded reason and reruns the read-only classifier; it applies only an exited
-runtime with recorded identity and exit evidence, or an absent runtime behind a
-recorded checkpoint with a stale executor claim. A 409 `proof_insufficient`
-means nothing changed and the guard remains. A queued, starting, or running job
+bounded reason and rechecks the runtime journal and daemon. A 409
+`proof_insufficient` means protection remains in place. An absent runtime with
+an unresolved create or start request needs stronger daemon evidence, even when
+the worker has stopped. `settlement_evidence_untrusted` also requires an exact
+runtime that proves it never started or supplies a trustworthy execution
+interval. A queued, starting, or running job
 can instead be cancelled with a recorded reason: queued work becomes terminal
 and releases its full hold, while started work keeps its reservation, volume
 guard, and hold until verified termination. `recovery_required` is
@@ -611,6 +613,22 @@ Expired job logs are hidden at read time and then removed by the bounded
 cleanup state stay intact. A terminal job sends one deduplicated owner
 notification. Notification delivery failure does not change the result, reopen
 the job, or release protection.
+
+#### XFS project ownership
+
+Use one shared directory for `XFS_PROJECTS_FILE` on the backend and worker.
+Back up the projects map and its `.owners` registry together with the platform
+data. Reserve the platform project ID range from other quota allocators and
+quiesce quota writers before rollback.
+
+For a detached volume with a quota conflict, inventory the projects map and
+ownership registry read-only. Compare each affected `_data` root's project ID
+and inheritance with `xfs_io -c stat` and its hard cap with
+`xfs_quota -x -c 'report -p -b -n' <mountpoint>`. Restore affected data into
+distinct new private volumes and verify each independent limit. Once the old
+roots are detached and accounted for, retire them and their stale entries.
+Leave a shared project limit in place until every root using it is accounted
+for.
 
 ## 12. Registry verification and environment revisions
 
