@@ -7,8 +7,10 @@ import uuid
 from unittest import mock
 
 import pytest
-from sqlalchemy import select
+from fastapi import HTTPException
+from sqlalchemy import func, select
 
+from app.config import settings
 from app.models.server import Server
 from app.models.server_volume import ServerVolume
 from app.models.shared_workspace import SharedWorkspace
@@ -727,3 +729,196 @@ class TestUpdateVolumeSize:
         assert size == 777
         await db_session.refresh(vol)
         assert vol.size_bytes == 777
+
+
+class TestVolumeQuotaApplication:
+    """Quota installation must finish before a capacity row becomes visible."""
+
+    @pytest.mark.asyncio
+    async def test_create_volume_applies_quota_before_commit(
+        self, db_session, test_user, monkeypatch
+    ):
+        client = mock.AsyncMock()
+        monkeypatch.setattr(
+            "app.services.volume_service.get_container_client",
+            mock.AsyncMock(return_value=client),
+        )
+        monkeypatch.setattr(settings, "xfs_quota_enabled", True)
+        monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", False)
+        order = []
+
+        async def fake_set_quota(_driver, _id, name, size):
+            order.append(("quota", name, size))
+            return True
+
+        monkeypatch.setattr(
+            "app.services.volume_service.xfs_quota_service.set_volume_quota", fake_set_quota
+        )
+        original_commit = db_session.commit
+
+        async def tracked_commit():
+            order.append(("commit",))
+            return await original_commit()
+
+        monkeypatch.setattr(db_session, "commit", tracked_commit)
+
+        volume = await VolumeService(db_session).create_volume(
+            name="quota-order-vol",
+            display_name="Quota order",
+            owner_id=str(test_user.id),
+            max_size_bytes=1024**3,
+        )
+
+        assert volume.name == "quota-order-vol"
+        assert order[0] == ("quota", "quota-order-vol", 1024**3)
+        assert order[1] == ("commit",)
+
+    @pytest.mark.asyncio
+    async def test_create_volume_fails_closed_when_required_quota_fails(
+        self, db_session, test_user, monkeypatch
+    ):
+        client = mock.AsyncMock()
+
+        async def create(name, *, labels):
+            client.get_volume.side_effect = [{"Name": name, "Labels": labels}, None]
+
+        client.create_volume.side_effect = create
+        monkeypatch.setattr(
+            "app.services.volume_service.get_container_client",
+            mock.AsyncMock(return_value=client),
+        )
+        monkeypatch.setattr(settings, "xfs_quota_enabled", True)
+        monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", True)
+        monkeypatch.setattr(
+            "app.services.volume_service.xfs_quota_service.set_volume_quota",
+            mock.AsyncMock(return_value=False),
+        )
+
+        with pytest.raises(HTTPException) as failure:
+            await VolumeService(db_session).create_volume(
+                name="quota-required-vol",
+                display_name="Quota required",
+                owner_id=str(test_user.id),
+                max_size_bytes=1024**3,
+            )
+
+        assert failure.value.status_code == 503
+        assert failure.value.detail == {"code": "volume_quota_unavailable"}
+        client.delete_volume.assert_awaited_once_with("quota-required-vol")
+        assert (
+            await db_session.scalar(
+                select(func.count()).select_from(Volume).where(Volume.name == "quota-required-vol")
+            )
+            == 0
+        )
+
+    @pytest.mark.asyncio
+    async def test_create_volume_keeps_optional_fallback_when_quota_fails(
+        self, db_session, test_user, monkeypatch
+    ):
+        client = mock.AsyncMock()
+        monkeypatch.setattr(
+            "app.services.volume_service.get_container_client",
+            mock.AsyncMock(return_value=client),
+        )
+        monkeypatch.setattr(settings, "xfs_quota_enabled", True)
+        monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", False)
+        monkeypatch.setattr(
+            "app.services.volume_service.xfs_quota_service.set_volume_quota",
+            mock.AsyncMock(return_value=False),
+        )
+
+        volume = await VolumeService(db_session).create_volume(
+            name="quota-optional-vol",
+            display_name="Quota optional",
+            owner_id=str(test_user.id),
+            max_size_bytes=1024**3,
+        )
+
+        assert volume.max_size_bytes == 1024**3
+        client.delete_volume.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_update_volume_fails_closed_when_required_quota_fails(
+        self, db_session, vol_service, test_user, monkeypatch
+    ):
+        volume = Volume(
+            name="quota-update-required",
+            display_name="Quota update",
+            owner_id=test_user.id,
+            max_size_bytes=1024**3,
+            size_bytes=0,
+        )
+        db_session.add(volume)
+        await db_session.commit()
+        await db_session.refresh(volume)
+        monkeypatch.setattr("app.services.volume_service.get_container_client", mock.AsyncMock())
+        monkeypatch.setattr(settings, "xfs_quota_enabled", True)
+        monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", True)
+        monkeypatch.setattr(
+            "app.services.volume_service.xfs_quota_service.set_volume_quota",
+            mock.AsyncMock(return_value=False),
+        )
+
+        with pytest.raises(HTTPException) as failure:
+            await vol_service.update_volume(str(volume.id), max_size_bytes=2 * 1024**3)
+
+        assert failure.value.status_code == 503
+        assert failure.value.detail == {"code": "volume_quota_unavailable"}
+        await db_session.refresh(volume)
+        assert volume.max_size_bytes == 1024**3
+
+    @pytest.mark.asyncio
+    async def test_update_volume_keeps_optional_fallback_when_quota_fails(
+        self, db_session, vol_service, test_user, monkeypatch
+    ):
+        volume = Volume(
+            name="quota-update-optional",
+            display_name="Quota update optional",
+            owner_id=test_user.id,
+            max_size_bytes=1024**3,
+            size_bytes=0,
+        )
+        db_session.add(volume)
+        await db_session.commit()
+        await db_session.refresh(volume)
+        monkeypatch.setattr("app.services.volume_service.get_container_client", mock.AsyncMock())
+        monkeypatch.setattr(settings, "xfs_quota_enabled", True)
+        monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", False)
+        monkeypatch.setattr(
+            "app.services.volume_service.xfs_quota_service.set_volume_quota",
+            mock.AsyncMock(return_value=False),
+        )
+
+        updated = await vol_service.update_volume(str(volume.id), max_size_bytes=2 * 1024**3)
+
+        assert updated is not None
+        assert updated.max_size_bytes == 2 * 1024**3
+
+    @pytest.mark.asyncio
+    async def test_create_volume_survives_quota_exception_in_optional_mode(
+        self, db_session, test_user, monkeypatch
+    ):
+        client = mock.AsyncMock()
+        monkeypatch.setattr(
+            "app.services.volume_service.get_container_client",
+            mock.AsyncMock(return_value=client),
+        )
+        monkeypatch.setattr(settings, "xfs_quota_enabled", True)
+        monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", False)
+
+        async def broken(*_args):
+            raise OSError("xfs_quota disappeared")
+
+        monkeypatch.setattr(
+            "app.services.volume_service.xfs_quota_service.set_volume_quota", broken
+        )
+
+        volume = await VolumeService(db_session).create_volume(
+            name="quota-exception-vol",
+            display_name="Quota exception",
+            owner_id=str(test_user.id),
+            max_size_bytes=1024**3,
+        )
+
+        assert volume.max_size_bytes == 1024**3

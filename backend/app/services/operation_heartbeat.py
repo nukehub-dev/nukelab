@@ -22,12 +22,13 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
-from sqlalchemy import Table, update
+from sqlalchemy import Table, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.core.logging import get_logger
 from app.core.time_utils import utc_now
+from app.models.batch_job import BatchJob
 from app.models.server_launch_operation import ServerLaunchOperation
 from app.models.volume_backup import VolumeBackup
 from app.models.volume_restore import VolumeRestore
@@ -41,24 +42,31 @@ SessionFactory = Callable[[], AsyncSession]
 class _OperationTarget:
     table: Table
     state_column: str
-    active_state: str
+    active_states: tuple[str, ...]
 
+
+_JOB_HEARTBEAT_STATES = ("starting", "running", "cancelling")
 
 _TARGETS: dict[str, _OperationTarget] = {
     "launch": _OperationTarget(
         table=ServerLaunchOperation.__table__,
         state_column="state",
-        active_state="executing",
+        active_states=("executing",),
     ),
     "backup": _OperationTarget(
         table=VolumeBackup.__table__,
         state_column="status",
-        active_state="in_progress",
+        active_states=("in_progress",),
     ),
     "restore": _OperationTarget(
         table=VolumeRestore.__table__,
         state_column="status",
-        active_state="in_progress",
+        active_states=("in_progress",),
+    ),
+    "job": _OperationTarget(
+        table=BatchJob.__table__,
+        state_column="state",
+        active_states=_JOB_HEARTBEAT_STATES,
     ),
 }
 
@@ -94,15 +102,25 @@ async def _update_heartbeat(
 ) -> bool:
     """Refresh one active fenced row; return False when it no longer matches."""
     values: dict[str, object] = {"heartbeat_at": utc_now()}
+    conditions = [
+        target.table.c.id == operation_id,
+        target.table.c.fencing_token == fencing_token,
+        target.table.c[target.state_column].in_(target.active_states),
+    ]
     if executor_id is not None:
         values["executor_id"] = executor_id
+        # Execution claims only change at explicit, locked journal checkpoints.
+        conditions.append(
+            or_(
+                target.table.c.executor_id.is_(None),
+                target.table.c.executor_id == executor_id,
+            )
+            if target.table.name != "batch_jobs"
+            else target.table.c.executor_id == executor_id
+        )
     statement = (
         update(target.table)
-        .where(
-            target.table.c.id == operation_id,
-            target.table.c.fencing_token == fencing_token,
-            target.table.c[target.state_column] == target.active_state,
-        )
+        .where(*conditions)
         .values(**values)
         .execution_options(synchronize_session=False)
     )
@@ -158,7 +176,7 @@ async def operation_heartbeat(
 ):
     """Refresh ``heartbeat_at`` while the fenced operation row stays active.
 
-    ``kind`` selects the journal table and its active state. The caller passes
+    ``kind`` selects the journal table and its active states. The caller passes
     the process executor identity from :func:`current_executor_id`; ``None``
     leaves any recorded executor unchanged and is used by tests or legacy
     paths without a registered worker heartbeat.

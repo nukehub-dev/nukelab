@@ -440,3 +440,18 @@ class TestCredentialProvider:
         assert credentials is not None
         assert credentials.username == "alice"
         assert CREDENTIALS_FILE_MALFORMED in provider.status().limitations
+
+
+def test_credential_entry_without_auth_fields_is_anonymous():
+    from app.services import registry_config as module
+
+    assert module._credentials_from_entry({"username": "user"}) == (None, False)
+    assert module._credentials_from_entry({"auth": ""}) == (None, True)
+
+
+def test_registry_key_normalization_requires_strings_and_visible_hosts(monkeypatch):
+    from app.services import registry_config as module
+
+    assert module._normalize_registry_key(1) is None
+    monkeypatch.setattr(module, "_normalize_allowed_hosts", lambda hosts: frozenset())
+    assert module._normalize_registry_key("registry.example") is None

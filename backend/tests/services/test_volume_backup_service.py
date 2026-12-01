@@ -453,13 +453,15 @@ async def test_restore_requires_configured_kernel_quota_before_activation(
     _, backup = await complete(db_session, recovery, owner)
     pending = await recovery.reserve_restore(owner, backup.id, "Bounded copy", 1024**2)
     monkeypatch.setattr("app.services.volume_backup_service.settings.xfs_quota_enabled", True)
-    setter = Mock(
+    setter = AsyncMock(
         side_effect=outcome if isinstance(outcome, Exception) else None, return_value=outcome
     )
-    monkeypatch.setattr("app.services.volume_backup_service.xfs_quota_service.set_quota", setter)
+    monkeypatch.setattr(
+        "app.services.volume_backup_service.xfs_quota_service.set_volume_quota", setter
+    )
     result = await recovery.execute_restore(pending.id)
     volume = await db_session.get(Volume, pending.destination_volume_id)
-    setter.assert_called_once_with(volume.name, 1024**2)
+    setter.assert_awaited_once_with(recovery.runtime.driver, volume.id, volume.name, 1024**2)
     if outcome is True:
         assert result.status == "completed" and volume.status == "active"
     else:

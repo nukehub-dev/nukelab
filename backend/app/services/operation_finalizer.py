@@ -78,8 +78,9 @@ from app.services.server_launch_service import (
     LaunchSuccessOutcome,
     finalize_launch_success,
 )
+from app.services.server_lifecycle_service import discard_offline_update
 from app.services.server_operation_service import ACTIVE_STATES as ACTIVE_LAUNCH_STATES
-from app.services.server_operation_service import finish_operation
+from app.services.server_operation_service import finish_operation, is_offline_update
 from app.services.volume_operation_service import ACTIVE_STATES as ACTIVE_VOLUME_STATES
 from app.services.volume_operation_service import transition_volume_operation
 
@@ -137,6 +138,7 @@ class _LaunchSnapshot:
     previous_status: str | None
     queue_id: uuid.UUID | None
     claim_token: uuid.UUID | None
+    offline_update: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,6 +335,7 @@ class OperationFinalizer:
                 previous_status=operation.previous_status,
                 queue_id=queue.id if queue is not None else None,
                 claim_token=queue.claim_token if queue is not None else None,
+                offline_update=is_offline_update(operation),
             )
 
     @staticmethod
@@ -639,6 +642,16 @@ class OperationFinalizer:
     ) -> bool:
         reason = _bounded_reason(decision.reason_code, maximum=_QUEUE_REASON_MAX)
         await self._clean()
+        if snapshot.offline_update:
+            reported_executor = decision.detail.get("executor_id") or None
+            return await discard_offline_update(
+                self.db,
+                self.driver,
+                snapshot.id,
+                snapshot.fencing_token,
+                executor_id=uuid.UUID(reported_executor) if reported_executor else None,
+                reason=reason,
+            )
         async with self.db.begin():
             await acquire_admission_lock(self.db)
             operation = await self.db.get(

@@ -67,6 +67,13 @@ and GPU guards until the exact predecessor is verified gone. Runtime mutations
 check managed owner/server labels. Reserved names derive from the stable server
 UUID rather than the display name.
 
+Availability changes share the admission lock with the final plan assignment.
+A running replacement pins its eligible target plan until the operation
+resolves. A stopped-server edit stages resources, then rechecks its target plan
+under admission before assigning it. If eligibility changes during staging or
+recovery proves the edit was interrupted, the original plan and mounts remain
+intact and the operation releases its own staged resources when safe.
+
 Queue dispatch, schedules, health restarts and lifecycle enforcement execute in
 `celery-worker`, so that container receives the same runtime/security settings as
 the API (`CONTAINER_HARDENING_ENABLED`, runtime selection, server-auth keys,

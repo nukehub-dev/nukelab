@@ -204,7 +204,7 @@ async def test_delete_retains_guard_and_metadata_when_daemon_delete_fails(db_ses
     driver.delete_volume.side_effect = ContainerDriverError("daemon unavailable", status=500)
     with (
         patch("app.services.volume_service.get_container_client", return_value=driver),
-        patch.object(xfs_quota_service, "remove_quota") as remove_quota,
+        patch.object(xfs_quota_service, "remove_volume_quota") as remove_quota,
     ):
         with pytest.raises(HTTPException) as exc_info:
             await VolumeService(db_session).delete_volume(str(volume.id))
@@ -245,7 +245,7 @@ async def test_delete_retains_guard_when_post_delete_inspection_errors(db_sessio
     )
     with (
         patch("app.services.volume_service.get_container_client", return_value=driver),
-        patch.object(xfs_quota_service, "remove_quota") as remove_quota,
+        patch.object(xfs_quota_service, "remove_volume_quota") as remove_quota,
     ):
         with pytest.raises(HTTPException) as exc_info:
             await VolumeService(db_session).delete_volume(str(volume.id))
@@ -309,7 +309,7 @@ async def test_delete_accepts_only_daemon_404_then_verified_absence(db_session, 
     driver.delete_volume.side_effect = ContainerDriverError("not found", status=404)
     with (
         patch("app.services.volume_service.get_container_client", return_value=driver),
-        patch.object(xfs_quota_service, "remove_quota") as remove_quota,
+        patch.object(xfs_quota_service, "remove_volume_quota") as remove_quota,
     ):
         assert await VolumeService(db_session).delete_volume(str(volume.id)) is True
     assert await db_session.get(Volume, volume.id, populate_existing=True) is None
@@ -319,7 +319,7 @@ async def test_delete_accepts_only_daemon_404_then_verified_absence(db_session, 
         )
         is None
     )
-    remove_quota.assert_called_once_with(volume.name)
+    remove_quota.assert_awaited_once_with(volume.name, volume.id)
 
 
 @pytest.mark.asyncio
@@ -338,7 +338,7 @@ async def test_delete_preserves_metadata_when_pre_mutation_inspection_fails(db_s
     )
     with (
         patch("app.services.volume_service.get_container_client", return_value=driver),
-        patch.object(xfs_quota_service, "remove_quota") as remove_quota,
+        patch.object(xfs_quota_service, "remove_volume_quota") as remove_quota,
     ):
         with pytest.raises(ValueError, match="runtime_inspection_unavailable"):
             await VolumeService(db_session).delete_volume(str(volume.id))

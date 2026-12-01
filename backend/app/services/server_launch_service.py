@@ -44,6 +44,7 @@ from app.schemas.environment_manifest import (
 from app.schemas.server_launch import NormalizedLaunchRequest
 from app.schemas.server_queue import QueuedServerResponse
 from app.services.admission_service import acquire_admission_lock
+from app.services.credit_hold_service import CreditHoldService
 from app.services.environment_revision_service import (
     EnvironmentRevisionService,
     fingerprint,
@@ -188,6 +189,8 @@ async def finalize_launch_success(
 
     if server.status != "starting":
         raise LaunchError("launch_in_progress")
+    if await PlanService(db).get_server_enabled_plan(outcome.request.plan_id) is None:
+        raise LaunchError("configuration_changed")
 
     for key in ("container_id", "image", "external_url", "health_status"):
         setattr(server, key, getattr(outcome, key))
@@ -309,16 +312,11 @@ class ServerLaunchService:
         )
         if owner is None or not has_permission(owner, Permission.SERVERS_WRITE_OWN):
             raise LaunchError("permission_revoked", 403)
-        plan = await self.db.scalar(
-            select(ServerPlan)
-            .where(ServerPlan.id == request.plan_id)
-            .execution_options(populate_existing=True)
-        )
-        if plan is None or not plan.is_active:
+        plans = PlanService(self.db)
+        plan = await plans.get_server_enabled_plan(request.plan_id)
+        if plan is None:
             raise LaunchError("configuration_changed")
-        if not await PlanService(self.db).can_user_use_plan(
-            str(plan.id), owner.role, str(owner.id)
-        ):
+        if not await plans.can_user_use_plan(str(plan.id), owner.role, str(owner.id)):
             raise LaunchError("permission_revoked", 403)
         environment = await self.db.scalar(
             select(EnvironmentTemplate)
@@ -555,7 +553,9 @@ class ServerLaunchService:
                 )
             )["allowed"]:
                 raise LaunchError("quota_exceeded", 429)
-            if settings.credits_enabled and (owner.nuke_balance or 0) < (plan.cost_per_hour or 0):
+            if settings.credits_enabled and await CreditHoldService.spendable_balance(
+                self.db, owner.id
+            ) < (plan.cost_per_hour or 0):
                 raise LaunchError("insufficient_credits", 402)
             mounts = await validate_launch_volumes(
                 self.db,
@@ -889,6 +889,11 @@ class ServerLaunchService:
                 or server.user_id != reservation.owner_id
             ):
                 raise LaunchError("launch_in_progress")
+            if (
+                await PlanService(self.db).get_server_enabled_plan(reservation.request.plan_id)
+                is None
+            ):
+                raise LaunchError("configuration_changed")
             desired = {uuid.UUID(mount["volume_id"]) for mount in operation.mounts}
             prior_ids = set(
                 (
@@ -977,14 +982,20 @@ class ServerLaunchService:
                     labels={
                         "nukelab.managed": "true",
                         "nukelab.user.id": str(reservation.owner_id),
+                        "nukelab.volume.id": mount["volume_id"],
                     },
                 )
-                if mount.get("max_size_bytes"):
-                    quota_set = xfs_quota_service.set_quota(
-                        mount["volume_name"], mount["max_size_bytes"]
+                if (
+                    settings.xfs_quota_enabled
+                    and mount.get("max_size_bytes")
+                    and not await xfs_quota_service.set_volume_quota(
+                        self.driver,
+                        uuid.UUID(mount["volume_id"]),
+                        mount["volume_name"],
+                        mount["max_size_bytes"],
                     )
-                    if settings.xfs_quota_enabled and not quota_set:
-                        raise LaunchError("volume_quota_unavailable", 503)
+                ):
+                    raise LaunchError("volume_quota_unavailable", 503)
         # Spawner receives only service-resolved volume names; no new DB/client loop.
         spawned = await self.spawner.spawn(
             user_id=str(reservation.owner_id),
@@ -1234,7 +1245,9 @@ class ServerLaunchService:
             revision = await self._revisions(owner_id).require_available(revision_id)
             if revision.template_id != request.environment_id:
                 raise LaunchError("revision_unavailable")
-            if settings.credits_enabled and (owner.nuke_balance or 0) < (plan.cost_per_hour or 0):
+            if settings.credits_enabled and await CreditHoldService.spendable_balance(
+                self.db, owner.id
+            ) < (plan.cost_per_hour or 0):
                 raise LaunchError("insufficient_credits", 402)
             runtime = ImageIdentity.model_validate(revision.runtime_identity)
             toolchain = (

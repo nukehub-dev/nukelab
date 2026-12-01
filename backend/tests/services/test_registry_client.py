@@ -5,6 +5,8 @@ import base64
 import hashlib
 import ipaddress
 import json
+import socket
+import time
 
 import httpx
 import pytest
@@ -21,6 +23,7 @@ from app.services.registry_client import (
     RegistryCredentials,
     RegistryError,
     RegistryResolver,
+    VerifiedImage,
     parse_reference,
 )
 
@@ -2095,3 +2098,476 @@ async def test_invalid_reference_does_not_reach_the_transport() -> None:
     assert error.value.code == REGISTRY_REFERENCE_INVALID
     assert "secret" not in str(error.value)
     assert requests == []
+
+
+# ---------------------------------------------------------------------------
+# Defensive parsing and bounded internal boundaries
+# ---------------------------------------------------------------------------
+
+
+def test_verified_image_rejects_oversized_references() -> None:
+    with pytest.raises(ValueError, match="Verified reference is too long"):
+        VerifiedImage(
+            requested_reference="demo/app:1.0",
+            verified_reference="x" * 600 + "@" + DIGEST_A,
+            manifest_digest=DIGEST_A,
+            index_digest=None,
+            descriptor_media_type=OCI_MANIFEST,
+            os="linux",
+            architecture="amd64",
+            variant=None,
+        )
+
+
+def test_parse_reference_rejects_invalid_repository_components() -> None:
+    with pytest.raises(RegistryError) as error:
+        parse_reference("example.test/Upper/Case:1.0")
+
+    assert error.value.code == REGISTRY_REFERENCE_INVALID
+
+
+async def test_resolve_maps_transport_boundary_failures(monkeypatch) -> None:
+    resolver = RegistryResolver()
+
+    async def http_failure(client, reference, requested_reference):
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr(resolver, "_resolve", http_failure)
+    with pytest.raises(RegistryError) as error:
+        await resolver.resolve(f"{PUBLIC_HOST}/demo/app:1.0")
+    assert error.value.code == REGISTRY_UNREACHABLE
+
+    async def timeout_failure(client, reference, requested_reference):
+        raise TimeoutError
+
+    monkeypatch.setattr(resolver, "_resolve", timeout_failure)
+    with pytest.raises(RegistryError) as error:
+        await resolver.resolve(f"{PUBLIC_HOST}/demo/app:1.0")
+    assert error.value.code == REGISTRY_UNREACHABLE
+    assert "timed out" in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "descriptor",
+    [
+        "not-a-dict",
+        {"platform": "linux"},
+        {"platform": {"os": 1, "architecture": "amd64"}},
+        {
+            "platform": {"os": "linux", "architecture": "amd64", "variant": 1},
+            "mediaType": OCI_MANIFEST,
+            "digest": DIGEST_A,
+        },
+        {
+            "platform": {"os": "linux", "architecture": "amd64"},
+            "mediaType": 123,
+            "digest": DIGEST_A,
+        },
+        {
+            "platform": {"os": "linux", "architecture": "amd64"},
+            "mediaType": OCI_MANIFEST,
+            "digest": 123,
+        },
+    ],
+)
+async def test_index_descriptors_with_invalid_shapes_are_bounded(descriptor) -> None:
+    index_body = _index_body([descriptor])
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return _response(index_body, OCI_INDEX)
+
+    resolver = _resolver(handler)
+    with pytest.raises(RegistryError) as error:
+        await resolver.resolve(f"{PUBLIC_HOST}/demo/app:1.0")
+
+    assert error.value.code in {
+        REGISTRY_ARTIFACT_MISMATCH,
+        REGISTRY_PLATFORM_UNAVAILABLE,
+    }
+    assert len(requests) == 1
+
+
+def _direct_manifest_handler(config_value) -> callable:
+    manifest = {
+        "schemaVersion": 2,
+        "mediaType": OCI_MANIFEST,
+        "config": config_value,
+        "layers": [],
+    }
+    manifest_body = _json_bytes(manifest)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _response(manifest_body, OCI_MANIFEST)
+
+    return handler
+
+
+@pytest.mark.parametrize(
+    ("config_value", "expected_code"),
+    [
+        ("not-a-dict", REGISTRY_PLATFORM_UNAVAILABLE),
+        ({"digest": 1, "size": 1}, REGISTRY_PLATFORM_UNAVAILABLE),
+        ({"digest": "sha256:short", "size": 1}, REGISTRY_PLATFORM_UNAVAILABLE),
+        (
+            {"digest": DIGEST_A, "size": registry_client._MAX_CONFIG_BYTES + 1},
+            REGISTRY_ARTIFACT_MISMATCH,
+        ),
+    ],
+)
+async def test_direct_manifest_config_metadata_is_bounded(config_value, expected_code) -> None:
+    resolver = _resolver(_direct_manifest_handler(config_value), platform=None)
+
+    with pytest.raises(RegistryError) as error:
+        await resolver.resolve(f"{PUBLIC_HOST}/demo/app:1.0")
+
+    assert error.value.code == expected_code
+
+
+async def test_basic_credentials_that_disappear_stop_authentication(monkeypatch) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            401,
+            headers={"WWW-Authenticate": 'Basic realm="registry"'},
+        )
+
+    resolver = _resolver(handler, credentials=RegistryCredentials("user", "secret"))
+    monkeypatch.setattr(resolver, "_basic_auth", lambda: None)
+
+    with pytest.raises(RegistryError) as error:
+        await resolver.resolve(f"{PUBLIC_HOST}/demo/app:1.0")
+
+    assert error.value.code == REGISTRY_AUTH_FAILED
+
+
+async def test_unknown_bearer_challenge_fails_authentication(monkeypatch) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401)
+
+    resolver = _resolver(handler)
+    monkeypatch.setattr(
+        registry_client,
+        "_parse_auth_challenge",
+        lambda headers: registry_client._AuthChallenge(scheme="bearer"),
+    )
+
+    with pytest.raises(RegistryError) as error:
+        await resolver.resolve(f"{PUBLIC_HOST}/demo/app:1.0")
+
+    assert error.value.code == REGISTRY_AUTH_FAILED
+
+
+async def test_cached_token_is_invalidated_after_a_rejection() -> None:
+    reference = parse_reference(f"{PUBLIC_HOST}/demo/app:1.0")
+    key = registry_client._TokenKey(
+        registry=reference.registry,
+        repository=reference.repository,
+        realm=REALM,
+        service=None,
+        scope=None,
+    )
+    stale = registry_client._CachedToken(token="stale-token", expires_at=time.monotonic() + 300)
+    _, _, index_body, _, _ = _image_manifest()
+    index_body = _index_body([])
+    token_requests = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal token_requests
+        if request.url.path == "/token":
+            token_requests += 1
+            return httpx.Response(200, json={"token": "fresh-token"})
+        if request.headers.get("authorization") != "Bearer fresh-token":
+            return httpx.Response(
+                401,
+                headers={"WWW-Authenticate": f'Bearer realm="{REALM}"'},
+            )
+        return _response(index_body, OCI_INDEX)
+
+    resolver = _resolver(handler)
+    resolver._token_cache[key] = stale
+
+    with pytest.raises(RegistryError) as error:
+        await resolver.resolve(f"{PUBLIC_HOST}/demo/app:1.0")
+
+    # The stale token was dropped, the replacement was requested, and the empty
+    # index still cannot satisfy a platform selection.
+    assert error.value.code == REGISTRY_PLATFORM_UNAVAILABLE
+    assert token_requests == 1
+    assert resolver._token_cache[key].token == "fresh-token"
+
+
+async def test_get_token_requires_a_bearer_realm_and_honours_a_live_cache() -> None:
+    resolver = RegistryResolver()
+    reference = parse_reference(f"{PUBLIC_HOST}/demo/app:1.0")
+    with pytest.raises(RegistryError) as error:
+        await resolver._get_token(None, reference, registry_client._AuthChallenge(scheme="basic"))
+    assert error.value.code == REGISTRY_AUTH_FAILED
+
+    key = registry_client._TokenKey(
+        registry=reference.registry,
+        repository=reference.repository,
+        realm=REALM,
+        service="registry.test",
+        scope="repository:demo/app:pull",
+    )
+    cached = registry_client._CachedToken(token="cached", expires_at=time.monotonic() + 300)
+    resolver._token_cache[key] = cached
+    challenge = registry_client._AuthChallenge(
+        scheme="bearer",
+        realm=REALM,
+        service="registry.test",
+        scope="repository:demo/app:pull",
+    )
+    assert await resolver._get_token(None, reference, challenge) == (key, cached)
+
+
+async def test_expired_cached_token_is_replaced_from_the_token_service() -> None:
+    reference = parse_reference(f"{PUBLIC_HOST}/demo/app:1.0")
+    key = registry_client._TokenKey(
+        registry=reference.registry,
+        repository=reference.repository,
+        realm=REALM,
+        service=None,
+        scope=None,
+    )
+    resolver = RegistryResolver()
+    resolver._token_cache[key] = registry_client._CachedToken(
+        token="expired", expires_at=time.monotonic() - 1
+    )
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"token": "replacement"})
+
+    challenge = registry_client._AuthChallenge(scheme="bearer", realm=REALM)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        _, token = await resolver._get_token(client, reference, challenge)
+
+    assert token.token == "replacement"
+    assert [request.url.path for request in requests] == ["/token"]
+    assert resolver._token_cache[key].token == "replacement"
+
+
+def test_token_and_basic_host_caches_are_bounded() -> None:
+    resolver = RegistryResolver()
+    expired = registry_client._TokenKey(
+        registry="expired.example", repository="app", realm=REALM, service=None, scope=None
+    )
+    resolver._token_cache[expired] = registry_client._CachedToken(token="expired", expires_at=0)
+    fresh = registry_client._TokenKey(
+        registry="fresh.example", repository="app", realm=REALM, service=None, scope=None
+    )
+    resolver._store_token(
+        fresh,
+        registry_client._CachedToken(token="fresh", expires_at=time.monotonic() + 300),
+    )
+    assert expired not in resolver._token_cache
+    assert fresh in resolver._token_cache
+
+    for index in range(registry_client._TOKEN_CACHE_LIMIT):
+        key = registry_client._TokenKey(
+            registry=f"host-{index}.example",
+            repository="app",
+            realm=REALM,
+            service=None,
+            scope=None,
+        )
+        resolver._store_token(
+            key,
+            registry_client._CachedToken(token=f"token-{index}", expires_at=time.monotonic() + 300),
+        )
+    assert len(resolver._token_cache) == registry_client._TOKEN_CACHE_LIMIT
+
+    reference = parse_reference(f"{PUBLIC_HOST}/demo/app:1.0")
+    resolver._remember_basic_host(reference)
+    resolver._remember_basic_host(reference)
+    assert resolver._basic_hosts == {PUBLIC_HOST: None}
+
+    for index in range(registry_client._AUTH_HOST_CACHE_LIMIT):
+        resolver._remember_basic_host(
+            registry_client.RegistryReference(
+                registry=f"basic-{index}.example",
+                repository="app",
+                reference="latest",
+                is_digest=False,
+            )
+        )
+    assert len(resolver._basic_hosts) == registry_client._AUTH_HOST_CACHE_LIMIT
+    assert PUBLIC_HOST not in resolver._basic_hosts
+
+
+def test_basic_auth_is_absent_without_credentials() -> None:
+    assert RegistryResolver()._basic_auth() is None
+
+
+async def test_redirect_without_location_and_redirect_loops_are_rejected() -> None:
+    requests: list[httpx.Request] = []
+
+    def missing_location(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(302)
+
+    with pytest.raises(RegistryError) as error:
+        await _resolver(missing_location).resolve(f"{PUBLIC_HOST}/demo/app:1.0")
+    assert error.value.code == REGISTRY_UNREACHABLE
+    assert len(requests) == 1
+
+    def loop(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(302, headers={"Location": request.url.path})
+
+    with pytest.raises(RegistryError) as error:
+        await _resolver(loop).resolve(f"{PUBLIC_HOST}/demo/app:1.0")
+    assert error.value.code == REGISTRY_UNREACHABLE
+    assert "Too many registry redirects" in str(error.value)
+
+
+async def test_invalid_request_urls_are_sanitized() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.InvalidURL("bad url")
+
+    with pytest.raises(RegistryError) as error:
+        await _resolver(handler).resolve(f"{PUBLIC_HOST}/demo/app:1.0")
+
+    assert error.value.code == REGISTRY_UNREACHABLE
+
+
+async def test_host_policy_rejects_an_empty_host() -> None:
+    with pytest.raises(RegistryError) as error:
+        await RegistryResolver()._check_host("   ", None)
+
+    assert error.value.code == REGISTRY_UNREACHABLE
+    assert "not permitted" in str(error.value)
+
+
+def test_split_and_validate_registry_boundaries() -> None:
+    for value in ("[::1", "[::1]extra", "host:1:2"):
+        with pytest.raises(ValueError):
+            registry_client._split_registry(value)
+
+    for value in ("[::1", "a" * 261):
+        with pytest.raises(RegistryError) as error:
+            registry_client._validate_registry(value)
+        assert error.value.code == REGISTRY_REFERENCE_INVALID
+
+
+def test_normalize_allowed_hosts_skips_blank_entries() -> None:
+    assert registry_client._normalize_allowed_hosts(
+        frozenset({" ", "registry.example"})
+    ) == frozenset({"registry.example"})
+
+
+def test_public_address_handles_ipv4_mapped_ipv6() -> None:
+    assert registry_client._is_public_address(ipaddress.ip_address("::ffff:8.8.8.8")) is True
+    assert registry_client._is_public_address(ipaddress.ip_address("::ffff:127.0.0.1")) is False
+
+
+async def test_resolve_addresses_sanitizes_lookup_and_address_failures(monkeypatch) -> None:
+    def lookup_failure(*args, **kwargs):
+        raise OSError("dns failed")
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup_failure)
+    with pytest.raises(RegistryError) as error:
+        await registry_client._resolve_addresses("registry.example", None)
+    assert error.value.code == REGISTRY_UNREACHABLE
+
+    def malformed_address(*args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("not-an-ip", 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", malformed_address)
+    assert await registry_client._resolve_addresses("registry.example", None) == []
+
+
+def test_same_origin_rejects_credentials_and_invalid_ports() -> None:
+    assert (
+        registry_client._same_origin(
+            "https://user:secret@registry.example/v2/", "https://registry.example/v2/"
+        )
+        is False
+    )
+    assert (
+        registry_client._same_origin(
+            "https://registry.example:bad/v2/", "https://registry.example/v2/"
+        )
+        is False
+    )
+    assert registry_client._same_origin("https:///v2/", "https://registry.example/v2/") is False
+
+
+async def test_read_bounded_ignores_an_invalid_content_length() -> None:
+    request = httpx.Request("GET", f"https://{PUBLIC_HOST}/v2/demo/app/manifests/1.0")
+    response = httpx.Response(
+        200,
+        headers={"Content-Length": "not-a-number"},
+        content=b"bounded",
+        request=request,
+    )
+
+    assert (
+        await registry_client._read_bounded(response, 16, REGISTRY_ARTIFACT_MISMATCH) == b"bounded"
+    )
+
+
+def test_require_ok_maps_auth_and_unsupported_statuses() -> None:
+    with pytest.raises(RegistryError) as error:
+        registry_client._require_ok(registry_client._HttpResult(403, httpx.Headers(), b""))
+    assert error.value.code == REGISTRY_AUTH_FAILED
+
+    with pytest.raises(RegistryError) as error:
+        registry_client._require_ok(registry_client._HttpResult(418, httpx.Headers(), b""))
+    assert error.value.code == REGISTRY_UNREACHABLE
+
+
+class _HeaderList:
+    def __init__(self, values):
+        self.values = values
+
+    def get_list(self, name: str):
+        return self.values
+
+
+def test_parse_auth_challenge_rejects_malformed_parameters() -> None:
+    assert registry_client._parse_auth_challenge(_HeaderList([None])) is None
+    assert registry_client._parse_auth_challenge(_HeaderList(['Bearer realm="bad realm"'])) is None
+    assert (
+        registry_client._parse_auth_challenge(
+            _HeaderList([f'Bearer realm="{REALM}",service="' + "s" * 513 + '"'])
+        )
+        is None
+    )
+    assert (
+        registry_client._parse_auth_challenge(
+            _HeaderList([f'Bearer realm="{REALM}",scope="bad\x01scope"'])
+        )
+        is None
+    )
+
+
+def test_validate_auth_realm_rejects_unsafe_values() -> None:
+    for value in (
+        "",
+        "https://host:bad/token",
+        "http://host/token",
+        "https://user:secret@host/token",
+        "https://host/token#fragment",
+    ):
+        with pytest.raises(RegistryError) as error:
+            registry_client._validate_auth_realm(value)
+        assert error.value.code == REGISTRY_AUTH_FAILED
+
+
+def test_build_token_url_rejects_an_unparseable_realm() -> None:
+    challenge = registry_client._AuthChallenge(scheme="bearer", realm="https://[::1")
+
+    with pytest.raises(RegistryError) as error:
+        registry_client._build_token_url(challenge, "demo/app")
+
+    assert error.value.code == REGISTRY_AUTH_FAILED
+
+    with pytest.raises(RegistryError) as error:
+        registry_client._build_token_url(
+            registry_client._AuthChallenge(scheme="bearer"), "demo/app"
+        )
+    assert error.value.code == REGISTRY_AUTH_FAILED

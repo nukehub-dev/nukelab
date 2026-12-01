@@ -27,6 +27,7 @@ This directory contains all durable documentation for the NukeLab platform. Docu
 | [Components](architecture/COMPONENTS.md) | Component responsibilities and interaction matrix |
 | [Authentication and authorization](architecture/AUTH.md) | Local JWT, OAuth, and the container access proxy |
 | [Server lifecycle](architecture/SERVER-LIFECYCLE.md) | Queue admission, fenced lifecycle, provenance/recreation, heartbeats, proof-backed recovery and admin operations |
+| [Batch jobs](architecture/BATCH-JOBS.md) | Single-run job lifecycle, admission, billing, runtime profile, monitoring, interruption drill, and verification |
 | [Data model](architecture/DATA-MODEL.md) | Core entities, relationships, and schema conventions |
 | [Monitoring](architecture/MONITORING.md) | Prometheus, Grafana, Alertmanager, Jaeger, and OpenTelemetry |
 

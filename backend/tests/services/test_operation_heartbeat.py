@@ -505,3 +505,38 @@ class TestOperationHeartbeatSettings:
                 operation_heartbeat_interval_seconds=10,
                 operation_heartbeat_stale_seconds=5,
             )
+
+
+@pytest.mark.asyncio
+async def test_changed_executor_claim_stops_the_old_heartbeat(recovery_context):
+    operation_id, token = await create_launch_operation(recovery_context)
+    executor_id = uuid.uuid4()
+    replacement = uuid.uuid4()
+
+    async def load():
+        return await fetch(ServerLaunchOperation, operation_id)
+
+    async with operation_heartbeat(
+        recovery_context.session_factory,
+        kind="launch",
+        operation_id=operation_id,
+        fencing_token=token,
+        executor_id=executor_id,
+        interval=0.05,
+    ):
+        await wait_for(load, lambda row: row.executor_id == executor_id)
+
+        baseline = (await load()).heartbeat_at
+        assert baseline is not None
+        async with AsyncSession(test_engine) as db, db.begin():
+            await db.execute(
+                update(ServerLaunchOperation.__table__)
+                .where(ServerLaunchOperation.id == operation_id)
+                .values(executor_id=replacement, heartbeat_at=baseline)
+            )
+
+        await asyncio.sleep(0.2)
+        unchanged = await load()
+
+    assert unchanged.executor_id == replacement
+    assert unchanged.heartbeat_at == baseline

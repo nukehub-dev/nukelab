@@ -7,6 +7,7 @@ import copy
 import uuid
 from dataclasses import dataclass
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,11 +27,16 @@ from app.models.volume_restore import VolumeRestore
 from app.models.worker_heartbeat import WorkerHeartbeat
 from app.services.operation_reconciliation import (
     PROOF_RECOVERY_ARTIFACT,
+    PROOF_WORKER_HEARTBEAT,
+    ArtifactInspectionUnavailable,
     Liveness,
     OperationKind,
     ReconciliationService,
     RuntimeState,
     TerminalState,
+    _bounded_detail,
+    _LivenessObservation,
+    _verified_digest_is_local,
 )
 
 LOCAL_ID = "sha256:" + "a" * 64
@@ -1470,8 +1476,22 @@ def test_runtime_artifact_inspector_verifies_archive_checksum(monkeypatch, tmp_p
         )
         is False
     )
+    assert (
+        inspector.backup_archive_matches(
+            backup_id=backup_id,
+            metadata={**metadata, "compressed_bytes": len(payload) + 1},
+        )
+        is False
+    )
     archive.unlink()
     assert inspector.backup_archive_matches(backup_id=backup_id, metadata=metadata) is False
+
+    target = archive_directory / "target.tar.gz"
+    target.write_bytes(payload)
+    archive.symlink_to(target)
+    with pytest.raises(module.ArtifactInspectionUnavailable, match="unreadable"):
+        inspector.backup_archive_matches(backup_id=backup_id, metadata=metadata)
+    archive.unlink()
 
 
 @pytest.mark.asyncio
@@ -1788,3 +1808,414 @@ def test_runtime_inspector_bounds_and_metadata_errors(monkeypatch, tmp_path):
             fencing_token=uuid.uuid4(),
             maximum=1,
         )
+
+
+def test_runtime_artifact_inspector_sanitizes_storage_failures(monkeypatch):
+    from app.services import operation_reconciliation as module
+
+    monkeypatch.setattr(settings, "volume_backup_storage_path", "/private/backups")
+
+    def fail_storage(self):
+        raise RuntimeError("mount unavailable")
+
+    monkeypatch.setattr(module.VolumeRecoveryRuntime, "_storage", fail_storage)
+    inspector = module._RuntimeArtifactInspector(FakeDriver())
+    with pytest.raises(module.ArtifactInspectionUnavailable, match="storage is unavailable"):
+        inspector.read_completion(
+            kind=OperationKind.BACKUP,
+            operation_id=uuid.uuid4(),
+            backup_id=uuid.uuid4(),
+            fencing_token=uuid.uuid4(),
+            maximum=1,
+        )
+
+
+def test_bounded_detail_stops_at_the_key_limit():
+    from app.services import operation_reconciliation as module
+
+    detail = _bounded_detail({f"key-{index}": index for index in range(64)})
+    assert len(detail) == module._DETAIL_MAX_KEYS
+
+
+@pytest.mark.asyncio
+async def test_observe_liveness_reads_existing_rows_and_missing_heartbeats(db_session, test_user):
+    backup_rows = await add_backup(db_session, test_user)
+    service = ReconciliationService(db_session, FakeDriver())
+    assert await service.observe_liveness("backup", backup_rows.backup.id) is Liveness.AMBIGUOUS
+
+    rows = await add_launch(db_session, test_user, executor_id=None)
+    rows.operation.executor_id = uuid.uuid4()
+    await db_session.flush()
+    observation = await service._observe_liveness(rows.operation)
+    assert observation.liveness is Liveness.AMBIGUOUS
+    assert observation.proof_source == "worker_heartbeat_missing"
+
+
+@pytest.mark.asyncio
+async def test_observe_liveness_classifies_exited_and_stale_single_process_workers(
+    db_session, test_user
+):
+    stale = utc_now() - timedelta(seconds=120)
+    exited_executor = uuid.uuid4()
+    exited_rows = await add_launch(
+        db_session,
+        test_user,
+        executor_id=exited_executor,
+        heartbeat_at=stale,
+    )
+    driver = FakeDriver()
+    driver.containers["worker-container"] = {
+        "Id": "worker-container",
+        "Config": {"Labels": {}},
+        "State": {"Running": False, "Status": "exited"},
+    }
+    service = ReconciliationService(db_session, driver)
+    stopped = await service._observe_liveness(exited_rows.operation)
+    assert stopped.liveness is Liveness.STOPPED
+    assert stopped.proof_source == "container_incarnation"
+
+    stale_executor = uuid.uuid4()
+    stale_rows = await add_launch(
+        db_session,
+        test_user,
+        executor_id=stale_executor,
+        heartbeat_at=stale,
+        single_process_container=True,
+    )
+    driver.containers["worker-container"] = {
+        "Id": "worker-container",
+        "Config": {"Labels": {}},
+        "State": {"Running": True, "Status": "running", "StartedAt": HEARTBEAT_STARTED_AT},
+    }
+    ambiguous = await service._observe_liveness(stale_rows.operation)
+    assert ambiguous.liveness is Liveness.AMBIGUOUS
+    assert ambiguous.proof_source == "worker_heartbeat_stale"
+
+
+@pytest.mark.asyncio
+async def test_container_info_distinguishes_absent_unavailable_and_malformed_runtime(
+    db_session,
+):
+    driver = FakeDriver()
+    service = ReconciliationService(db_session, driver)
+
+    driver.containers["missing"] = None
+    assert await service._container_info("missing") == (None, "absent")
+
+    driver.unavailable = True
+    assert await service._container_info("missing") == (None, "unavailable")
+    driver.unavailable = False
+
+    driver.containers["malformed"] = "not-a-dict"
+    assert await service._container_info("malformed") == (None, "unavailable")
+
+
+@pytest.mark.asyncio
+async def test_launch_evidence_requires_a_proven_runtime_state(db_session, test_user):
+    rows = await add_launch(db_session, test_user)
+    driver = FakeDriver()
+    service = ReconciliationService(db_session, driver)
+    liveness = _LivenessObservation(Liveness.ALIVE, PROOF_WORKER_HEARTBEAT, {})
+
+    unsupported = SimpleNamespace(action="checkpoint", id=rows.operation.id)
+    unknown = await service._launch_evidence(unsupported, liveness)
+    assert unknown.reason_code == "runtime_identity_unknown"
+
+    predecessor = f"predecessor-{uuid.uuid4().hex}"
+    operation = SimpleNamespace(
+        id=rows.operation.id,
+        server_id=rows.server.id,
+        previous_container_id=predecessor,
+        action="restart",
+    )
+    driver.containers[predecessor] = {
+        "Id": f"different-{uuid.uuid4().hex}",
+        "Config": {"Labels": {}},
+        "State": {"Running": True},
+    }
+    ambiguous_predecessor = await service._launch_evidence(operation, liveness)
+    assert ambiguous_predecessor.reason_code == "predecessor_unverified"
+
+    driver.containers.pop(predecessor)
+    container_id = f"container-{uuid.uuid4().hex}"
+    driver.containers[container_id] = container_info(
+        container_id,
+        server_id=rows.server.id,
+        launch_id=rows.operation.id,
+    )
+    previous_self = SimpleNamespace(
+        id=rows.operation.id,
+        server_id=rows.server.id,
+        previous_container_id=container_id,
+        action="restart",
+    )
+    previous_running = await service._launch_evidence(previous_self, liveness)
+    assert previous_running.reason_code == "predecessor_running"
+
+    driver.containers[predecessor] = container_info(
+        predecessor,
+        server_id=rows.server.id,
+        launch_id=uuid.uuid4(),
+    )
+    driver.containers[predecessor]["Config"]["Labels"].pop("nukelab.launch.id")
+    running_predecessor = await service._launch_evidence(operation, liveness)
+    assert running_predecessor.reason_code == "predecessor_running"
+
+    driver.containers[predecessor]["Config"]["Labels"]["nukelab.server.id"] = str(uuid.uuid4())
+    ambiguous_after_exclude = await service._launch_evidence(operation, liveness)
+    assert ambiguous_after_exclude.reason_code == "predecessor_unverified"
+
+
+@pytest.mark.asyncio
+async def test_launch_evidence_rejects_missing_container_state(db_session, test_user):
+    rows = await add_launch(db_session, test_user)
+    driver = FakeDriver()
+    service = ReconciliationService(db_session, driver)
+    liveness = _LivenessObservation(Liveness.ALIVE, PROOF_WORKER_HEARTBEAT, {})
+    container_id = f"container-{uuid.uuid4().hex}"
+    operation = SimpleNamespace(
+        id=rows.operation.id,
+        server_id=rows.server.id,
+        previous_container_id=None,
+        action="create",
+        revision_id=None,
+        generation=1,
+    )
+    driver.containers[container_id] = container_info(
+        container_id,
+        server_id=rows.server.id,
+        launch_id=rows.operation.id,
+    )
+    driver.containers[container_id]["State"] = {}
+    indeterminate = await service._launch_evidence(operation, liveness)
+    assert indeterminate.reason_code == "runtime_inspection_unavailable"
+
+    driver.containers[container_id]["State"] = {"Running": False}
+    stopped = await service._launch_evidence(operation, liveness)
+    assert stopped.reason_code == "runtime_not_running"
+
+
+@pytest.mark.asyncio
+async def test_predecessor_inspection_failures_stay_ambiguous(db_session, test_user):
+    rows = await add_launch(db_session, test_user)
+    driver = FakeDriver()
+    service = ReconciliationService(db_session, driver)
+    predecessor = f"predecessor-{uuid.uuid4().hex}"
+    operation = SimpleNamespace(
+        id=rows.operation.id,
+        server_id=rows.server.id,
+        previous_container_id=predecessor,
+    )
+
+    driver.unavailable = True
+    assert await service._predecessor_observation(operation) == "ambiguous"
+
+    driver.unavailable = False
+    driver.containers[predecessor] = {
+        "Id": predecessor,
+        "Config": {"Labels": None},
+        "State": {"Running": True},
+    }
+    assert await service._predecessor_observation(operation) == "ambiguous"
+
+
+@pytest.mark.asyncio
+async def test_termination_evidence_blocks_on_predecessor_state(db_session, test_user):
+    rows = await add_launch(db_session, test_user)
+    driver = FakeDriver()
+    service = ReconciliationService(db_session, driver)
+    liveness = _LivenessObservation(Liveness.ALIVE, PROOF_WORKER_HEARTBEAT, {})
+    predecessor = f"predecessor-{uuid.uuid4().hex}"
+    operation = SimpleNamespace(
+        id=rows.operation.id,
+        server_id=rows.server.id,
+        previous_container_id=predecessor,
+        action="stop",
+    )
+
+    driver.containers[predecessor] = container_info(
+        predecessor,
+        server_id=rows.server.id,
+        launch_id=uuid.uuid4(),
+    )
+    driver.containers[predecessor]["Config"]["Labels"].pop("nukelab.launch.id")
+    running = await service._termination_evidence(operation, liveness, [])
+    assert running.reason_code == "predecessor_running"
+
+    driver.containers[predecessor]["Config"]["Labels"]["nukelab.server.id"] = str(uuid.uuid4())
+    ambiguous = await service._termination_evidence(operation, liveness, [])
+    assert ambiguous.reason_code == "predecessor_unverified"
+
+
+@pytest.mark.asyncio
+async def test_launch_container_listing_rejects_unbounded_runtime_shapes(monkeypatch):
+    from app.services.operation_reconciliation import ReconciliationService
+
+    driver = FakeDriver()
+    service = ReconciliationService(None, driver)
+
+    async def non_list(filters=None, *, all=False):
+        return {"unexpected": True}
+
+    monkeypatch.setattr(driver, "list_containers", non_list)
+    assert await service._launch_containers(uuid.uuid4()) is None
+
+    async def labels_missing(filters=None, *, all=False):
+        return [{"Id": "container", "Config": {"Labels": None}}]
+
+    monkeypatch.setattr(driver, "list_containers", labels_missing)
+    assert await service._launch_containers(uuid.uuid4()) is None
+
+
+def test_verify_launch_labels_distinguishes_mismatch_reasons(db_session, test_user):
+    service = ReconciliationService(None, FakeDriver())
+    operation = SimpleNamespace(id=uuid.uuid4(), server_id=uuid.uuid4())
+
+    assert service._verify_launch_labels(operation, {}) == "runtime_inspection_unavailable"
+    assert (
+        service._verify_launch_labels(
+            operation,
+            {"Config": {"Labels": {"nukelab.launch.id": str(uuid.uuid4())}}},
+        )
+        == "runtime_launch_mismatch"
+    )
+    assert (
+        service._verify_launch_labels(
+            operation,
+            {
+                "Config": {
+                    "Labels": {
+                        "nukelab.launch.id": str(operation.id),
+                        "nukelab.server.id": str(uuid.uuid4()),
+                    }
+                }
+            },
+        )
+        == "runtime_server_mismatch"
+    )
+
+
+@pytest.mark.asyncio
+async def test_runtime_image_and_generation_guards(db_session, test_user):
+    rows = await add_launch(db_session, test_user)
+    driver = FakeDriver()
+    service = ReconciliationService(db_session, driver)
+
+    assert (
+        await service._verify_runtime_image(
+            SimpleNamespace(revision_id=uuid.uuid4()), {"Image": LOCAL_ID}
+        )
+        == "revision_missing"
+    )
+
+    driver.images[LOCAL_ID] = "not-a-dict"
+    assert (
+        await service._verify_runtime_image(rows.operation, {"Image": LOCAL_ID})
+        == "runtime_image_unresolved"
+    )
+
+    assert await service._verify_generation(SimpleNamespace(action="stop")) is None
+
+
+@pytest.mark.asyncio
+async def test_volume_evidence_requires_bounded_artifact_metadata(db_session, test_user):
+    rows = await add_backup(db_session, test_user)
+    rows.backup.max_logical_bytes = 0
+    await db_session.flush()
+    driver = FakeDriver()
+
+    decision = await ReconciliationService(db_session, driver).inspect("backup", rows.backup.id)
+
+    assert decision.runtime_state is RuntimeState.AMBIGUOUS
+    assert decision.terminal_state is TerminalState.RECOVERY_REQUIRED
+    assert decision.reason_code == "artifact_inspection_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_volume_evidence_sanitizes_archive_inspection_failures(db_session, test_user):
+    rows = await add_backup(db_session, test_user)
+    driver = FakeDriver()
+
+    class UnreadableArchive(FakeArtifactInspector):
+        def backup_archive_matches(self, *, backup_id, metadata):
+            raise ArtifactInspectionUnavailable("archive unreadable")
+
+    decision = await ReconciliationService(
+        db_session,
+        driver,
+        artifact_inspector=UnreadableArchive(metadata=completion_metadata()),
+    ).inspect("backup", rows.backup.id)
+
+    assert decision.runtime_state is RuntimeState.AMBIGUOUS
+    assert decision.terminal_state is TerminalState.RECOVERY_REQUIRED
+    assert decision.reason_code == "artifact_inspection_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_restore_requires_a_backup_checksum_before_activation(db_session, test_user):
+    backup_rows = await add_backup(db_session, test_user)
+    restore, _ = await add_restore(db_session, test_user, backup_rows.backup)
+    backup_rows.backup.sha256 = "not-a-sha256"
+    await db_session.flush()
+    driver = FakeDriver()
+
+    decision = await ReconciliationService(
+        db_session,
+        driver,
+        artifact_inspector=FakeArtifactInspector(metadata=completion_metadata()),
+    ).inspect("restore", restore.id)
+
+    assert decision.runtime_state is RuntimeState.PRESENT
+    assert decision.terminal_state is TerminalState.RECOVERY_REQUIRED
+    assert decision.reason_code == "backup_missing"
+
+
+@pytest.mark.asyncio
+async def test_helper_observation_rejects_unavailable_identity(db_session, test_user):
+    rows = await add_backup(db_session, test_user)
+    driver = FakeDriver()
+    service = ReconciliationService(db_session, driver)
+    name = f"nukelab-recovery-{rows.backup.id}"
+
+    driver.named[name] = "missing-helper"
+    assert (
+        await service._helper_observation(rows.backup, OperationKind.BACKUP, rows.backup.id)
+        == "absent"
+    )
+
+    driver.named.pop(name)
+    driver.containers["missing-helper"] = "not-a-dict"
+    driver.named[name] = "missing-helper"
+    assert (
+        await service._helper_observation(rows.backup, OperationKind.BACKUP, rows.backup.id)
+        == "unavailable"
+    )
+
+    driver.containers["missing-helper"] = {
+        "Id": "missing-helper",
+        "Config": {"Labels": None},
+        "State": {"Running": False},
+    }
+    assert (
+        await service._helper_observation(rows.backup, OperationKind.BACKUP, rows.backup.id)
+        == "unavailable"
+    )
+
+
+def test_verified_digest_requires_a_complete_verified_identity():
+    from app.schemas.environment_manifest import ImageIdentity
+
+    local = {"repository_digests": [VERIFIED_REFERENCE]}
+
+    missing_descriptor = ImageIdentity.model_construct(
+        **(verified_identity() | {"descriptor_media_type": None})
+    )
+    assert _verified_digest_is_local(missing_descriptor, local) is False
+
+    tag_reference = ImageIdentity.model_construct(
+        **(
+            verified_identity()
+            | {"verified_reference": "registry.example.test/nukelab/runtime:latest"}
+        )
+    )
+    assert _verified_digest_is_local(tag_reference, local) is False

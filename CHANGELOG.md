@@ -14,6 +14,49 @@ section.
 
 ## [Unreleased]
 
+### Added
+
+- Single-run batch jobs for approved environments, CPU plans, and private work
+  volumes. Owners can submit and cancel jobs, follow their status, and read
+  retained results and logs from Jobs.
+- Opt-in paid batch plans reserve the maximum cost at submission, charge for
+  verified runtime, and release the unused authorization.
+- Admin Jobs gives authorized operators a cross-owner view and reason-audited
+  cancellation and reconciliation.
+- Plans can be configured for servers, batch jobs, or both. The deploy dialog
+  and dashboard preselect current catalog defaults for guided first launch.
+- Batch job completion notifications, bounded log retention, and recovery
+  metrics.
+- `./nukelabctl doctor --post-upgrade` checks deployment health, image and schema
+  compatibility, workers, and unresolved recovery rows.
+
+### Fixed
+
+- Interrupted batch operations retain reservations, volume guards, and paid
+  holds until resolved. Recovery can remove an identified preparation helper
+  or never-started container when the daemon evidence supports release.
+- XFS quota ownership keeps project IDs and hard limits independent across
+  volumes. Required batch admission verifies the exact Docker volume and its
+  kernel-enforced cap.
+- Stopped-server plan changes recheck eligibility before committing and
+  preserve the original configuration if interrupted or rejected.
+- Queued paid jobs release their credit holds at expiry even when storage
+  verification is unavailable. Server stop billing settles against locked
+  spendable credits and leaves existing job holds intact.
+- Deleting a verified legacy XFS volume clears its quota and project mapping.
+
+### Security
+
+- Batch workloads use approved immutable images, bounded resources, a
+  read-only root filesystem, and no network. The work volume is reserved for
+  the job until runtime termination is proved.
+- Job access is owner-scoped by default. Cross-owner operations require
+  explicit permissions, and interactive credit charges respect active holds.
+- Malformed batch pilot allowlists are rejected during configuration loading.
+
+Batch submission and paid plans default to disabled. See the
+[batch job rollout and drain guide](docs/operations/OPERATIONS.md#115-batch-job-rollout-and-drain).
+
 ## [2.3.0] - 2026-11-22
 
 ### Added

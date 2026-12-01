@@ -101,15 +101,15 @@ class TestErrorMapping:
     @pytest.mark.asyncio
     async def test_get_container_info_maps_docker_error(self):
         driver = DockerDriver()
-        driver.client = mock.AsyncMock()
-        driver.client.containers.get = mock.AsyncMock(
-            side_effect=aiodocker.DockerError(status=404, data={"message": "not found"})
-        )
-
-        with pytest.raises(ContainerDriverError) as exc_info:
+        driver.client = mock.Mock()
+        container = mock.Mock()
+        container.show = mock.AsyncMock(side_effect=aiodocker.DockerError(404, {"message": "gone"}))
+        driver.client.containers.container = mock.Mock(return_value=container)
+        with pytest.raises(ContainerDriverError) as exc:
             await driver.get_container_info("cid")
-
-        assert exc_info.value.status == 404
+        assert exc.value.status == 404
+        driver.client.containers.container.assert_called_once_with("cid")
+        container.show.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_start_container_maps_docker_error(self):
@@ -190,7 +190,7 @@ class TestDriverWrapperMethods:
         mock_container.show = mock.AsyncMock(
             return_value={"State": {"Running": True, "Paused": False}}
         )
-        driver.client.containers.get = mock.AsyncMock(return_value=mock_container)
+        driver.client.containers.container = mock.Mock(return_value=mock_container)
         assert await driver.get_container_status("cid") == "running"
 
         mock_container.show = mock.AsyncMock(
