@@ -286,6 +286,10 @@ class BatchJobAdmissionService:
         if job is None or job.state != "queued":
             await self.db.rollback()
             return None
+        if self._queue_deadline_passed(job, utc_now()):
+            await self.db.rollback()
+            await self._update_queued(job_id)
+            return None
         snapshot = job.revision_snapshot if isinstance(job.revision_snapshot, dict) else {}
         runtime = _parse_identity(snapshot.get("runtime_identity"))
         configuration = snapshot.get("configuration")
@@ -424,27 +428,30 @@ class BatchJobAdmissionService:
         job.reservation_active = False
         job.updated_at = now
 
-    async def _fail_queued(self, job_id: uuid.UUID, reason: str, proof_class: str) -> bool:
-        """Finalize a still-queued job without touching its runtime or guard."""
-        await self._clean_session()
-        async with self.db.begin():
-            await acquire_admission_lock(self.db)
-            job = await self._locked_job(job_id)
-            if job is None or job.state != "queued":
-                return False
-            await self._fail_job(job, reason, proof_class, utc_now())
-            return True
+    @staticmethod
+    def _queue_deadline_passed(job: BatchJob, now: datetime) -> bool:
+        return job.queue_expires_at is not None and job.queue_expires_at <= now
 
-    async def _defer_queued(self, job_id: uuid.UUID, reason: str) -> bool:
-        """Leave a queued job waiting without reserving capacity or a guard."""
+    async def _update_queued(
+        self, job_id: uuid.UUID, reason: str | None = None, proof_class: str | None = None
+    ) -> bool:
+        """Apply expiry first, then any preflight failure or deferral."""
         await self._clean_session()
         async with self.db.begin():
             await acquire_admission_lock(self.db)
             job = await self._locked_job(job_id)
             if job is None or job.state != "queued":
                 return False
-            job.reason_code = reason
-            job.updated_at = utc_now()
+            now = utc_now()
+            if self._queue_deadline_passed(job, now):
+                await self._expire_job(job, now)
+            elif reason is None:
+                return False
+            elif proof_class is not None:
+                await self._fail_job(job, reason, proof_class, now)
+            else:
+                job.reason_code = reason
+                job.updated_at = now
             return True
 
     async def admit(
@@ -457,7 +464,7 @@ class BatchJobAdmissionService:
         try:
             proof = await self._load_proof_input(job_id)
         except _ProofFailure as failure:
-            await self._fail_queued(job_id, failure.reason, failure.proof_class)
+            await self._update_queued(job_id, failure.reason, failure.proof_class)
             return None
         if proof is None:
             return None
@@ -465,26 +472,26 @@ class BatchJobAdmissionService:
         try:
             runtime, toolchain = await self._prove_artifacts(proof)
         except _ProofFailure as failure:
-            await self._fail_queued(job_id, failure.reason, failure.proof_class)
+            await self._update_queued(job_id, failure.reason, failure.proof_class)
             return None
 
         try:
             storage_proof = await self._load_storage_proof(job_id)
         except _ProofFailure as failure:
-            await self._fail_queued(job_id, failure.reason, failure.proof_class)
+            await self._update_queued(job_id, failure.reason, failure.proof_class)
             return None
         except Exception as exc:
             logger.warning(
                 "Batch job selected-volume storage proof failed",
                 extra={"job_id": str(job_id), "error_class": type(exc).__name__},
             )
-            await self._defer_queued(job_id, "storage_limits_unenforced")
+            await self._update_queued(job_id, "storage_limits_unenforced")
             return None
         if storage_proof is None:
             return None
         selected_storage = storage_proof
         if not selected_storage.capacity_ok:
-            await self._fail_queued(job_id, "quota_exceeded", _POLICY_PROOF)
+            await self._update_queued(job_id, "quota_exceeded", _POLICY_PROOF)
             return None
         if selected_storage.required and not selected_storage.enforced:
             logger.info(
@@ -494,7 +501,7 @@ class BatchJobAdmissionService:
                     "reason_code": selected_storage.reason_code or "storage_limits_unenforced",
                 },
             )
-            await self._defer_queued(job_id, "storage_limits_unenforced")
+            await self._update_queued(job_id, "storage_limits_unenforced")
             return None
 
         await self._clean_session()
@@ -505,7 +512,7 @@ class BatchJobAdmissionService:
                 return None
 
             now = utc_now()
-            if job.queue_expires_at is not None and job.queue_expires_at <= now:
+            if self._queue_deadline_passed(job, now):
                 await self._expire_job(job, now)
                 return None
 

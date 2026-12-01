@@ -531,6 +531,7 @@ class VolumeService:
                 await VolumeRecoveryRuntime(driver).assert_detached(name)
             except RuntimeRecoveryError as error:
                 raise ValueError(error.code) from error
+            await xfs_quota_service.remember_volume_quota(driver, name, identifier)
             mutating = True
             try:
                 await driver.delete_volume(name)

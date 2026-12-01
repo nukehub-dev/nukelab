@@ -40,6 +40,10 @@ section.
   kernel-enforced cap.
 - Stopped-server plan changes recheck eligibility before committing and
   preserve the original configuration if interrupted or rejected.
+- Queued paid jobs release their credit holds at expiry even when storage
+  verification is unavailable. Server stop billing settles against locked
+  spendable credits and leaves existing job holds intact.
+- Deleting a verified legacy XFS volume clears its quota and project mapping.
 
 ### Security
 
@@ -48,6 +52,7 @@ section.
   the job until runtime termination is proved.
 - Job access is owner-scoped by default. Cross-owner operations require
   explicit permissions, and interactive credit charges respect active holds.
+- Malformed batch pilot allowlists are rejected during configuration loading.
 
 Batch submission and paid plans default to disabled. See the
 [batch job rollout and drain guide](docs/operations/OPERATIONS.md#115-batch-job-rollout-and-drain).

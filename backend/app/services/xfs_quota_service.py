@@ -446,13 +446,17 @@ class XfsQuotaService:
         return owners
 
     def _write_owners(self, owners: list[_ProjectOwner]) -> None:
-        path = Path(self.projects_file + ".owners")
+        contents = json.dumps({"version": 1, "owners": [asdict(owner) for owner in owners]})
+        self._write_project_file(Path(self.projects_file + ".owners"), contents)
+
+    @staticmethod
+    def _write_project_file(path: Path, contents: str) -> None:
         with tempfile.NamedTemporaryFile(
             mode="w", dir=path.parent, prefix=path.name + ".", delete=False, encoding="utf-8"
         ) as handle:
             temporary = Path(handle.name)
             try:
-                json.dump({"version": 1, "owners": [asdict(owner) for owner in owners]}, handle)
+                handle.write(contents)
                 handle.flush()
                 os.fsync(handle.fileno())
                 os.replace(temporary, path)
@@ -734,6 +738,44 @@ class XfsQuotaService:
         observed = self._project_quota_state(project_id, mountpoint)
         return observed is not None and (observed[2] if observed else 0) == bytes_limit
 
+    async def remember_volume_quota(self, driver, volume_name: str, volume_id) -> None:
+        """Record a legacy assignment while its daemon volume and inode still exist."""
+        if not self.enabled:
+            return
+        try:
+            daemon_volume = await driver.get_volume(volume_name)
+            await to_thread.run_sync(
+                self._remember_volume_quota, volume_name, str(volume_id), daemon_volume
+            )
+        except (ContainerDriverError, OSError, ValueError):
+            logger.warning("Could not record legacy XFS quota for %s", volume_name, exc_info=True)
+
+    def _remember_volume_quota(self, volume_name: str, volume_id: str, daemon_volume) -> None:
+        with self._ownership_lock(write=True):
+            target = self._volume_target(volume_name, volume_id, daemon_volume)
+            if isinstance(target, str):
+                return
+            owners = self._read_owners()
+            owner, _error = self._find_owner(owners, target, volume_id)
+            if owner is not None and owner not in owners:
+                self._write_owners([*owners, owner])
+
+    def _remove_legacy_project(self, owner: _ProjectOwner) -> None:
+        path = Path(self.projects_file)
+        if (owner.project_id, owner.path) not in self._read_legacy_projects():
+            return
+        retained = []
+        for line in path.read_text(encoding="utf-8").splitlines(keepends=True):
+            number, _, project_path = line.strip().partition(":")
+            if (
+                number.isdecimal()
+                and int(number) == owner.project_id
+                and os.path.realpath(project_path) == owner.path
+            ):
+                continue
+            retained.append(line)
+        self._write_project_file(path, "".join(retained))
+
     async def remove_volume_quota(self, volume_name: str, volume_id) -> bool:
         if not self.enabled:
             return False
@@ -772,6 +814,7 @@ class XfsQuotaService:
                     return False
                 if not self._set_hard_limit(owner.project_id, mount.mountpoint, 0):
                     return False
+                self._remove_legacy_project(owner)
                 self._write_owners([item for item in owners if item != owner])
                 return True
         except (OSError, ValueError, subprocess.SubprocessError):

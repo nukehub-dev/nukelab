@@ -566,6 +566,11 @@ NukeLab's XFS project quota service needs `xfsprogs` (`xfs_quota`, `xfs_io`) ins
 ./nukelabctl start
 ```
 
+Keep the existing XFS projects file across upgrades. During volume deletion,
+the backend verifies a legacy assignment while the volume still exists. After
+the daemon confirms removal and XFS reports no remaining usage, it clears the
+verified project's limit and mapping.
+
 ### ZFS
 
 **1. Set quota on dataset:**
@@ -719,7 +724,10 @@ findmnt -T /data/docker/volumes/nukelab-server-secrets/_data
 
 **2. Register a project ID outside the backend's dynamic range:**
 
-The backend allocates project IDs as `10000 + md5(volume_name) % 1000000` (`backend/app/services/xfs_quota_service.py`), so any ID below 10000 is collision-free:
+The backend allocates volume project IDs from `XFS_PROJECT_ID_START` (default
+`10000`) and checks the registry and kernel before taking a free ID. With the
+default allocation range, reserve an unused project ID below `10000` for the
+operator-managed secrets volume, for example `9001`:
 
 ```bash
 echo "9001:/data/docker/volumes/nukelab-server-secrets/_data" >> /etc/projects

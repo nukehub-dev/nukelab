@@ -49,6 +49,21 @@ class CreditService:
         """Balance available after active batch-job holds are reserved."""
         return await CreditHoldService.spendable_balance(self.db, user_id)
 
+    async def _lock_user(self, user_id: str) -> User:
+        result = await self.db.execute(
+            select(User)
+            .where(User.id == uuid.UUID(user_id))
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        user = result.scalar_one_or_none()
+        if user is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"User {user_id} not found",
+            )
+        return user
+
     async def get_transaction_history(
         self,
         user_id: str,
@@ -137,19 +152,7 @@ class CreditService:
         # Lock the user row for the duration of this transaction so
         # concurrent credits/debits serialize on the row lock. Refresh the
         # identity-mapped instance in case another writer won the lock first.
-        result = await self.db.execute(
-            select(User)
-            .where(User.id == uuid.UUID(user_id))
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-        user = result.scalar_one_or_none()
-        if user is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"User {user_id} not found",
-            )
-
+        user = await self._lock_user(user_id)
         current_balance = user.nuke_balance or 0
 
         # Clamp positive grants to the configured max balance.
@@ -318,6 +321,7 @@ class CreditService:
         Calculates exact runtime cost and bills the difference
         from what was already charged via periodic ticks.
         Returns the additional amount billed (0 if nothing to bill).
+        The stop caller commits the ledger entry and server cost together.
         """
         if not server.started_at or not server.stopped_at:
             return 0
@@ -342,39 +346,44 @@ class CreditService:
         # Amount still owed
         additional_cost = exact_cost - already_billed
 
-        if additional_cost > 0:
-            # Check spendable balance first; if insufficient, record what we can
-            # and move on (server stopping must never be blocked by credit issues)
-            balance = await self.get_spendable_balance(str(server.user_id))
-            if balance >= additional_cost:
-                await self.consume_credits(
-                    user_id=str(server.user_id),
-                    amount=additional_cost,
-                    description=f"Server usage reconciliation: '{server.name}' ({self._format_duration(duration_seconds)} at {plan.cost_per_hour} NUKE/hour)",
-                    server_id=str(server.id),
-                )
-                server.total_cost = already_billed + additional_cost
-                return additional_cost
-            else:
-                # Charge what we can, mark remainder as debt (balance hits 0)
-                if balance > 0:
-                    await self.consume_credits(
-                        user_id=str(server.user_id),
-                        amount=balance,
-                        description=f"Partial server usage reconciliation: '{server.name}' ({self._format_duration(duration_seconds)} at {plan.cost_per_hour} NUKE/hour). Remaining {additional_cost - balance} NUKE unpaid.",
-                        server_id=str(server.id),
-                    )
-                    server.total_cost = already_billed + balance
-                # Log unpaid amount for future reference
-                logger.warning(
-                    "[CREDIT] Server %s stopped with unpaid balance: %s NUKE (user had %s)",
-                    server.id,
-                    additional_cost - balance,
-                    balance,
-                )
-                return balance if balance > 0 else 0
+        if additional_cost <= 0:
+            return 0
 
-        return 0
+        # Hold creation, settlement and debits all serialize on this user row.
+        user_id = str(server.user_id)
+        user = await self._lock_user(user_id)
+        held = await CreditHoldService.held_total(self.db, user.id)
+        available = max(0, (user.nuke_balance or 0) - held)
+        charge = min(available, additional_cost)
+        unpaid = additional_cost - charge
+        if charge:
+            duration = self._format_duration(duration_seconds)
+            description = (
+                f"Server usage reconciliation: '{server.name}' "
+                f"({duration} at {plan.cost_per_hour} NUKE/hour)"
+            )
+            if unpaid:
+                description = (
+                    f"Partial server usage reconciliation: '{server.name}' "
+                    f"({duration} at {plan.cost_per_hour} NUKE/hour). Remaining {unpaid} NUKE unpaid."
+                )
+            server.total_cost = already_billed + charge
+            await self._create_transaction(
+                user_id=user_id,
+                amount=-charge,
+                transaction_type="server_usage",
+                description=description,
+                server_id=str(server.id),
+                commit=False,
+            )
+        if unpaid:
+            logger.warning(
+                "[CREDIT] Server %s stopped with unpaid balance: %s NUKE (user had %s spendable)",
+                server.id,
+                unpaid,
+                available,
+            )
+        return charge
 
     def _format_duration(self, seconds: int) -> str:
         """Format seconds into a human-readable duration"""
@@ -450,19 +459,7 @@ class CreditService:
                 detail="Credit balance must be a non-negative integer",
             )
 
-        result = await self.db.execute(
-            select(User)
-            .where(User.id == uuid.UUID(user_id))
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-        user = result.scalar_one_or_none()
-        if user is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"User {user_id} not found",
-            )
-
+        user = await self._lock_user(user_id)
         current_balance = int(user.nuke_balance or 0)
         delta = target_balance - current_balance
         if delta == 0:

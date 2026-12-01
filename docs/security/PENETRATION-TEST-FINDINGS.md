@@ -4,7 +4,7 @@
 > **Plan:** `PENETRATION-TEST-PLAN.md`  
 > **Remediation tracker:** `PENETRATION-TEST-REMEDIATION.md`
 >
-> Findings PENT-NKL-014 through PENT-NKL-019 record interim CVSS 3.1 vectors.
+> Findings PENT-NKL-014 through PENT-NKL-020 record interim CVSS 3.1 vectors.
 > The final engagement report will recalculate them against the CVSS 4.0
 > standard required by the test plan.
 
@@ -48,6 +48,7 @@
 | PENT-NKL-017 | Volume deletion mistook runtime failure for absence | Medium | Backend / Volume Recovery | Carried | Security Eng | Backend Eng | 2026-11-18 | |
 | PENT-NKL-018 | Queue-admitted containers bypassed runtime hardening settings | Medium | Container Security / Configuration | Carried | Security Eng | Backend Eng | 2026-11-18 | |
 | PENT-NKL-019 | Admin bulk lifecycle bypassed cross-user grant and audit | High | Broken Access Control / Audit | Closed | Security Eng | Backend Eng | 2026-11-18 | 2026-11-22 |
+| PENT-NKL-020 | Malformed batch pilot allowlist widened submission eligibility | Low | Security Misconfiguration | Carried | Code Review | Backend Eng | 2026-12-01 | |
 
 ---
 
@@ -111,7 +112,7 @@ Specific code-level or config fix.
 | Critical | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | High | 0 | 0 | 0 | 0 | 0 | 4 | 0 |
 | Medium | 1 | 0 | 0 | 0 | 4 | 9 | 0 |
-| Low | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
+| Low | 0 | 0 | 0 | 0 | 1 | 1 | 0 |
 | Informational | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 
 ---
@@ -879,7 +880,33 @@ live stack would not add distinct evidence for this control.
 
 ---
 
-**Last Updated:** 2026-11-22
+### PENT-NKL-020: Malformed batch pilot allowlist widened submission eligibility
+
+**Severity:** Low
+
+**CVSS 3.1:** 3.1 (`AV:N/AC:H/PR:L/UI:N/S:U/C:N/I:L/A:N`)
+
+**Status:** Carried
+
+**Opened:** 2026-12-01
+
+**Owner:** Backend Eng
+
+**Component:** `backend/app/config.py`
+
+With submission enabled, a configured allowlist containing only malformed UUIDs
+was treated as blank. Users with `jobs:write_own` became eligible outside the
+intended pilot. Configuration loading now requires every entry in a nonblank
+allowlist to be a valid UUID.
+
+The [settings regression](../../backend/tests/security/test_job_ownership.py)
+checks malformed-only and mixed lists. The staging startup retest should confirm
+the API, worker, and Beat each reject the malformed setting and start with a
+valid pilot UUID.
+
+---
+
+**Last Updated:** 2026-12-01
 
 **Note:** Container hardening controls (PENT-NKL-001 through PENT-NKL-004) are
 implemented, covered by regression tests, and verified through a live container

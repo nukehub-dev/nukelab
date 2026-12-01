@@ -6,6 +6,8 @@
 import multiprocessing
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -211,6 +213,35 @@ def test_legacy_owner_is_preserved_only_when_exclusive(fixture, monkeypatch):
     assert set_and_prove(service, left, "left-id", 2 * _LIMIT).project_id == 12124
     assert len(service._read_owners()) == 1
     assert Path(service.projects_file).read_text() == f"12124:{left['Mountpoint']}\n"
+
+
+@pytest.mark.asyncio
+async def test_deleted_legacy_quota_is_removed_only_after_ownership_proof(fixture, monkeypatch):
+    service, kernel, root = fixture
+    volume = create(root, "legacy", "legacy-id", Labels={})
+    sibling = create(root, "sibling", "sibling-id", Labels={})
+    legacy_path = Path(service.projects_file)
+    sibling_mapping = f"12125:{sibling['Mountpoint']}\n"
+    legacy_path.write_text(f"# legacy\n12124:{volume['Mountpoint']}\n{sibling_mapping}")
+    kernel.projects[volume["Mountpoint"]] = (12124, True)
+    kernel.projects[sibling["Mountpoint"]] = (12124, True)
+    kernel.limits.update({12124: _LIMIT, 12125: 2 * _LIMIT})
+    monkeypatch.setattr(xfs, "_read_project_inode", lambda path: kernel.identity(str(path))[0])
+    driver = SimpleNamespace(get_volume=AsyncMock(return_value=volume))
+
+    await service.remember_volume_quota(driver, "legacy", "legacy-id")
+    assert service._read_owners() == []
+
+    kernel.projects[sibling["Mountpoint"]] = (12125, True)
+    await service.remember_volume_quota(driver, "legacy", "legacy-id")
+    assert [owner.project_id for owner in service._read_owners()] == [12124]
+    assert not await service.remove_volume_quota("legacy", "legacy-id")
+
+    Path(volume["Mountpoint"]).rmdir()
+    assert await service.remove_volume_quota("legacy", "legacy-id")
+    assert kernel.limits == {12124: 0, 12125: 2 * _LIMIT}
+    assert legacy_path.read_text() == f"# legacy\n{sibling_mapping}"
+    assert service._read_owners() == []
 
 
 @pytest.mark.parametrize(

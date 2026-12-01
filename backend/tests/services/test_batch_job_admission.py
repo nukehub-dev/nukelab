@@ -879,7 +879,7 @@ async def test_capabilities_and_cohort_parsing(db_session, test_user, monkeypatc
     monkeypatch.setattr(
         settings,
         "batch_jobs_allowed_user_ids",
-        f" {other_id}, not-a-uuid, {test_user.id} , {test_user.id} ",
+        f" {other_id}, {test_user.id} , {test_user.id} ",
     )
     assert settings.batch_jobs_allowed_user_id_set == {other_id, test_user.id}
     allowed = await service.capabilities(test_user)
@@ -2021,7 +2021,7 @@ async def test_deferral_never_revives_a_non_queued_job(db_session, test_user):
     recorded_reason = job.reason_code
 
     service = BatchJobAdmissionService(db_session, admission_driver())
-    assert await service._defer_queued(fixture.job_id, "storage_limits_unenforced") is False
+    assert await service._update_queued(fixture.job_id, "storage_limits_unenforced") is False
     job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
     assert job.state == "cancelled"
     assert job.reason_code == recorded_reason

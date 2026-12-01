@@ -22,6 +22,7 @@ from app.models.credit_hold import CreditHold
 from app.models.credit_transaction import CreditTransaction
 from app.models.environment_revision import EnvironmentRevision
 from app.models.environment_template import EnvironmentTemplate
+from app.models.server import Server
 from app.models.server_plan import ServerPlan
 from app.models.user import User
 from app.models.volume import Volume
@@ -887,6 +888,61 @@ async def test_concurrent_adjustment_and_hold_creation_cannot_double_spend(commi
         assert balance == 50
         assert held_total == 0
         assert ledger == 1
+
+
+@pytest.mark.asyncio
+async def test_server_stop_billing_waits_for_concurrent_hold(committed_hold_world):
+    fixture = committed_hold_world
+    server_id = uuid.uuid4()
+    stopped_at = utc_now()
+    async with AsyncSession(test_engine) as seed, seed.begin():
+        seed.add(
+            Server(
+                id=server_id,
+                user_id=fixture.owner_id,
+                name="stopped-with-hold",
+                status="stopped",
+                started_at=stopped_at - timedelta(hours=1),
+                stopped_at=stopped_at,
+                total_cost=0,
+            )
+        )
+
+    async def reconcile(connection_ready):
+        async with AsyncSession(test_engine) as db, db.begin():
+            server = await db.get(Server, server_id)
+            connection_ready.set_result(await db.scalar(select(func.pg_backend_pid())))
+            return await CreditService(db).reconcile_server_billing(
+                server, SimpleNamespace(cost_per_hour=10)
+            )
+
+    try:
+        async with AsyncSession(test_engine) as holder, holder.begin():
+            await CreditHoldService.create_hold(
+                holder, user_id=fixture.owner_id, job_id=fixture.job_ids[0], amount=95
+            )
+            connection_ready = asyncio.get_running_loop().create_future()
+            async with asyncio.TaskGroup() as tasks:
+                billing = tasks.create_task(reconcile(connection_ready))
+                async with asyncio.timeout(5):
+                    pid = await connection_ready
+                    while not await holder.scalar(select(func.pg_blocking_pids(pid))):
+                        await asyncio.sleep(0.01)
+                await holder.commit()
+        assert billing.result() == 5
+
+        async with AsyncSession(test_engine) as verify:
+            server = await verify.get(Server, server_id)
+            assert server.total_cost == 5
+            assert await CreditHoldService.held_total(verify, fixture.owner_id) == 95
+            assert await CreditService(verify).get_balance(str(fixture.owner_id)) == 95
+            transaction = await verify.scalar(
+                select(CreditTransaction).where(CreditTransaction.server_id == server_id)
+            )
+            assert (transaction.amount, transaction.balance_after) == (-5, 95)
+    finally:
+        async with AsyncSession(test_engine) as cleanup, cleanup.begin():
+            await cleanup.execute(delete(Server).where(Server.id == server_id))
 
 
 @pytest.mark.asyncio

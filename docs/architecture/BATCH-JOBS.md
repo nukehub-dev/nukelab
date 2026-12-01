@@ -35,6 +35,7 @@ fallbacks for roles created before the Jobs grants existed.
 Submission is disabled by default. `BATCH_JOBS_ALLOWED_USER_IDS` is an optional
 comma-separated pilot cohort; when empty, the `jobs:write_own` grant defines
 eligibility. A nonempty cohort narrows submission and admission eligibility.
+Startup rejects malformed cohort values.
 Admission re-reads the current permission grant and cohort; cancellation
 requires current write permission but remains available to an owner outside the
 cohort, so removing access does not erase existing history.
@@ -150,6 +151,8 @@ when the paid flag is on and always reports `secrets_enabled=false`.
 
 Dispatch selects queued jobs through a durable rotating cursor under the shared
 admission lock. Selection is advisory; admission re-reads the row.
+Expired jobs release their holds before image or storage checks. If the deadline
+passes during preflight, expiry takes precedence over its failure or deferral.
 
 Before taking the admission lock, admission proves the exact approved artifact
 from the frozen snapshot and immutable revision metadata. Registry-verified
@@ -200,7 +203,9 @@ freeze `billing_rate_per_hour` and `authorized_credits` on the job and create on
 launch, restart/resume, periodic server billing, stop reconciliation, and admin
 deductions — uses spendable balance (total balance minus active held amounts),
 so an interactive action cannot consume credits reserved for a queued or running
-job.
+job. Stop reconciliation calculates the charge with the user row locked and
+commits the ledger debit and server cost together. It bills only the available
+amount when outstanding holds limit spendable credits.
 
 Queued cancellation, queue expiry, admission rejection, and pre-start failure
 release the hold at zero charge. A proof-backed terminal result settles one

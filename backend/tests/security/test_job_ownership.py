@@ -6,8 +6,9 @@
 import uuid
 
 import pytest
+from pydantic import ValidationError
 
-from app.config import settings
+from app.config import Settings, settings
 from app.core.time_utils import utc_now
 from app.models.user import User
 from tests.services.test_batch_job_service import (
@@ -25,6 +26,13 @@ def headers(token, key=None):
     if key is not None:
         values["Idempotency-Key"] = key
     return values
+
+
+@pytest.mark.parametrize("invalid", ["invalid-owner", "{owner},invalid-owner", ","])
+def test_malformed_pilot_cohort_is_rejected_at_startup(monkeypatch, invalid):
+    monkeypatch.setenv("BATCH_JOBS_ALLOWED_USER_IDS", invalid.format(owner=uuid.uuid4()))
+    with pytest.raises(ValidationError, match="BATCH_JOBS_ALLOWED_USER_IDS"):
+        Settings()
 
 
 @pytest.fixture

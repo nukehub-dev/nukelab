@@ -45,6 +45,7 @@ from app.services.credit_hold_service import (
     CreditHoldService,
 )
 from app.services.credit_service import CreditService
+from app.services.storage_capability_service import StorageCapabilityService
 from tests.conftest import test_engine
 
 IMAGE_ID = "sha256:" + "a" * 64
@@ -273,15 +274,33 @@ async def test_queue_cancel_releases_the_hold(db_session, test_user):
 
 
 @pytest.mark.asyncio
-async def test_queue_expiry_releases_the_hold(db_session, test_user):
+@pytest.mark.parametrize("expires_during_probe", [False, True])
+async def test_queue_expiry_releases_the_hold_during_storage_outage(
+    db_session, test_user, monkeypatch, expires_during_probe
+):
     user_id = test_user.id
     resources = await make_resources(db_session, test_user, cost_per_hour=10)
     detail = await submit_job(db_session, test_user, resources)
     job = await db_session.get(BatchJob, detail.id, populate_existing=True)
-    job.queue_expires_at = utc_now() - timedelta(seconds=1)
+    now = utc_now()
+    job.queue_expires_at = now + timedelta(seconds=1 if expires_during_probe else -1)
     await db_session.commit()
 
-    assert await admit(db_session, detail.id) is None
+    monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", True)
+    monkeypatch.setattr("app.services.batch_job_admission_service.utc_now", lambda: now)
+    original_probe = StorageCapabilityService.probe_selected_volume_async
+
+    async def unavailable_probe(*args, **kwargs):
+        nonlocal now
+        now += timedelta(seconds=2)
+        return await original_probe(*args, **kwargs)
+
+    probe = AsyncMock(side_effect=unavailable_probe)
+    monkeypatch.setattr(StorageCapabilityService, "probe_selected_volume_async", probe)
+    driver = admission_driver()
+    driver.get_volume = AsyncMock(return_value=None)
+    assert await admit(db_session, detail.id, driver=driver) is None
+    assert probe.await_count == int(expires_during_probe)
 
     job = await db_session.get(BatchJob, detail.id, populate_existing=True)
     assert job.state == "expired"

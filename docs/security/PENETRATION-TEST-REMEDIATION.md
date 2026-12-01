@@ -29,6 +29,7 @@
 | PENT-NKL-017 | Volume deletion mistook runtime failure for absence | Backend Eng | 2026-11-18 | Carried | `backend/tests/security/test_volume_mutation_exclusion.py`, `backend/tests/container/test_docker_driver_coverage.py` | Daemon 404/error handling and retained guard/metadata/quota passed (23 + 101 tests); isolated real-daemon failure drill remains carried |
 | PENT-NKL-018 | Queue-admitted containers bypassed runtime hardening settings | Backend Eng | 2026-11-18 | Carried | `compose.yml`, `frontend/e2e/combined-recovery.spec.ts`, `backend/tests/security/test_container_isolation.py` | Static parity for 48 spawn/runtime keys, settings-default regression and a live queue-admitted container inspection passed (uid 65532, CapDrop ALL, read-only rootfs, no-new-privileges); individual scheduled/health-restart spawn inspection remains carried |
 | PENT-NKL-019 | Admin bulk lifecycle bypassed cross-user grant and audit | Backend Eng | 2026-11-18 | Closed | `backend/app/api/admin.py`, `backend/tests/security/test_admin_bulk_authorization.py` | Limited admin rejected before lifecycle; reason, audit and owner notification verified (3 + 105 tests) |
+| PENT-NKL-020 | Malformed batch pilot allowlist widened submission eligibility | Backend Eng | Before 2.4.0 | Carried | `backend/app/config.py`, `backend/tests/security/test_job_ownership.py` | Configuration validates every UUID in a nonblank allowlist. Confirm API, worker and Beat startup on staging |
 
 ---
 

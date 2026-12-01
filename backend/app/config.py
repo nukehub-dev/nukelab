@@ -220,7 +220,7 @@ class Settings(BaseSettings):
     # hold for the maximum runtime and settle actual usage with a refund.
     batch_jobs_allow_paid_plans: bool = False
     # Optional operator-approved pilot cohort. Empty means the permission grant
-    # (jobs:write_own) defines eligibility. Invalid entries are ignored.
+    # (jobs:write_own) defines eligibility. Nonempty lists are validated at startup.
     batch_jobs_allowed_user_ids: str = ""
     batch_jobs_max_active_per_owner: int = Field(default=1, gt=0)
     batch_jobs_max_queued_per_owner: int = Field(default=3, gt=0)
@@ -278,17 +278,13 @@ class Settings(BaseSettings):
 
     @property
     def batch_jobs_allowed_user_id_set(self) -> set[uuid.UUID]:
-        """Parse the optional pilot cohort, ignoring blank/invalid entries."""
-        cohort: set[uuid.UUID] = set()
-        for raw in self.batch_jobs_allowed_user_ids.split(","):
-            value = raw.strip()
-            if not value:
-                continue
-            try:
-                cohort.add(uuid.UUID(value))
-            except (ValueError, AttributeError, TypeError):
-                continue
-        return cohort
+        return self._parse_batch_job_cohort(self.batch_jobs_allowed_user_ids)
+
+    @staticmethod
+    def _parse_batch_job_cohort(value: str) -> set[uuid.UUID]:
+        if not value.strip():
+            return set()
+        return {uuid.UUID(entry.strip()) for entry in value.split(",")}
 
     @property
     def gpu_device_list(self) -> list[str]:
@@ -450,6 +446,17 @@ class Settings(BaseSettings):
         allowed = {"off", "auto", "enforce"}
         if value not in allowed:
             raise ValueError(f"DB_SCHEMA_GUARD must be one of {sorted(allowed)}, got {value!r}")
+        return value
+
+    @field_validator("batch_jobs_allowed_user_ids")
+    @classmethod
+    def _validate_batch_job_cohort(cls, value: str) -> str:
+        try:
+            cls._parse_batch_job_cohort(value)
+        except ValueError:
+            raise ValueError(
+                "BATCH_JOBS_ALLOWED_USER_IDS must contain comma-separated UUIDs"
+            ) from None
         return value
 
     @model_validator(mode="after")
