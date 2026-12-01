@@ -14,6 +14,8 @@ section.
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-01
+
 ### Added
 
 - Single-run batch jobs for approved environments, CPU plans, and private work
