@@ -64,7 +64,7 @@ This document records the original v2.0 implementation plan and current delivery
 
 ## Phase 6: Production Hardening & Kubernetes
 
-**Status**: Partial — Docker/Podman hardening, the 2.3.0 recovery/registry/supply-chain work, and the 2.4.0 single-run batch-job candidate are implemented and hosted-verified. Mixed-load scale measurements, staging upgrade/rollback/off-host restore rehearsals, automated deployment verification, external assessment, and Kubernetes remain open.
+**Status**: Partial — Docker/Podman hardening, the 2.3.0 recovery/registry/supply-chain work, and the released 2.4.0 single-run batch jobs are implemented and hosted-verified. A restored production database passed isolated migration and rollback. Target-host mixed-load, private-volume recovery, and full application cutover checks remain open alongside external assessment and Kubernetes.
 
 ### Completed
 
@@ -97,7 +97,7 @@ This document records the original v2.0 implementation plan and current delivery
 - GitHub repository enforcement: `CI Gate`/`Security Gate` required checks, protected signed tags, and signed-commit enforcement are maintainer-owned settings
 - Podman parity: registry pulls, hardening and crash recovery are verified on Docker 29.9.2; Podman remains untested
 - Automated deployment health verification and traffic cutover: Future; `update` prepares images and instructs the operator to restart, and rollback is an operator procedure using a pinned image plus snapshot restore
-- 2.4.0 batch-job mixed-load scale and staging evidence: target-storage load measurements and pinned upgrade/rollback, off-host restore, and registry `preload_only` rehearsals remain (tracked in [ROADMAP.md](ROADMAP.md))
+- 2.4.0 batch-job rollout: target-storage load measurements, private-volume recovery, full application cutover, and registry `preload_only` verification remain (tracked in [ROADMAP.md](ROADMAP.md))
 - Scheduled base-image digest refresh: the weekly review opens or updates a tracked issue, but updating digests remains a reviewed pull request
 
 ## Phase 7: Production Hardening — Quick Wins
