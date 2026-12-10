@@ -230,14 +230,53 @@ When neither variable is pinned, deploys keep the source-build behavior.
    ```
 
    `--allow-maintenance` accepts the documented
-   `503 {"status":"maintenance"}` response as the expected state, and
-   `DOCTOR_API_PROBE=local` runs the health and release-version checks inside
-   the backend container. This verifies the exact service image identity,
-   Alembic head, worker heartbeat, Beat presence and recovery rows without
-   public traffic. Then clear the persisted maintenance flag from
-   Administration → System settings (or `PUT /api/system/config` with
-   `{"maintenance_mode": false}`), confirm the local health endpoint is
-   healthy, open ingress, and rerun the public verifier:
+   `503 {"status":"maintenance"}` response as the expected state for the local
+   probe, and `DOCTOR_API_PROBE=local` runs the health and release-version
+   checks inside the backend container without Traefik or the frontend. This
+   verifies the exact service image identity, Alembic head, worker heartbeat,
+   Beat presence and recovery rows without public traffic. With ingress still
+   closed, clear maintenance through the tested private path. Each uvicorn
+   worker keeps its own in-memory settings, so persist the flag, recreate only
+   the backend, and gate on the internal health endpoint:
+
+   ```bash
+   docker compose --env-file .env exec -T backend python - <<'PY'
+   import asyncio
+
+   from app.db.session import AsyncSessionLocal
+   from app.services.setting_service import SettingService
+
+
+   async def main() -> None:
+       async with AsyncSessionLocal() as db:
+           await SettingService(db).save_maintenance(False)
+
+
+   asyncio.run(main())
+   PY
+
+   timeout 180 docker compose --env-file .env up -d --no-deps --force-recreate backend
+
+   for attempt in $(seq 1 60); do
+       if docker compose --env-file .env exec -T backend python -c \
+           'import json, sys, urllib.request; r = urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=3); sys.exit(0 if r.status == 200 and json.load(r).get("status") == "healthy" else 1)' \
+           > /dev/null 2>&1; then
+           break
+       fi
+       [ "$attempt" -eq 60 ] && {
+           echo "backend did not report healthy within 120s" >&2
+           exit 1
+       }
+       sleep 2
+   done
+   ```
+
+   Include any enabled Compose overlays in every command. Do not clear
+   maintenance only through the admin UI or `PUT /api/system/config`: those
+   update the worker that handled the request, while the other uvicorn workers
+   keep returning 503 until the backend is recreated.
+
+   Then open ingress and rerun the public verifier:
 
    ```bash
    ./nukelabctl doctor --post-upgrade --expected-version <new-version>
@@ -265,15 +304,20 @@ presence checks pass.
 `scripts/ci/upgrade-rehearsal.sh` runs the documented forward and fallback path
 on an isolated Docker stack with the production Compose CLI version, PgBouncer,
 the previous release images, the candidate images, and a seeded PostgreSQL and
-volume fixture. It covers a fresh install and an upgraded v2.4.0 fixture with
-queued work, proves the live-work guard blocks until the fixture is drained,
-and preserves fixture writes across the image fallback. It uses a dedicated
-project, network, named volumes and high host ports, refuses to run against the
-production project, and writes image identities, Alembic revisions, checkpoint
-hashes, phase timings and check results to its work directory. The opt-in
-`Upgrade Rehearsal` workflow runs the same script before a release and uploads
-that evidence. Run it with `./scripts/ci/upgrade-rehearsal.sh --help` for the
-available subcommands and environment inputs.
+volume fixture. It runs in strict mode by default: the shipped
+`doctor --pre-upgrade`, `db-migrate` and `doctor --post-upgrade` paths are
+mandatory, and a skip, fallback or failure fails the rehearsal. It checks that
+the live-work guard blocks the busy fixture before drain, starts the candidate
+cold with persisted maintenance and ingress closed, passes local verification,
+clears maintenance through the private path, then verifies public recovery. It
+covers a fresh install and an upgraded v2.4.0 fixture and preserves fixture
+writes across the image fallback. It uses a dedicated project, network, named
+volumes and high host ports, refuses to run against the production project, and
+records the Compose executable/version, image identities, Alembic revisions,
+checkpoint hashes, phase timings and check results in its work directory. The
+opt-in `Upgrade Rehearsal` workflow runs the same script before a release and
+uploads that evidence. Run it with `./scripts/ci/upgrade-rehearsal.sh --help`
+for the available subcommands and environment inputs.
 
 ---
 

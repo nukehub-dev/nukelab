@@ -99,14 +99,20 @@ remain owned by `.github/workflows/` and their respective domains.
   `fallback`, `verify`, `cleanup`, or `all`. It derives a project-scoped
   Compose overlay that prefixes every container name, named volume, and network
   and moves Traefik to high host ports; it refuses the production `nukelab` /
-  `nukelab-dev` projects. It uses the shipped `nukelabctl` path when
-  `NUKELAB_ENV_FILE`, `NUKELAB_PROJECT_OVERRIDE`,
-  `NUKELAB_STATE_FILE_OVERRIDE`, `DOCTOR_API_BASE_URL`, and
-  `DOCTOR_CONTAINER_PREFIX` are available, and records the fallback otherwise.
-  It writes `summary.env`, `summary.json`, logs and checkpoint hashes to the
-  private work directory; `cleanup` removes only rehearsal resources and
-  preserves evidence. It never pulls candidate images or touches production
-  mounts, queues, or networks.
+  `nukelab-dev` projects. It resolves one Compose command (honoring a pre-set
+  `COMPOSE`) for harness and `nukelabctl` subprocesses and records its
+  executable/version. Strict mode is the default: the shipped
+  `doctor --pre-upgrade`, `db-migrate` and `doctor --post-upgrade` paths are
+  mandatory, and a skip, fallback or failure fails the run. The busy fixture
+  must fail preflight before drain; the candidate starts cold with persisted
+  maintenance and ingress closed, the local verifier must pass with
+  `--allow-maintenance`, maintenance is cleared through the private
+  `SettingService` path plus a bounded backend restart, and public verification
+  must then pass. `REHEARSAL_STRICT=false` is diagnostic only. It writes
+  `summary.env`, `summary.json`, logs and checkpoint hashes to the private work
+  directory; `cleanup` removes only rehearsal resources and preserves
+  evidence. It never pulls candidate images or touches production mounts,
+  queues, or networks.
 
 ## Work Guidance
 

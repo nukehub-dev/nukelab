@@ -17,8 +17,10 @@ ${BOLD}Options:${RESET}
   --post-upgrade             Verify a running upgraded stack (read-only)
   --pre-upgrade              Run a read-only upgrade preflight (drain, images,
                              settings, schema, maintenance, proxy)
-  --allow-maintenance        With --post-upgrade: accept an HTTP 503 maintenance
-                             state from the health endpoint
+  --allow-maintenance        With --post-upgrade and DOCTOR_API_PROBE=local:
+                             accept an expected HTTP 503 maintenance state
+                             while ingress is closed. Public verification still
+                             requires a healthy HTTP 200 through the proxy.
   --expected-version <ver>   Release version expected by --post-upgrade or
                              --pre-upgrade
                              (default: resolved NUKELAB_VERSION/VERSION/git tag)

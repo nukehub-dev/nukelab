@@ -181,11 +181,13 @@ tables. It reports expected and observed values and exits `1` when a required
 check fails; warnings do not fail the run. `--expected-version` overrides the
 version resolved from `NUKELAB_VERSION`, `VERSION`, or `git describe`.
 `--allow-maintenance` treats the documented `503 {"status":"maintenance"}`
-response as the expected state so the remaining checks can run before ingress
-reopens. Transient ingress connection failures are retried, every probe is
-bounded, and `DOCTOR_POST_UPGRADE_TIMEOUT_SECONDS` (default `300`) caps the
-whole run. `DOCTOR_API_PROBE=local` runs the same health and version checks
-inside the backend container when ingress is closed; `DOCTOR_API_BASE_URL` and
+response as the expected state for the local probe so the remaining checks can
+run before ingress reopens; public verification still requires a healthy `200`
+through the proxy. Transient ingress connection failures are retried, every
+probe is bounded, and `DOCTOR_POST_UPGRADE_TIMEOUT_SECONDS` (default `300`)
+caps the whole run. `DOCTOR_API_PROBE=local` runs the health and
+release-version checks inside the backend container when ingress is closed and
+does not require Traefik or the frontend; `DOCTOR_API_BASE_URL` and
 `DOCTOR_CONTAINER_PREFIX` select an isolated stack. Run
 `./nukelabctl doctor --help` for the complete check list.
 

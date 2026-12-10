@@ -191,6 +191,12 @@ High-level layout; see the Child NAD Index below for domain-specific details.
 
 - **Dev and prod share container names**; only one stack may run at a time.
   `_require_other_stack_stopped` enforces this.
+- **The backend healthcheck accepts HTTP 200 healthy and the expected HTTP 503
+  maintenance response**, but rejects shutdown, transport failures, malformed
+  bodies and unrelated 503s. This lets Celery worker/Beat start from stopped
+  containers while persisted maintenance is enabled. The public maintenance
+  response remains HTTP 503; use `DOCTOR_API_PROBE=local` and the private
+  clearing sequence in the upgrade runbook.
 - **Notification emails are sent by `celery-worker`, not the API container**
   (task `send_notification_channels` in `backend/app/tasks.py`). Any env-based
   config used by background tasks (e.g. `SMTP_*`) must be passed to

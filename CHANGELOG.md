@@ -16,14 +16,15 @@ section.
 
 ### Added
 
-- Read-only `./nukelabctl doctor --pre-upgrade` verifies candidate image
-  presence and identity, rendered production settings, schema compatibility,
-  maintenance state, proxy configuration, and the live-work drain guard before
-  downtime.
+- Read-only `./nukelabctl doctor --pre-upgrade` verifies the requested release
+  image identity (tags or verified digests, baked backend version, consistent
+  backend/worker/Beat and frontend artifacts), rendered production settings,
+  schema compatibility, maintenance state, the effective proxy configuration,
+  and the full live-work/recovery drain guard before downtime.
 - An isolated forward/fallback upgrade rehearsal and an opt-in `Upgrade
-  Rehearsal` workflow exercise the shipped operator path with the production
-  Compose CLI version and upload image, revision, checkpoint and timing
-  evidence.
+  Rehearsal` workflow exercise the strict shipped operator path with the
+  production Compose CLI version and upload image, revision, checkpoint and
+  timing evidence.
 - A hermetic shell regression suite under `scripts/tests/` runs in `selftest`
   and the `Test Scripts` CI gate; shell linting is also a required CI job.
 
@@ -31,15 +32,33 @@ section.
 
 - `./nukelabctl doctor --post-upgrade` retries transient ingress connection
   failures, bounds the whole run with a deadline, detaches stdin from every
-  probe, accepts the expected maintenance state with `--allow-maintenance`,
-  verifies digest-pinned image identity, and can probe the backend container
-  locally when ingress is closed.
+  probe, verifies digest-pinned image identity, and can probe the backend
+  container locally when ingress is closed. Local mode verifies only the data
+  and application services (no Traefik, frontend or frontend image identity)
+  and reads the release version from the running backend process.
+  `--allow-maintenance` applies to the local probe only; public verification
+  requires a healthy `200` through ingress.
 - `./nukelabctl update` verifies pinned candidate images and effective Compose
   rendering before reporting success. `db-migrate` keeps its snapshot contract
   and detaches stdin for non-interactive probes.
+- The upgrade rehearsal runs in strict mode by default and requires the shipped
+  preflight, migration and post-upgrade verifier; skips and direct-migration
+  fallbacks fail the release rehearsal. It exercises busy-fixture preflight,
+  cold candidate startup with persisted maintenance and ingress closed, the
+  private maintenance clear, and public recovery.
+- Application image publication in CI now depends on the shell lint and script
+  test jobs; a failing or cancelled shell gate leaves image pushes unreachable.
 
 ### Fixed
 
+- The backend Docker healthcheck accepts HTTP 200 `healthy` and the expected
+  HTTP 503 `maintenance` response, so Celery worker and Beat can cold-start
+  while persisted maintenance is enabled. Shutdown, transport failures,
+  malformed bodies and unrelated 503s remain unhealthy.
+- The upgrade runbook clears persisted maintenance through a tested private
+  backend command plus a backend recreate, because each uvicorn worker caches
+  the flag and the admin UI/API only updates the worker that handled the
+  request.
 - Production Compose now passes `SESSION_SECRET` to `celery-worker` and
   `celery-beat`, and gives Beat the same `APP_ENV`, `DEV_MODE`, and
   `JWT_SECRET` semantics as the worker, so production settings validation no
