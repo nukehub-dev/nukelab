@@ -1526,7 +1526,10 @@ _ctl_enabled() {
     case "$REHEARSAL_CTL_MODE" in
         compose) return 1 ;;
         nukelabctl) return 0 ;;
-        auto) _ctl_isolation_supported ;;
+        auto)
+            _ctl_isolation_supported
+            return $?
+            ;;
     esac
     return 1
 }
