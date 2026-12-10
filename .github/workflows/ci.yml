@@ -77,6 +77,7 @@ jobs:
             compose:
               - 'compose*.yml'
               - 'scripts/**'
+              - 'nukelabctl'
               - 'infrastructure/**'
             any:
               - 'backend/**'
@@ -812,7 +813,7 @@ jobs:
       actions: read
       id-token: write
       attestations: write
-    needs: [changes, lint-backend, lint-frontend, test-frontend-unit, test-frontend-mocked-browser, test-volume-helper, test-backend, test-browser, test-browser-workspace, test-browser-jobs]
+    needs: [changes, lint-backend, lint-frontend, lint-shell, test-frontend-unit, test-frontend-mocked-browser, test-volume-helper, test-backend, test-scripts, test-browser, test-browser-workspace, test-browser-jobs]
     if: |
       !cancelled() &&
       !contains(needs.*.result, 'cancelled') &&
@@ -820,10 +821,12 @@ jobs:
       (needs.changes.outputs.any == 'true' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')) &&
       needs.lint-backend.result != 'failure' &&
       needs.lint-frontend.result != 'failure' &&
+      needs.lint-shell.result != 'failure' &&
       needs.test-frontend-unit.result != 'failure' &&
       needs.test-frontend-mocked-browser.result != 'failure' &&
       needs.test-volume-helper.result != 'failure' &&
       needs.test-backend.result != 'failure' &&
+      needs.test-scripts.result != 'failure' &&
       needs.test-browser.result == 'success' &&
       needs.test-browser-workspace.result == 'success' &&
       needs.test-browser-jobs.result == 'success'
