@@ -31,6 +31,14 @@ _increment_failures() {
     failures=$((failures + 1))
 }
 
+# Run the hermetic shell regression suite when it is present. Tests never need
+# a container engine or running stack.
+_selftest_script_regressions() {
+    local runner="$DIR/scripts/tests/run.sh"
+    [ -x "$runner" ] || return 0
+    RUN_ALLOW_EMPTY=1 "$runner"
+}
+
 # Exercise tool failures without invoking linters or requiring project dependencies.
 _selftest_lint_exit_status() (
     source "$DIR/scripts/manage.d/lint.sh"
@@ -76,6 +84,13 @@ cmd_selftest() {
     local failures=0
 
     _t "lint preserves tool failures across subshells and later checks" _selftest_lint_exit_status || _increment_failures
+
+    if _selftest_script_regressions; then
+        ok "shell regression suite"
+    else
+        err "shell regression suite"
+        _increment_failures
+    fi
 
     # Help output
     # Help output (the ASCII banner spells lowercase "nukelab"; match the
