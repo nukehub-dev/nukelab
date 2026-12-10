@@ -265,13 +265,15 @@ presence checks pass.
 `scripts/ci/upgrade-rehearsal.sh` runs the documented forward and fallback path
 on an isolated Docker stack with the production Compose CLI version, PgBouncer,
 the previous release images, the candidate images, and a seeded PostgreSQL and
-volume fixture. It uses a dedicated project, network, named volumes and high
-host ports, refuses to run against the production project, and writes image
-identities, Alembic revisions, checkpoint hashes, phase timings and check
-results to its work directory. The opt-in `Upgrade Rehearsal` workflow runs the
-same script before a release and uploads that evidence. Run it with
-`./scripts/ci/upgrade-rehearsal.sh --help` for the available subcommands and
-environment inputs.
+volume fixture. It covers a fresh install and an upgraded v2.4.0 fixture with
+queued work, proves the live-work guard blocks until the fixture is drained,
+and preserves fixture writes across the image fallback. It uses a dedicated
+project, network, named volumes and high host ports, refuses to run against the
+production project, and writes image identities, Alembic revisions, checkpoint
+hashes, phase timings and check results to its work directory. The opt-in
+`Upgrade Rehearsal` workflow runs the same script before a release and uploads
+that evidence. Run it with `./scripts/ci/upgrade-rehearsal.sh --help` for the
+available subcommands and environment inputs.
 
 ---
 
