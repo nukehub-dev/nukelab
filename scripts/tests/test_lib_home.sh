@@ -36,4 +36,9 @@ marker=$(NUKELAB_ENV_FILE="$TMP_DIR/rehearsal.env" XDG_RUNTIME_DIR="$TMP_DIR/run
     bash -c 'set -euo pipefail; DIR="$1"; source "$1/scripts/lib.sh"; init_env false >/dev/null; printf "%s\n" "${NUKELAB_ENV_FILE_MARKER:-}"' _ "$REPO_ROOT")
 [ "$marker" = "loaded" ] || fail "NUKELAB_ENV_FILE override was not loaded (marker=${marker:-empty})"
 
+# 3. A pre-set COMPOSE must survive engine detection (compatibility rehearsals).
+compose_override=$(CONTAINER_ENGINE=docker COMPOSE="fake-compose --compat" XDG_RUNTIME_DIR="$TMP_DIR/runtime" \
+    bash -c 'set -euo pipefail; DIR="$1"; source "$1/scripts/lib.sh"; docker() { :; }; detect_engine >/dev/null; printf "%s\n" "$COMPOSE"' _ "$REPO_ROOT")
+[ "$compose_override" = "fake-compose --compat" ] || fail "COMPOSE override was replaced: $compose_override"
+
 echo "PASS test_lib_home"

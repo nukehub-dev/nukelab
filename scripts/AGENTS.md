@@ -23,6 +23,10 @@ All files under `scripts/`, plus the top-level `nukelabctl` dispatcher.
   - `load_env_file` exports active KEY=VALUE lines from a file.
   - `_read_env_into_assoc` reads active KEY=VALUE lines into an associative array without exporting.
   - `_assoc_has_key` tests associative-array key membership.
+  - `init_env` accepts an explicit `NUKELAB_ENV_FILE` path, used by disposable stacks and detached launchers; normal commands leave it unset.
+- `scripts/tests/run.sh` runs every hermetic `scripts/tests/test_*.sh` regression. Tests must not need a container engine, network, running stack, or operator env file. `selftest` and the CI `Test Scripts` job run the suite.
+- `detect_engine` honors a pre-set `COMPOSE` command for compatibility rehearsals. `nukelabctl` honors `NUKELAB_PROJECT_OVERRIDE`, `NUKELAB_STATE_FILE_OVERRIDE`, and their `NUKELAB_DEV_*` counterparts for isolated disposable stacks; production commands leave them unset.
+- A missing `HOME` resolves through the account database (or a temp directory) so detached verifiers and service managers can still acquire the lock and let Docker read its client config.
 - `check-env` and `sync-env` compare local env files against `.env.example`.
   `check-env` is read-only; `sync-env` appends missing keys without overwriting
   existing values and never removes stale keys without operator consent.
@@ -58,6 +62,7 @@ All files under `scripts/`, plus the top-level `nukelabctl` dispatcher.
 ## Verification
 
 ```bash
+./scripts/tests/run.sh
 ./nukelabctl selftest
 ./nukelabctl lint shell
 ```
