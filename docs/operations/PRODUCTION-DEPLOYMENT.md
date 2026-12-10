@@ -181,11 +181,18 @@ When neither variable is pinned, deploys keep the source-build behavior.
    ./nukelabctl doctor --pre-upgrade --expected-version <new-version>
    ```
 
-   It verifies candidate image presence and identity, rendered settings for the
-   API, worker and Beat, the current schema against the candidate Alembic head,
-   proxy configuration compatibility, and the live-work guard. Active servers,
-   queued launches, active batch jobs, or unresolved recovery rows fail the
-   preflight; drain them and rerun. Do not start the maintenance window while
+   It verifies the requested release’s local image identity, rendered settings
+   for the API, worker and Beat, the current schema against the candidate
+   Alembic head, the effective proxy configuration from the rendered mounts,
+   and the live-work guard. Identity requires pinned references, one backend
+   image ID across backend/worker/Beat, the backend’s baked `APP_VERSION`
+   matching `<new-version>`, and a frontend tied to the configured
+   `NUKELAB_IMAGE_TAG` pin (or a verified digest resolving to that tag’s local
+   image). The drain guard covers active servers, queued/active/uncertain
+   launches, active or recovery-required batch jobs, pending/in-progress/
+   recovery-required volume backups and restores, durable volume-operation
+   guards, and live workload containers; unavailable observations fail closed.
+   Drain the reported work and rerun. Do not start the maintenance window while
    the preflight reports a required failure.
 
 3. Enter maintenance mode and stop the old workers and Beat before running the
