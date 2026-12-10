@@ -1947,9 +1947,11 @@ _inject_interrupted() {
     # A repeated forward-phase command must still complete.
     if _wait_public "$REHEARSAL_CANDIDATE_VERSION" "$REHEARSAL_PUBLIC_TIMEOUT_SECONDS" >> "$log" 2>&1; then
         _record_injection interrupted RECOVERED pass
+        _record_injection interrupted VERIFIER pass
         ok "Readiness waiter retry succeeded"
     else
         _record_injection interrupted RECOVERED fail
+        _record_injection interrupted VERIFIER fail
         warn "Readiness waiter retry failed"
     fi
 }
