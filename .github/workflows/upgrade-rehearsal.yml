@@ -4,7 +4,9 @@ name: Upgrade Rehearsal
 # stack. It is too heavy for the pull-request path; run it before cutting a
 # release and on manual dispatch. The rehearsal uses the released previous
 # images and locally built candidate images with the production Compose CLI
-# version, so it exercises the same command path an operator uses.
+# version, so it exercises the same command path an operator uses. Strict mode
+# requires the integrated branch's shipped nukelabctl preflight, db-migrate and
+# post-upgrade verifier; a skip, fallback or failure fails the run.
 
 on:
   workflow_dispatch:
@@ -20,7 +22,7 @@ on:
       inject:
         description: 'Comma-separated failure injections (optional)'
         type: string
-        default: 'transient-ingress,missing-home,maintenance,interrupted,failed-startup'
+        default: 'transient-ingress,missing-home,interrupted,failed-startup'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -43,6 +45,7 @@ jobs:
       REHEARSAL_PREVIOUS_VERSION: ${{ inputs.previous_version }}
       REHEARSAL_CANDIDATE_VERSION: ${{ inputs.candidate_version }}
       REHEARSAL_INJECT: ${{ inputs.inject }}
+      REHEARSAL_STRICT: "true"
       REHEARSAL_REQUIRE_SHARED_OVERRIDES: "true"
       REHEARSAL_REQUIRE_INJECTION_PASS: "true"
     steps:
@@ -57,6 +60,9 @@ jobs:
             -o "$COMPOSE"
           sudo chmod +x "$COMPOSE"
           "$COMPOSE" version
+
+      - name: Rehearsal contract checks
+        run: ./scripts/tests/test_rehearsal_contract.sh
 
       - name: Prepare previous and candidate images
         run: |

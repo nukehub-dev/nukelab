@@ -13,17 +13,15 @@
 # ports. PostgreSQL runs in its own project; the fixture database, private
 # volume, and backup directories live under REHEARSAL_WORK_DIR.
 #
-# The shipped nukelabctl path is preferred for doctor and db-migrate when the
-# coordinator-provided isolation variables are available:
-#   NUKELAB_ENV_FILE, NUKELAB_PROJECT_OVERRIDE,
-#   NUKELAB_STATE_FILE_OVERRIDE, DOCTOR_API_BASE_URL,
-#   DOCTOR_CONTAINER_PREFIX
-# Until those land, the same read-only checks are implemented directly over
-# Compose and are recorded as `compose-fallback` in summary.env. Lifecycle
-# commands always use Compose for the isolated project because the current
-# nukelabctl start path checks the production stack and pinned local images
-# must not be pulled. Opt into the ctl path with REHEARSAL_CTL_MODE=nukelabctl
-# after integration.
+# One Compose command is resolved at startup and reused for every harness
+# invocation and shipped nukelabctl subprocess. A pre-set COMPOSE (a path or a
+# multi-word command) wins over detection; the resolved executable/version is
+# recorded in summary.env.
+#
+# The release rehearsal is strict by default. REHEARSAL_STRICT=true requires
+# the shipped nukelabctl path for doctor --pre-upgrade, db-migrate and
+# doctor --post-upgrade; a skip, fallback or failure fails the rehearsal.
+# REHEARSAL_STRICT=false is a diagnostic mode for local debugging only.
 #
 # Inputs:
 #   REHEARSAL_PROJECT                    Compose project (default: generated)
@@ -37,15 +35,21 @@
 #   REHEARSAL_BASELINE_REVISION          Default: 0af8d939f206
 #   REHEARSAL_EXPECTED_HEAD              Default: d42cf30ea917
 #   REHEARSAL_INJECT                     Comma list: missing-home,
-#                                        transient-ingress, maintenance,
-#                                        failed-startup, interrupted
+#                                        transient-ingress, failed-startup,
+#                                        interrupted. Persisted maintenance,
+#                                        private clearing and public recovery
+#                                        are always exercised.
 #
 # Additional controls:
+#   COMPOSE                              Optional Compose path or command
 #   REHEARSAL_FRESH_INSTALL=true         Empty database; candidate creates schema
 #   REHEARSAL_PGBOUNCER=true|false|auto  Default: auto (enabled when overlay exists)
 #   REHEARSAL_HTTP_PORT                  Default: 18080
 #   REHEARSAL_HTTPS_PORT                 Default: 18443
+#   REHEARSAL_STRICT=true|false          Default: true (release requirement)
 #   REHEARSAL_CTL_MODE=auto|nukelabctl|compose
+#   REHEARSAL_FORCE_DB_MIGRATE_FAILURE   Test-only strict-failure injection
+#   REHEARSAL_DB_MIGRATE_TIMEOUT_SECONDS Default: 600
 #   REHEARSAL_REQUIRE_INJECTION_PASS     Default: true
 #   REHEARSAL_REQUIRE_SHARED_OVERRIDES   Default: false
 #   REHEARSAL_DRY_RUN=true               Prepare files only; no Docker required
@@ -78,7 +82,10 @@ REHEARSAL_WORKER_SESSION_COMPAT="${REHEARSAL_WORKER_SESSION_COMPAT:-auto}"
 REHEARSAL_HTTP_PORT="${REHEARSAL_HTTP_PORT:-18080}"
 REHEARSAL_HTTPS_PORT="${REHEARSAL_HTTPS_PORT:-18443}"
 REHEARSAL_PGBOUNCER_PORT="${REHEARSAL_PGBOUNCER_PORT:-16432}"
+REHEARSAL_STRICT="${REHEARSAL_STRICT:-true}"
 REHEARSAL_CTL_MODE="${REHEARSAL_CTL_MODE:-auto}"
+REHEARSAL_FORCE_DB_MIGRATE_FAILURE="${REHEARSAL_FORCE_DB_MIGRATE_FAILURE:-false}"
+REHEARSAL_DB_MIGRATE_TIMEOUT_SECONDS="${REHEARSAL_DB_MIGRATE_TIMEOUT_SECONDS:-600}"
 REHEARSAL_REQUIRE_INJECTION_PASS="${REHEARSAL_REQUIRE_INJECTION_PASS:-true}"
 REHEARSAL_REQUIRE_SHARED_OVERRIDES="${REHEARSAL_REQUIRE_SHARED_OVERRIDES:-false}"
 REHEARSAL_DRY_RUN="${REHEARSAL_DRY_RUN:-false}"
@@ -94,6 +101,9 @@ REHEARSAL_INTERRUPT_AFTER_SECONDS="${REHEARSAL_INTERRUPT_AFTER_SECONDS:-2}"
 CMD=""
 MUTATING=false
 ENGINE=""
+COMPOSE_CMD=""
+COMPOSE_VERSION=""
+COMPOSE_ARGV=()
 WORK_DIR=""
 PROJECT=""
 SUMMARY_ENV=""
@@ -124,6 +134,7 @@ DB_USER="nukelab"
 DB_NAME="nukelab"
 DB_PASSWORD="rehearsal-db-password-not-a-secret"
 DIRECT_DATABASE_URL=""
+CTL_DOCTOR_API_PROBE=""
 
 # ─── Logging and failure handling ──────────────────────────────────────────
 
@@ -162,15 +173,21 @@ Inputs:
   REHEARSAL_BASELINE_REVISION          Default: 0af8d939f206
   REHEARSAL_EXPECTED_HEAD              Default: d42cf30ea917
   REHEARSAL_INJECT                     missing-home, transient-ingress,
-                                       maintenance, failed-startup, interrupted
+                                       failed-startup, interrupted
+                                       (persisted maintenance, private clearing
+                                       and public recovery always run)
 
 Controls:
+  COMPOSE                              Compose path or multi-word command
   REHEARSAL_FRESH_INSTALL=true         Candidate creates the schema on an empty DB
   REHEARSAL_OLDER_SCHEMA_CHECK=true    Optional 0af8 -> head scratch-database check
   REHEARSAL_PGBOUNCER=true|false|auto  Default: auto
   REHEARSAL_HTTP_PORT                  Default: 18080
   REHEARSAL_HTTPS_PORT                 Default: 18443
+  REHEARSAL_STRICT=true|false          Default: true; shipped paths are required
   REHEARSAL_CTL_MODE=auto|nukelabctl|compose
+  REHEARSAL_FORCE_DB_MIGRATE_FAILURE   Test-only strict-migration failure path
+  REHEARSAL_DB_MIGRATE_TIMEOUT_SECONDS Default: 600
   REHEARSAL_REQUIRE_INJECTION_PASS     Default: true
   REHEARSAL_REQUIRE_SHARED_OVERRIDES   Default: false
   REHEARSAL_DRY_RUN=true               Prepare files only; no Docker required
@@ -392,7 +409,17 @@ _init_summary() {
     _summary_set REHEARSAL_OLDER_SCHEMA_CHECK "$REHEARSAL_OLDER_SCHEMA_CHECK"
     _summary_set REHEARSAL_HTTP_PORT "$REHEARSAL_HTTP_PORT"
     _summary_set REHEARSAL_HTTPS_PORT "$REHEARSAL_HTTPS_PORT"
+    _summary_set REHEARSAL_STRICT "$REHEARSAL_STRICT"
+    _summary_set REHEARSAL_FORCE_DB_MIGRATE_FAILURE "$REHEARSAL_FORCE_DB_MIGRATE_FAILURE"
+    _summary_set REHEARSAL_COMMIT "$(_git_value rev-parse HEAD)"
+    _summary_set REHEARSAL_COMMIT_SHORT "$(_git_value rev-parse --short HEAD)"
+    _summary_set REHEARSAL_COMPOSE_EXECUTABLE "${COMPOSE_CMD:-${COMPOSE:-}}"
+    _summary_set REHEARSAL_COMPOSE_VERSION "${COMPOSE_VERSION:-}"
     _summary_set REHEARSAL_STATUS initialized
+}
+
+_git_value() {
+    git -C "$REPO_ROOT" "$@" 2> /dev/null || printf 'unknown'
 }
 
 _require_summary() {
@@ -433,12 +460,27 @@ _validate_inputs() {
     _is_positive_int "$REHEARSAL_HTTP_PORT" || die "REHEARSAL_HTTP_PORT must be a positive integer"
     _is_positive_int "$REHEARSAL_HTTPS_PORT" || die "REHEARSAL_HTTPS_PORT must be a positive integer"
     _is_positive_int "$REHEARSAL_PGBOUNCER_PORT" || die "REHEARSAL_PGBOUNCER_PORT must be a positive integer"
+    _is_positive_int "$REHEARSAL_DB_MIGRATE_TIMEOUT_SECONDS" \
+        || die "REHEARSAL_DB_MIGRATE_TIMEOUT_SECONDS must be a positive integer"
     [ "$REHEARSAL_HTTP_PORT" != "$REHEARSAL_HTTPS_PORT" ] \
         || die "REHEARSAL_HTTP_PORT and REHEARSAL_HTTPS_PORT must differ"
     case "$REHEARSAL_CTL_MODE" in
         auto | nukelabctl | compose) ;;
         *) die "REHEARSAL_CTL_MODE must be auto, nukelabctl, or compose" ;;
     esac
+    case "${REHEARSAL_STRICT,,}" in
+        true | 1 | yes | on) REHEARSAL_STRICT=true ;;
+        false | 0 | no | off) REHEARSAL_STRICT=false ;;
+        *) die "REHEARSAL_STRICT must be true or false" ;;
+    esac
+    case "${REHEARSAL_FORCE_DB_MIGRATE_FAILURE,,}" in
+        true | 1 | yes | on) REHEARSAL_FORCE_DB_MIGRATE_FAILURE=true ;;
+        false | 0 | no | off) REHEARSAL_FORCE_DB_MIGRATE_FAILURE=false ;;
+        *) die "REHEARSAL_FORCE_DB_MIGRATE_FAILURE must be true or false" ;;
+    esac
+    if _is_true "$REHEARSAL_STRICT" && [ "$REHEARSAL_CTL_MODE" = "compose" ]; then
+        die "REHEARSAL_STRICT=true requires the shipped nukelabctl path; set REHEARSAL_STRICT=false for compose-only diagnostics"
+    fi
 
     if ! _is_true "$REHEARSAL_DRY_RUN"; then
         _validate_image_input REHEARSAL_PREVIOUS_BACKEND_IMAGE "$REHEARSAL_PREVIOUS_BACKEND_IMAGE"
@@ -463,7 +505,10 @@ _validate_inputs() {
         injection="${injection//[[:space:]]/}"
         [ -n "$injection" ] || continue
         case "$injection" in
-            missing-home | transient-ingress | maintenance | failed-startup | interrupted) ;;
+            missing-home | transient-ingress | failed-startup | interrupted) ;;
+            maintenance)
+                warn "REHEARSAL_INJECT=maintenance is always exercised; the cold-start/private-clear scenario runs in every forward phase"
+                ;;
             *) die "Unknown REHEARSAL_INJECT value: ${injection}" ;;
         esac
     done
@@ -484,8 +529,60 @@ _init_engine() {
     command -v "$ENGINE" > /dev/null 2>&1 || die "Container engine not found: ${ENGINE}"
     export CONTAINER_ENGINE="$ENGINE"
     export COMPOSE_DISABLE_ENV_FILE=1
+    _resolve_compose
     if [ -n "$SUMMARY_ENV" ] && [ -f "$SUMMARY_ENV" ]; then
         _summary_set REHEARSAL_CONTAINER_ENGINE "$ENGINE"
+    fi
+}
+
+# Resolve the single Compose command used for every harness lifecycle call and
+# every shipped nukelabctl subprocess. A pre-set COMPOSE (path or multi-word
+# command) wins; otherwise probe the same order as scripts/lib.sh.
+_resolve_compose() {
+    local candidate="${COMPOSE:-}"
+    if [ -z "$candidate" ]; then
+        if [ "$ENGINE" = "docker" ]; then
+            if "$ENGINE" compose version > /dev/null 2>&1; then
+                candidate="$ENGINE compose"
+            elif command -v docker-compose > /dev/null 2>&1; then
+                candidate=docker-compose
+            else
+                die "No compose command found (tried: docker compose, docker-compose)"
+            fi
+        else
+            if command -v podman-compose > /dev/null 2>&1; then
+                candidate=podman-compose
+            elif "$ENGINE" compose version > /dev/null 2>&1; then
+                candidate="$ENGINE compose"
+            else
+                die "No compose command found (tried: podman-compose, podman compose)"
+            fi
+        fi
+    fi
+
+    COMPOSE_ARGV=()
+    read -ra COMPOSE_ARGV <<< "$candidate"
+    [ ${#COMPOSE_ARGV[@]} -gt 0 ] || die "COMPOSE is empty"
+    command -v "${COMPOSE_ARGV[0]}" > /dev/null 2>&1 \
+        || die "Compose executable not found: ${COMPOSE_ARGV[0]}"
+
+    local version=""
+    if version="$("${COMPOSE_ARGV[@]}" version --short 2> /dev/null)" && [ -n "$version" ]; then
+        :
+    elif version="$("${COMPOSE_ARGV[@]}" version 2> /dev/null)" && [ -n "$version" ]; then
+        :
+    elif version="$("${COMPOSE_ARGV[@]}" --version 2> /dev/null)" && [ -n "$version" ]; then
+        :
+    else
+        version=""
+    fi
+    version="${version%%$'\n'*}"
+    COMPOSE_CMD="$candidate"
+    COMPOSE_VERSION="${version:-unknown}"
+    export COMPOSE="$COMPOSE_CMD"
+    if [ -n "$SUMMARY_ENV" ] && [ -f "$SUMMARY_ENV" ]; then
+        _summary_set REHEARSAL_COMPOSE_EXECUTABLE "$COMPOSE_CMD"
+        _summary_set REHEARSAL_COMPOSE_VERSION "$COMPOSE_VERSION"
     fi
 }
 
@@ -494,11 +591,26 @@ _require_engine() {
     "$ENGINE" info > /dev/null 2>&1 \
         || die "Container engine daemon is not reachable: ${ENGINE}"
     ok "Container engine: ${ENGINE}"
+    ok "Compose command: ${COMPOSE_CMD} (${COMPOSE_VERSION})"
+}
+
+_compose_overlays_arg() {
+    local -a overlays=("$BASE_OVERLAY" "$IMAGES_OVERLAY")
+    if [ "$PGBOUNCER_ENABLED" = "true" ]; then
+        # nukelabctl auto-injects the repository compose.pgbouncer.yml when
+        # PGBOUNCER_ENABLED=true; only the generated isolation overlay needs
+        # to be passed explicitly.
+        overlays+=("$PGBOUNCER_OVERLAY")
+    fi
+    if [ "$COMPAT_ACTIVE" = "true" ]; then
+        overlays+=("$COMPAT_OVERLAY")
+    fi
+    local IFS=' '
+    printf '%s\n' "${overlays[*]}"
 }
 
 _compose() {
     local -a args=(
-        compose
         --ansi never
         --project-directory "$REPO_ROOT"
         --env-file "$ENV_FILE"
@@ -513,7 +625,10 @@ _compose() {
         args+=(-f "$COMPAT_OVERLAY")
     fi
     args+=(-f "$IMAGES_OVERLAY")
-    "$ENGINE" "${args[@]}" "$@"
+    if [ -n "$EVIDENCE_DIR" ] && [ -d "$EVIDENCE_DIR" ]; then
+        printf '%s %s\n' "$COMPOSE_CMD" "${1:-}" >> "$EVIDENCE_DIR/compose-invocations.log"
+    fi
+    "${COMPOSE_ARGV[@]}" "${args[@]}" "$@"
 }
 
 _resolve_pgbouncer() {
@@ -1027,18 +1142,48 @@ _alembic_upgrade() {
 
 _run_db_migrate() {
     local log="$EVIDENCE_DIR/db-migrate.log"
-    if _ctl_enabled; then
+    local strict=false
+    _is_true "$REHEARSAL_STRICT" && strict=true
+
+    if _is_true "$REHEARSAL_FORCE_DB_MIGRATE_FAILURE"; then
+        printf '[FAIL] forced shipped db-migrate failure (REHEARSAL_FORCE_DB_MIGRATE_FAILURE=true)\n' \
+            | tee -a "$log"
+        _summary_set REHEARSAL_DB_MIGRATE_MODE forced-failure
+        if $strict; then
+            printf '[FAIL] strict mode refuses the direct Alembic fallback\n' >> "$log"
+            return 1
+        fi
+        warn "Diagnostic mode continues to the direct Alembic fallback after the forced failure"
+    elif _ctl_enabled; then
         # The documented path recreates only the backend from the candidate
         # image before db-migrate; do the same so the shipped command has a
         # running backend and the candidate Alembic scripts.
-        if _compose up -d --no-deps backend > /dev/null 2>&1 \
-            && _wait_running 120 "${PROJECT}-backend"; then
-            if _run_logged "$log" _run_ctl db-migrate --no-backup; then
-                _summary_set REHEARSAL_DB_MIGRATE_MODE nukelabctl
-                return 0
+        if ! _compose up -d --no-deps backend >> "$log" 2>&1 \
+            || ! _wait_running 120 "${PROJECT}-backend"; then
+            _summary_set REHEARSAL_DB_MIGRATE_MODE backend-start-failed
+            printf '[FAIL] candidate backend did not start for db-migrate\n' >> "$log"
+            if $strict; then
+                return 1
             fi
+        elif _run_logged "$log" _run_ctl_bounded "$REHEARSAL_DB_MIGRATE_TIMEOUT_SECONDS" \
+            db-migrate --no-backup; then
+            _summary_set REHEARSAL_DB_MIGRATE_MODE nukelabctl
+            return 0
+        else
+            _summary_set REHEARSAL_DB_MIGRATE_MODE nukelabctl-failed
+            if $strict; then
+                printf '[FAIL] shipped db-migrate failed; strict mode does not fall back to direct Alembic\n' >> "$log"
+                return 1
+            fi
+            warn "nukelabctl db-migrate failed; diagnostic fallback to a direct candidate migration"
         fi
-        warn "nukelabctl db-migrate failed; falling back to a direct candidate migration"
+    else
+        _summary_set REHEARSAL_DB_MIGRATE_MODE nukelabctl-unavailable
+        printf '[FAIL] shipped nukelabctl db-migrate path is unavailable\n' >> "$log"
+        if $strict; then
+            return 1
+        fi
+        warn "Shipped db-migrate path is unavailable; diagnostic fallback to a direct candidate migration"
     fi
     _alembic_upgrade head
     _summary_set REHEARSAL_DB_MIGRATE_MODE compose-fallback
@@ -1196,13 +1341,17 @@ _write_fixture_file() {
     ok "Fixture volume write hash: ${hash}"
 }
 
+_fixture_file_sha256() {
+    _compose exec -T backend sha256sum /mnt/rehearsal-fixture/fixture-write.txt 2> /dev/null \
+        | sed -n 's/^\([a-f0-9]\{64\}\).*/\1/p' | tail -n 1
+}
+
 _verify_fixture_file() {
     local expected
     expected="$(_summary_get REHEARSAL_FIXTURE_WRITE_SHA256)"
     [ -n "$expected" ] || return 1
     local observed
-    observed="$(_compose exec -T backend sha256sum /mnt/rehearsal-fixture/fixture-write.txt 2> /dev/null \
-        | sed -n 's/^\([a-f0-9]\{64\}\).*/\1/p' | tail -n 1)"
+    observed="$(_fixture_file_sha256)"
     [ "$observed" = "$expected" ]
 }
 
@@ -1437,21 +1586,221 @@ except Exception:
 ' 2> /dev/null
 }
 
-_wait_backend_maintenance() {
-    local timeout="${1:-120}"
+_container_health() {
+    local name="$1"
+    "$ENGINE" inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$name" 2> /dev/null
+}
+
+_wait_container_healthy() {
+    local timeout="$1"
+    local name="$2"
+    local deadline=$((SECONDS + timeout))
+    local status=""
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        status="$(_container_health "$name")"
+        if [ "$status" = "healthy" ]; then
+            return 0
+        fi
+        sleep 2
+    done
+    warn "Container ${name} did not become healthy (last status: ${status:-unknown})"
+    return 1
+}
+
+_wait_backend_health() {
+    local expected_code="$1"
+    local expected_status="$2"
+    local timeout="${3:-120}"
     local deadline=$((SECONDS + timeout))
     local output code body
     while [ "$SECONDS" -lt "$deadline" ]; do
         output="$(_backend_health_probe || true)"
         code="$(sed -n '1p' <<< "$output")"
         body="$(sed -n '2,$p' <<< "$output")"
-        if [ "$code" = "503" ] \
-            && grep -q '"status"[[:space:]]*:[[:space:]]*"maintenance"' <<< "$body"; then
+        if [ "$code" = "$expected_code" ] \
+            && grep -q "\"status\"[[:space:]]*:[[:space:]]*\"${expected_status}\"" <<< "$body"; then
             return 0
         fi
         sleep 2
     done
     return 1
+}
+
+_wait_backend_maintenance() {
+    _wait_backend_health 503 maintenance "${1:-120}"
+}
+
+_wait_backend_healthy() {
+    _wait_backend_health 200 healthy "${1:-120}"
+}
+
+# ─── Cold maintenance startup and private clearing ─────────────────────────
+
+_persist_maintenance() {
+    local log="$EVIDENCE_DIR/maintenance-persist.log"
+    _psql_scalar "INSERT INTO system_settings (key, value, updated_at) VALUES ('maintenance_mode', 'true', (now() AT TIME ZONE 'UTC')) ON CONFLICT (key) DO UPDATE SET value = 'true', updated_at = (now() AT TIME ZONE 'UTC')" \
+        > /dev/null
+    local value
+    value="$(_psql_scalar "SELECT value FROM system_settings WHERE key = 'maintenance_mode' LIMIT 1")"
+    if [ "$value" != "true" ]; then
+        printf '[FAIL] maintenance_mode was not persisted (observed: %s)\n' "${value:-none}" > "$log"
+        return 1
+    fi
+    printf '[PASS] persisted maintenance_mode=true\n' > "$log"
+    _record_check maintenance_persisted pass
+    ok "Persisted maintenance_mode=true"
+}
+
+_clear_maintenance_private() {
+    local log="$EVIDENCE_DIR/maintenance-clear.log"
+    local python_code
+    python_code="$(
+        cat << 'PY'
+import asyncio
+
+from app.db.session import async_session
+from app.services.setting_service import SettingService
+
+
+async def clear_maintenance():
+    async with async_session() as db:
+        await SettingService(db).save_maintenance(False)
+
+
+asyncio.run(clear_maintenance())
+PY
+    )"
+    : > "$log"
+    if ! _run_logged "$log" _compose exec -T backend python -c "$python_code"; then
+        printf '[FAIL] private SettingService.save_maintenance(False) did not complete\n' >> "$log"
+        return 1
+    fi
+    local value
+    value="$(_psql_scalar "SELECT value FROM system_settings WHERE key = 'maintenance_mode' LIMIT 1")"
+    if [ "$value" != "false" ]; then
+        printf '[FAIL] maintenance_mode is still %s after the private clear\n' "${value:-missing}" >> "$log"
+        return 1
+    fi
+    printf '[PASS] private SettingService.save_maintenance(False) persisted maintenance_mode=false\n' >> "$log"
+
+    # The one-off process only updates its own copy of the settings object;
+    # restart the API so the running process reloads the persisted value.
+    if ! _compose restart -t 20 backend >> "$log" 2>&1; then
+        printf '[FAIL] bounded backend restart after clearing maintenance failed\n' >> "$log"
+        return 1
+    fi
+    _wait_container_healthy 300 "${PROJECT}-backend" || return 1
+    _wait_backend_healthy 120 || return 1
+    printf '[PASS] backend restarted healthy after maintenance cleared\n' >> "$log"
+    return 0
+}
+
+_assert_ingress_stopped() {
+    local service
+    for service in traefik frontend; do
+        if _container_running "${PROJECT}-${service}"; then
+            die "Cold maintenance startup requires ${service} to be stopped"
+        fi
+    done
+}
+
+_cold_start_maintenance() {
+    local log="$EVIDENCE_DIR/maintenance-cold-start.log"
+    : > "$log"
+    _record_check maintenance_persisted "$(_summary_get REHEARSAL_CHECK_MAINTENANCE_PERSISTED || true)"
+
+    say "Forward: cold-starting candidate services with persisted maintenance"
+    _compose stop -t 20 backend celery-worker celery-beat >> "$log" 2>&1 || true
+    _compose stop -t 10 traefik frontend >> "$log" 2>&1 || true
+    _assert_ingress_stopped
+    if ! _compose up -d --no-build backend celery-worker celery-beat >> "$log" 2>&1; then
+        printf '[FAIL] candidate services did not start from stopped containers\n' >> "$log"
+        return 1
+    fi
+    if ! _wait_running 300 \
+        "${PROJECT}-backend" "${PROJECT}-celery-worker" "${PROJECT}-celery-beat"; then
+        printf '[FAIL] candidate backend/worker/Beat containers are not running\n' >> "$log"
+        return 1
+    fi
+    _record_check maintenance_celery_start pass
+    ok "Candidate backend, worker and Beat started with ingress closed"
+
+    if _wait_container_healthy 300 "${PROJECT}-backend"; then
+        printf '[PASS] backend Docker healthcheck passed in maintenance\n' >> "$log"
+    else
+        printf '[FAIL] backend Docker healthcheck did not pass in maintenance\n' >> "$log"
+        return 1
+    fi
+    if ! _wait_backend_maintenance 60; then
+        printf '[FAIL] backend internal health did not report maintenance\n' >> "$log"
+        return 1
+    fi
+    _record_check maintenance_backend_health pass
+    ok "Backend Docker healthcheck and internal maintenance response passed"
+
+    if ! _wait_worker_heartbeat "$REHEARSAL_WORKER_TIMEOUT_SECONDS"; then
+        printf '[FAIL] candidate worker did not publish a fresh heartbeat\n' >> "$log"
+        return 1
+    fi
+    _record_check maintenance_worker_heartbeat pass
+    ok "Candidate worker published a fresh heartbeat"
+
+    local doctor_log="$EVIDENCE_DIR/doctor-post-upgrade-maintenance.log"
+    if _ctl_enabled; then
+        if _run_logged "$doctor_log" _run_ctl_bounded_local "$REHEARSAL_PUBLIC_TIMEOUT_SECONDS" \
+            doctor --post-upgrade --allow-maintenance \
+            --expected-version "$REHEARSAL_CANDIDATE_VERSION"; then
+            _record_check maintenance_local_doctor pass
+            ok "Local shipped post-upgrade verifier passed in maintenance"
+        else
+            _record_check maintenance_local_doctor fail
+            if _is_true "$REHEARSAL_STRICT"; then
+                printf '[FAIL] strict local post-upgrade verification failed in maintenance\n' >> "$log"
+                return 1
+            fi
+            warn "Local post-upgrade verification failed in diagnostic mode"
+        fi
+    else
+        _record_check maintenance_local_doctor skipped
+        if _is_true "$REHEARSAL_STRICT"; then
+            printf '[FAIL] strict rehearsal requires the shipped local post-upgrade verifier\n' >> "$log"
+            return 1
+        fi
+        warn "Shipped doctor path unavailable; local post-upgrade verification recorded as skipped"
+    fi
+
+    local probe
+    if probe="$(_probe_health_version "$REHEARSAL_CANDIDATE_VERSION" true)"; then
+        _record_check maintenance_public_closed fail
+        printf '[FAIL] public verifier unexpectedly passed with ingress stopped: %s\n' "$probe" >> "$log"
+        return 1
+    fi
+    _record_check maintenance_public_closed pass
+    printf '[PASS] public verifier failed as expected with ingress stopped\n' >> "$log"
+    ok "Public verifier failed while ingress was closed"
+
+    if ! _clear_maintenance_private; then
+        _record_check maintenance_private_clear fail
+        return 1
+    fi
+    _record_check maintenance_private_clear pass
+    ok "Maintenance cleared through the private tested path"
+
+    if ! _compose up -d --no-build frontend traefik >> "$log" 2>&1; then
+        printf '[FAIL] frontend/traefik did not start after maintenance cleared\n' >> "$log"
+        return 1
+    fi
+    if ! _wait_running 180 "${PROJECT}-frontend" "${PROJECT}-traefik"; then
+        printf '[FAIL] frontend/traefik containers are not running\n' >> "$log"
+        return 1
+    fi
+    if ! _wait_public "$REHEARSAL_CANDIDATE_VERSION" "$REHEARSAL_PUBLIC_TIMEOUT_SECONDS"; then
+        printf '[FAIL] public verifier did not pass after ingress reopened\n' >> "$log"
+        return 1
+    fi
+    _record_check maintenance_public_verified pass
+    _record_check cold_maintenance pass
+    ok "Cold maintenance startup, private clearing and public recovery passed"
 }
 
 # ─── nukelabctl capability probes ──────────────────────────────────────────
@@ -1476,8 +1825,34 @@ _ctl_allow_maintenance_supported() {
     _source_grep --allow-maintenance
 }
 
+_ctl_local_probe_supported() {
+    _source_grep DOCTOR_API_PROBE \
+        && _source_grep --pre-upgrade
+}
+
 _ctl_retry_supported() {
     _source_grep DOCTOR_INGRESS_RETRIES
+}
+
+_require_strict_shipped_path() {
+    if ! _is_true "$REHEARSAL_STRICT"; then
+        _summary_set REHEARSAL_SHIPPED_PATH diagnostic
+        return 0
+    fi
+    if [ "$REHEARSAL_CTL_MODE" = "compose" ]; then
+        die "Strict rehearsal requires the shipped nukelabctl path; REHEARSAL_CTL_MODE=compose is diagnostic-only"
+    fi
+    [ -x "$REPO_ROOT/nukelabctl" ] \
+        || die "Strict rehearsal requires the shipped nukelabctl path at ${REPO_ROOT}/nukelabctl"
+    _ctl_isolation_supported \
+        || die "Strict rehearsal requires nukelabctl isolation overrides: NUKELAB_PROJECT_OVERRIDE, NUKELAB_ENV_FILE, NUKELAB_STATE_FILE_OVERRIDE, DOCTOR_API_BASE_URL, DOCTOR_CONTAINER_PREFIX"
+    _ctl_allow_maintenance_supported \
+        || die "Strict rehearsal requires nukelabctl doctor --allow-maintenance"
+    _ctl_local_probe_supported \
+        || die "Strict rehearsal requires nukelabctl doctor --pre-upgrade and DOCTOR_API_PROBE local support"
+    _summary_set REHEARSAL_SHIPPED_PATH available
+    _summary_set REHEARSAL_CTL_MODE nukelabctl
+    ok "Strict shipped nukelabctl path selected"
 }
 
 _record_capabilities() {
@@ -1489,6 +1864,12 @@ _record_capabilities() {
     _summary_set REHEARSAL_CTL_MAINTENANCE "$allow"
     _summary_set REHEARSAL_CTL_RETRY "$retry"
     _summary_set REHEARSAL_CTL_MODE "$REHEARSAL_CTL_MODE"
+    _summary_set REHEARSAL_STRICT "$REHEARSAL_STRICT"
+    if _is_true "$REHEARSAL_STRICT"; then
+        _summary_set REHEARSAL_SHIPPED_PATH required
+    else
+        _summary_set REHEARSAL_SHIPPED_PATH diagnostic
+    fi
 }
 
 _run_ctl_bounded() {
@@ -1497,12 +1878,15 @@ _run_ctl_bounded() {
     (
         cd "$REPO_ROOT"
         timeout "$seconds" env \
+            COMPOSE="$COMPOSE_CMD" \
+            COMPOSE_OVERLAYS="$(_compose_overlays_arg)" \
             CONTAINER_ENGINE="$ENGINE" \
             NUKELAB_ENV_FILE="$ENV_FILE" \
             NUKELAB_PROJECT_OVERRIDE="$PROJECT" \
             NUKELAB_STATE_FILE_OVERRIDE="$STATE_FILE" \
             COMPOSE_PROJECT_NAME="$PROJECT" \
             DOCTOR_API_BASE_URL="http://127.0.0.1:${REHEARSAL_HTTP_PORT}" \
+            DOCTOR_API_PROBE="${CTL_DOCTOR_API_PROBE:-public}" \
             DOCTOR_CONTAINER_PREFIX="$PROJECT" \
             DOCTOR_POST_UPGRADE_TIMEOUT_SECONDS="${REHEARSAL_PUBLIC_TIMEOUT_SECONDS}" \
             DOCTOR_INGRESS_RETRIES="${REHEARSAL_PROBE_RETRIES}" \
@@ -1514,12 +1898,15 @@ _run_ctl_bounded() {
 _run_ctl() {
     (
         cd "$REPO_ROOT"
-        CONTAINER_ENGINE="$ENGINE" \
+        COMPOSE="$COMPOSE_CMD" \
+            COMPOSE_OVERLAYS="$(_compose_overlays_arg)" \
+            CONTAINER_ENGINE="$ENGINE" \
             NUKELAB_ENV_FILE="$ENV_FILE" \
             NUKELAB_PROJECT_OVERRIDE="$PROJECT" \
             NUKELAB_STATE_FILE_OVERRIDE="$STATE_FILE" \
             COMPOSE_PROJECT_NAME="$PROJECT" \
             DOCTOR_API_BASE_URL="http://127.0.0.1:${REHEARSAL_HTTP_PORT}" \
+            DOCTOR_API_PROBE="${CTL_DOCTOR_API_PROBE:-public}" \
             DOCTOR_CONTAINER_PREFIX="$PROJECT" \
             DOCTOR_POST_UPGRADE_TIMEOUT_SECONDS="${REHEARSAL_PUBLIC_TIMEOUT_SECONDS}" \
             DOCTOR_INGRESS_RETRIES="${REHEARSAL_PROBE_RETRIES}" \
@@ -1528,7 +1915,31 @@ _run_ctl() {
     )
 }
 
+_run_ctl_local_with() {
+    local runner="$1"
+    shift
+    local saved="$CTL_DOCTOR_API_PROBE"
+    local rc=0
+    CTL_DOCTOR_API_PROBE=local
+    "$runner" "$@" || rc=$?
+    CTL_DOCTOR_API_PROBE="$saved"
+    return "$rc"
+}
+
+_run_ctl_bounded_local() {
+    _run_ctl_local_with _run_ctl_bounded "$@"
+}
+
+_run_ctl_local() {
+    _run_ctl_local_with _run_ctl "$@"
+}
+
 _ctl_enabled() {
+    if _is_true "$REHEARSAL_STRICT"; then
+        [ "$REHEARSAL_CTL_MODE" = "compose" ] && return 1
+        _ctl_isolation_supported
+        return $?
+    fi
     case "$REHEARSAL_CTL_MODE" in
         compose) return 1 ;;
         nukelabctl) return 0 ;;
@@ -1538,6 +1949,14 @@ _ctl_enabled() {
             ;;
     esac
     return 1
+}
+
+_preflight_log_shows_busy() {
+    local log="$1"
+    [ -f "$log" ] || return 1
+    grep -Eqi 'live-work guard (found|blocks)' "$log" \
+        || grep -Eqi 'live-work guard.*(server_rows|queued_launches|batch_jobs|recovery_rows|active_servers)' "$log" \
+        || grep -Eqi 'live_work=blocked' "$log"
 }
 
 # ─── Direct verifier (compose fallback) ────────────────────────────────────
@@ -1690,50 +2109,74 @@ _run_doctor() {
     local phase="$2"
     local allow_maintenance="${3:-false}"
     local log="$EVIDENCE_DIR/doctor-${phase}.log"
-    local ctl_rc=0 direct_rc=0
-    local ctl_supported=false allow_supported=false
+    local direct_log="$EVIDENCE_DIR/doctor-${phase}-direct.log"
+    local ctl_required=false ctl_ok=true
+    local allow_supported=false strict=false
+    _is_true "$REHEARSAL_STRICT" && strict=true
 
-    if _ctl_isolation_supported; then
-        ctl_supported=true
-    fi
     if _ctl_allow_maintenance_supported; then
         allow_supported=true
     fi
 
-    if $ctl_supported; then
+    if _ctl_enabled; then
+        ctl_required=true
         local -a args=(doctor --post-upgrade --expected-version "$expected_version")
         if [ "$allow_maintenance" = "true" ]; then
-            if $allow_supported; then
-                args+=(--allow-maintenance)
-            else
-                warn "doctor --allow-maintenance is not available; skipping the ctl maintenance probe"
-                ctl_supported=false
-            fi
+            args+=(--allow-maintenance)
         fi
-        if $ctl_supported; then
-            if _run_logged "$log" _run_ctl "${args[@]}"; then
-                _summary_set "REHEARSAL_DOCTOR_${phase^^}_MODE" nukelabctl
-            else
-                ctl_rc=$?
-                _summary_set "REHEARSAL_DOCTOR_${phase^^}_MODE" nukelabctl-failed
-                warn "nukelabctl doctor failed for ${phase}; running direct checks"
-            fi
+        if [ "$allow_maintenance" = "true" ] && ! $allow_supported; then
+            ctl_ok=false
+            _summary_set "REHEARSAL_DOCTOR_${phase^^}_MODE" nukelabctl-maintenance-unsupported
+            warn "doctor --allow-maintenance is not available"
+        elif _run_logged "$log" _run_ctl "${args[@]}"; then
+            ctl_ok=true
+            _summary_set "REHEARSAL_DOCTOR_${phase^^}_MODE" nukelabctl
+        else
+            ctl_ok=false
+            _summary_set "REHEARSAL_DOCTOR_${phase^^}_MODE" nukelabctl-failed
+            warn "nukelabctl doctor failed for ${phase}"
         fi
-    fi
-    if ! $ctl_supported; then
+    elif $strict; then
+        ctl_required=true
+        ctl_ok=false
+        _summary_set "REHEARSAL_DOCTOR_${phase^^}_MODE" nukelabctl-unavailable
+        warn "Strict rehearsal requires the shipped doctor path"
+    else
         _summary_set "REHEARSAL_DOCTOR_${phase^^}_MODE" compose-fallback
     fi
 
-    if _run_logged "$log" _verify_direct "$expected_version" "$allow_maintenance"; then
-        direct_rc=0
+    local direct_ok=false
+    if _run_logged "$direct_log" _verify_direct "$expected_version" "$allow_maintenance"; then
+        direct_ok=true
+        _summary_set "REHEARSAL_DOCTOR_${phase^^}_DIRECT_MODE" compose-supplemental-pass
     else
-        direct_rc=1
+        _summary_set "REHEARSAL_DOCTOR_${phase^^}_DIRECT_MODE" compose-supplemental-fail
     fi
 
-    if [ "$ctl_rc" -ne 0 ] || [ "$direct_rc" -ne 0 ]; then
+    if $strict; then
+        # The shipped result is authoritative. The direct-compose verifier is
+        # supplemental evidence only and never substitutes for it.
+        if $direct_ok; then
+            printf '[PASS] supplemental direct verification for %s\n' "$phase"
+        else
+            warn "Supplemental direct verification failed for ${phase}; the shipped result remains authoritative"
+        fi
+        if $ctl_ok; then
+            return 0
+        fi
         return 1
     fi
-    return 0
+
+    if $ctl_required; then
+        if $ctl_ok && $direct_ok; then
+            return 0
+        fi
+        return 1
+    fi
+    if $direct_ok; then
+        return 0
+    fi
+    return 1
 }
 
 _run_logged() {
@@ -1757,6 +2200,9 @@ _injections() {
     for injection in "${result[@]}"; do
         injection="${injection//[[:space:]]/}"
         [ -n "$injection" ] || continue
+        # Persisted maintenance, private clearing and public recovery are
+        # required forward-phase scenarios, not optional injections.
+        [ "$injection" = "maintenance" ] && continue
         printf '%s\n' "$injection"
     done
 }
@@ -2054,58 +2500,14 @@ _inject_missing_home() {
     fi
 }
 
-_inject_maintenance() {
-    _has_injection maintenance || return 0
-    say "Injection: maintenance (persisted 503)"
-    local log="$EVIDENCE_DIR/injection-maintenance.log"
-    : > "$log"
-    _psql_scalar "INSERT INTO system_settings (key, value, updated_at) VALUES ('maintenance_mode', 'true', (now() AT TIME ZONE 'UTC')) ON CONFLICT (key) DO UPDATE SET value = 'true', updated_at = (now() AT TIME ZONE 'UTC')" > /dev/null
-    _compose restart -t 20 backend > /dev/null 2>&1 || true
-    if _wait_backend_maintenance 120; then
-        _record_injection maintenance DETECTED pass
-        printf '[PASS] persisted maintenance returned HTTP 503 from the backend\n' >> "$log"
-        ok "Persisted maintenance returned HTTP 503"
-    else
-        _record_injection maintenance DETECTED fail
-        printf '[FAIL] persisted maintenance did not return the expected 503\n' >> "$log"
-        warn "Persisted maintenance did not return the expected 503"
-    fi
-    # The published backend healthcheck also returns 503 in maintenance, so
-    # Traefik removes the backend and the frontend catch-all serves /api with
-    # HTTP 200 HTML. Record that public-ingress behavior explicitly; the
-    # verifier must probe the private backend readiness route instead.
-    if _probe_health_version "$REHEARSAL_CANDIDATE_VERSION" true > /dev/null 2>&1; then
-        _record_injection maintenance PUBLIC_INGRESS pass
-    else
-        _record_injection maintenance PUBLIC_INGRESS frontend-fallback
-    fi
-    _summary_set REHEARSAL_DOCTOR_MAINTENANCE_MODE direct-container
-    if _wait_backend_maintenance 10; then
-        _record_injection maintenance VERIFIER pass
-        printf '[PASS] direct backend maintenance probe\n' >> "$log"
-        ok "Direct backend maintenance probe passed"
-    else
-        _record_injection maintenance VERIFIER fail
-        printf '[FAIL] direct backend maintenance probe\n' >> "$log"
-        warn "Direct backend maintenance probe failed"
-    fi
-    _record_injection maintenance BOUNDED pass
-    _psql_scalar "UPDATE system_settings SET value = 'false', updated_at = (now() AT TIME ZONE 'UTC') WHERE key = 'maintenance_mode'" > /dev/null
-    _compose restart -t 20 backend > /dev/null 2>&1 || true
-    if _wait_public "$REHEARSAL_CANDIDATE_VERSION" 180 > /dev/null 2>&1; then
-        _record_injection maintenance RECOVERED pass
-        ok "Maintenance cleared and the candidate became healthy again"
-    else
-        _record_injection maintenance RECOVERED fail
-        warn "Candidate did not recover after clearing maintenance"
-    fi
-}
-
 # ─── Phases ────────────────────────────────────────────────────────────────
 
 _prepare_dry_run() {
     _write_env_file
     _write_overlays
+    if [ -n "${COMPOSE:-}" ]; then
+        _resolve_compose
+    fi
     if [ "$REHEARSAL_WORKER_SESSION_COMPAT" != "false" ]; then
         _write_worker_compat_overlay
         COMPAT_ACTIVE=true
@@ -2130,10 +2532,12 @@ cmd_prepare() {
     _record_capabilities
 
     if _is_true "$REHEARSAL_DRY_RUN"; then
+        _summary_set REHEARSAL_SHIPPED_PATH dry-run
         _prepare_dry_run
         return 0
     fi
 
+    _require_strict_shipped_path
     local started
     started="$(_now)"
     _require_engine
@@ -2247,6 +2651,7 @@ cmd_forward() {
     _resolve_pgbouncer
     _record_capabilities
     _require_engine
+    _require_strict_shipped_path
     _write_env_file
     _write_overlays
 
@@ -2280,22 +2685,49 @@ cmd_forward() {
     _inject_failed_startup
 
     local live_rows
-    live_rows="$(_live_work_rows)"
-    if [ "${live_rows:-0}" -gt 0 ]; then
-        _record_check live_work_guard_block pass
-        ok "Live-work guard blocks the cutover: ${live_rows} active row(s)"
+    live_rows="$(_live_work_rows || true)"
+    _summary_set REHEARSAL_DIAGNOSTIC_LIVE_WORK_ROWS_BEFORE "${live_rows:-unknown}"
+
+    if _ctl_enabled; then
+        say "Forward: shipped pre-upgrade against busy fixtures"
+        local busy_log="$EVIDENCE_DIR/doctor-pre-upgrade-busy.log"
+        local busy_rc=0
+        _run_logged "$busy_log" _run_ctl_bounded "${REHEARSAL_PUBLIC_TIMEOUT_SECONDS}" \
+            doctor --pre-upgrade --expected-version "$REHEARSAL_CANDIDATE_VERSION" \
+            || busy_rc=$?
+        if [ "$busy_rc" -eq 0 ]; then
+            _record_check live_work_guard_block fail
+            die "doctor --pre-upgrade unexpectedly passed with seeded live work"
+        fi
+        if _preflight_log_shows_busy "$busy_log"; then
+            _record_check live_work_guard_block pass
+            ok "Shipped preflight blocked the cutover because of the busy fixture"
+        else
+            _record_check live_work_guard_block fail
+            if _is_true "$REHEARSAL_STRICT"; then
+                die "doctor --pre-upgrade failed for a reason other than the busy fixture; see ${busy_log}"
+            fi
+            warn "doctor --pre-upgrade failed without the expected live-work marker; see ${busy_log}"
+        fi
     else
-        _record_check live_work_guard_block fail
-        warn "Live-work guard did not see the seeded live work"
+        if _is_true "$REHEARSAL_STRICT"; then
+            _record_check live_work_guard_block fail
+            die "Strict rehearsal requires the shipped doctor --pre-upgrade busy-fixture guard"
+        fi
+        _record_check live_work_guard_block skipped
+        if [ "${live_rows:-0}" -gt 0 ]; then
+            ok "Diagnostic internal live-work rows before drain: ${live_rows}"
+        else
+            warn "Diagnostic internal live-work rows did not see the seeded work"
+        fi
     fi
     _drain_fixture_work
-    live_rows="$(_live_work_rows)"
+    live_rows="$(_live_work_rows || true)"
+    _summary_set REHEARSAL_DIAGNOSTIC_LIVE_WORK_ROWS_AFTER "${live_rows:-unknown}"
     if [ "${live_rows:-1}" -eq 0 ]; then
-        _record_check live_work_guard pass
-        ok "Live-work guard reports a drained stack"
+        ok "Diagnostic internal live-work rows after drain: 0"
     else
-        _record_check live_work_guard fail
-        die "Fixture work was not drained"
+        die "Fixture work was not drained (internal rows: ${live_rows:-unknown})"
     fi
 
     if _ctl_enabled; then
@@ -2309,11 +2741,16 @@ cmd_forward() {
             die "doctor --pre-upgrade failed before the checkpoint was taken"
         fi
     else
+        if _is_true "$REHEARSAL_STRICT"; then
+            _record_check pre_upgrade fail
+            die "Strict rehearsal requires the shipped doctor --pre-upgrade path"
+        fi
         _record_check pre_upgrade skipped
     fi
 
     _summary_set REHEARSAL_PRE_FORWARD_REVISION "$(_db_revision)"
-    say "Forward: stopping writers and taking a checkpoint"
+    say "Forward: persisting maintenance and taking a checkpoint"
+    _persist_maintenance || die "Could not persist maintenance before the cutover"
     _stop_writers
     _capture_checkpoint
     _summary_set REHEARSAL_CHECKPOINT_TAKEN_EPOCH "$(_now)"
@@ -2327,13 +2764,17 @@ cmd_forward() {
     _require_revision "$REHEARSAL_EXPECTED_HEAD" FORWARD
     _record_check candidate_migration pass
 
-    say "Forward: starting candidate services"
-    _recreate_app_services
-    if _has_injection interrupted; then
-        _inject_interrupted
+    say "Forward: cold maintenance startup"
+    _cold_start_maintenance \
+        || die "Cold maintenance startup or private clearing failed; the checkpoint is ${CHECKPOINT_FILE}"
+
+    if _verify_fixture_file; then
+        _record_check forward_fixture_write pass
+        _summary_set REHEARSAL_FORWARD_FIXTURE_SHA256 "$(_fixture_file_sha256)"
+        ok "Fixture volume write survived the candidate upgrade"
     else
-        _wait_public "$REHEARSAL_CANDIDATE_VERSION" "$REHEARSAL_PUBLIC_TIMEOUT_SECONDS" \
-            || die "Candidate public health/version did not pass"
+        _record_check forward_fixture_write fail
+        die "Fixture volume write did not survive the candidate upgrade"
     fi
 
     local first_stop verified
@@ -2347,9 +2788,9 @@ cmd_forward() {
     _record_check worker_heartbeat pass
     _record_check public_version pass
 
+    _inject_interrupted
     _inject_transient_ingress
     _inject_missing_home
-    _inject_maintenance
 
     say "Forward: post-upgrade verification"
     if _run_doctor "$REHEARSAL_CANDIDATE_VERSION" forward false; then
@@ -2358,7 +2799,11 @@ cmd_forward() {
         _record_check forward fail
         die "Forward verification failed; the checkpoint is ${CHECKPOINT_FILE}"
     fi
-    _record_check direct_verify pass
+    if [ "$(_summary_get REHEARSAL_DOCTOR_FORWARD_DIRECT_MODE || true)" = "compose-supplemental-pass" ]; then
+        _record_check direct_verify pass
+    else
+        _record_check direct_verify warn
+    fi
     _record_check schema_head pass
 
     _summary_set REHEARSAL_FORWARD_SECONDS "$(_elapsed "$started" "$(_now)")"
@@ -2376,6 +2821,7 @@ cmd_fallback() {
     _resolve_pgbouncer
     _record_capabilities
     _require_engine
+    _require_strict_shipped_path
     _write_env_file
     _write_overlays
 
@@ -2433,11 +2879,14 @@ cmd_fallback() {
 
     if _verify_fixture_file; then
         _record_check fallback_fixture_write pass
+        _summary_set REHEARSAL_FALLBACK_FIXTURE_SHA256 "$(_fixture_file_sha256)"
         ok "Fixture volume write survived the image fallback"
     else
         _record_check fallback_fixture_write fail
         die "Fixture volume write did not survive the fallback"
     fi
+    _require_revision "$REHEARSAL_EXPECTED_HEAD" FALLBACK_SCHEMA
+    _record_check fallback_schema_head pass
     local fixture_volume_row
     fixture_volume_row="$(_psql_scalar "SELECT count(*) FROM volumes WHERE id = '55555555-5555-4555-8555-555555555555'")"
     if [ "$fixture_volume_row" = "1" ]; then
@@ -2468,7 +2917,9 @@ _verify_summary_files() {
         REHEARSAL_PREVIOUS_VERSION \
         REHEARSAL_CANDIDATE_VERSION \
         REHEARSAL_BASELINE_REVISION \
-        REHEARSAL_EXPECTED_HEAD; do
+        REHEARSAL_EXPECTED_HEAD \
+        REHEARSAL_STRICT \
+        REHEARSAL_COMMIT; do
         value="$(_summary_get "$key" || true)"
         if [ -z "$value" ]; then
             printf '[FAIL] missing evidence key: %s\n' "$key"
@@ -2503,6 +2954,11 @@ _verify_summary_files() {
             failures=$((failures + 1))
             ;;
     esac
+    if [ "$summary_status" = "cleaned" ] \
+        && [ "$(_summary_get REHEARSAL_STATUS_BEFORE_CLEANUP || true)" = "failed" ]; then
+        printf '[FAIL] cleanup preserved a failed rehearsal; the release result is failed\n'
+        failures=$((failures + 1))
+    fi
 
     if [ -f "$SUMMARY_JSON" ]; then
         if python3 "$FIXTURE_DIR/summary_to_json.py" --check "$SUMMARY_ENV" "$SUMMARY_JSON" > /dev/null 2>&1; then
@@ -2523,6 +2979,50 @@ _verify_summary_files() {
     if [ -n "$expected_head" ] && [[ ! "$expected_head" =~ ^[a-f0-9]{12}$ ]]; then
         printf '[FAIL] expected head is malformed: %s\n' "$expected_head"
         failures=$((failures + 1))
+    fi
+
+    local strict_value dry_run needs_compose compose_exec compose_version commit
+    strict_value="$(_summary_get REHEARSAL_STRICT || true)"
+    case "$strict_value" in
+        true | false) printf '[PASS] strict mode: %s\n' "$strict_value" ;;
+        *)
+            printf '[FAIL] strict mode is missing or invalid: %s\n' "${strict_value:-none}"
+            failures=$((failures + 1))
+            ;;
+    esac
+    commit="$(_summary_get REHEARSAL_COMMIT || true)"
+    if [[ "$commit" =~ ^[a-f0-9]{40}$ ]]; then
+        printf '[PASS] commit: %s\n' "$commit"
+    else
+        printf '[FAIL] commit is missing or malformed: %s\n' "${commit:-none}"
+        failures=$((failures + 1))
+    fi
+
+    needs_compose=false
+    case "$summary_status" in
+        forwarded | fallback | verified | cleaned) needs_compose=true ;;
+        prepared)
+            dry_run="$(_summary_get REHEARSAL_DRY_RUN || true)"
+            if ! _is_true "$dry_run"; then
+                needs_compose=true
+            fi
+            ;;
+    esac
+    if $needs_compose; then
+        compose_exec="$(_summary_get REHEARSAL_COMPOSE_EXECUTABLE || true)"
+        compose_version="$(_summary_get REHEARSAL_COMPOSE_VERSION || true)"
+        if [ -n "$compose_exec" ]; then
+            printf '[PASS] compose executable: %s\n' "$compose_exec"
+        else
+            printf '[FAIL] compose executable evidence is missing\n'
+            failures=$((failures + 1))
+        fi
+        if [ -n "$compose_version" ]; then
+            printf '[PASS] compose version: %s\n' "$compose_version"
+        else
+            printf '[FAIL] compose version evidence is missing\n'
+            failures=$((failures + 1))
+        fi
     fi
 
     local checkpoint_file checkpoint_hash
@@ -2548,6 +3048,31 @@ _verify_summary_files() {
         fi
     fi
 
+    local fixture_hash forward_fixture_hash fallback_fixture_hash
+    fixture_hash="$(_summary_get REHEARSAL_FIXTURE_WRITE_SHA256 || true)"
+    case "$summary_status" in
+        forwarded | fallback | verified | cleaned)
+            forward_fixture_hash="$(_summary_get REHEARSAL_FORWARD_FIXTURE_SHA256 || true)"
+            if [ -n "$fixture_hash" ] && [ "$forward_fixture_hash" = "$fixture_hash" ]; then
+                printf '[PASS] forward fixture hash: %s\n' "$forward_fixture_hash"
+            else
+                printf '[FAIL] forward fixture hash: expected=%s observed=%s\n' "${fixture_hash:-none}" "${forward_fixture_hash:-none}"
+                failures=$((failures + 1))
+            fi
+            ;;
+    esac
+    case "$summary_status" in
+        fallback | verified | cleaned)
+            fallback_fixture_hash="$(_summary_get REHEARSAL_FALLBACK_FIXTURE_SHA256 || true)"
+            if [ -n "$fixture_hash" ] && [ "$fallback_fixture_hash" = "$fixture_hash" ]; then
+                printf '[PASS] fallback fixture hash: %s\n' "$fallback_fixture_hash"
+            else
+                printf '[FAIL] fallback fixture hash: expected=%s observed=%s\n' "${fixture_hash:-none}" "${fallback_fixture_hash:-none}"
+                failures=$((failures + 1))
+            fi
+            ;;
+    esac
+
     case "$summary_status" in
         forwarded | fallback | verified | cleaned)
             local forward_rev initial_observed
@@ -2569,9 +3094,44 @@ _verify_summary_files() {
             local -a required_checks=(
                 prepare initial_schema forward worker_heartbeat public_version
                 checkpoint schema_head settings_contract worker_session_config
-                live_work_guard
+                candidate_migration live_work_guard_block cold_maintenance
+                maintenance_persisted maintenance_backend_health
+                maintenance_celery_start maintenance_worker_heartbeat
+                maintenance_private_clear maintenance_public_closed
+                maintenance_public_verified forward_fixture_write
             )
-            if [ "$(_summary_get REHEARSAL_CTL_ISOLATION || true)" = "supported" ] \
+            if [ "$strict_value" = "true" ]; then
+                required_checks+=(pre_upgrade maintenance_local_doctor)
+                local shipped db_mode doctor_forward_mode doctor_fallback_mode
+                shipped="$(_summary_get REHEARSAL_SHIPPED_PATH || true)"
+                if [ "$shipped" = "available" ]; then
+                    printf '[PASS] strict shipped path: %s\n' "$shipped"
+                else
+                    printf '[FAIL] strict shipped path: %s\n' "${shipped:-missing}"
+                    failures=$((failures + 1))
+                fi
+                db_mode="$(_summary_get REHEARSAL_DB_MIGRATE_MODE || true)"
+                if [ "$db_mode" = "nukelabctl" ]; then
+                    printf '[PASS] strict db-migrate mode: %s\n' "$db_mode"
+                else
+                    printf '[FAIL] strict db-migrate mode: %s\n' "${db_mode:-missing}"
+                    failures=$((failures + 1))
+                fi
+                doctor_forward_mode="$(_summary_get REHEARSAL_DOCTOR_FORWARD_MODE || true)"
+                if [ "$doctor_forward_mode" = "nukelabctl" ]; then
+                    printf '[PASS] strict forward doctor mode: %s\n' "$doctor_forward_mode"
+                else
+                    printf '[FAIL] strict forward doctor mode: %s\n' "${doctor_forward_mode:-missing}"
+                    failures=$((failures + 1))
+                fi
+                doctor_fallback_mode="$(_summary_get REHEARSAL_DOCTOR_FALLBACK_MODE || true)"
+                if [ "$doctor_fallback_mode" = "nukelabctl" ] || [ "$summary_status" = "forwarded" ]; then
+                    printf '[PASS] strict fallback doctor mode: %s\n' "${doctor_fallback_mode:-not-run}"
+                else
+                    printf '[FAIL] strict fallback doctor mode: %s\n' "${doctor_fallback_mode:-missing}"
+                    failures=$((failures + 1))
+                fi
+            elif [ "$(_summary_get REHEARSAL_CTL_ISOLATION || true)" = "supported" ] \
                 && [ "$(_summary_get REHEARSAL_CTL_MODE || true)" != "compose" ]; then
                 required_checks+=(pre_upgrade)
             fi
@@ -2598,7 +3158,7 @@ _verify_summary_files() {
     case "$summary_status" in
         fallback | verified | cleaned)
             local required_check
-            for required_check in fallback fallback_worker_heartbeat fallback_fixture_write fallback_fixture_row no_restore; do
+            for required_check in fallback fallback_worker_heartbeat fallback_fixture_write fallback_fixture_row fallback_schema_head no_restore; do
                 value="$(_summary_get "REHEARSAL_CHECK_${required_check^^}" || true)"
                 if [ "$value" = "pass" ]; then
                     printf '[PASS] check %s\n' "$required_check"
@@ -2895,7 +3455,9 @@ cmd_cleanup() {
     done
 
     if [ -f "$SUMMARY_ENV" ]; then
+        _summary_set REHEARSAL_STATUS_BEFORE_CLEANUP "$(_summary_get REHEARSAL_STATUS || true)"
         _summary_set REHEARSAL_STATUS cleaned
+        _summary_set REHEARSAL_CLEANED_EPOCH "$(_now)"
         _record_check cleanup pass
         _write_summary_json 2> /dev/null || true
     fi
@@ -2905,40 +3467,44 @@ cmd_cleanup() {
 
 # ─── Dispatch ──────────────────────────────────────────────────────────────
 
-case "${1:-}" in
-    prepare | forward | fallback | verify | cleanup | all)
-        CMD="$1"
-        shift
-        ;;
-    -h | --help | help)
-        usage
-        exit 0
-        ;;
-    "")
-        usage >&2
-        exit 2
-        ;;
-    *)
-        err "Unknown subcommand: $1"
-        usage >&2
-        exit 2
-        ;;
-esac
-[ $# -eq 0 ] || die "Unknown argument for ${CMD}: $1"
+# Hermetic contract tests source this file to exercise the Compose and
+# shipped-path helpers; only direct execution dispatches a phase.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    case "${1:-}" in
+        prepare | forward | fallback | verify | cleanup | all)
+            CMD="$1"
+            shift
+            ;;
+        -h | --help | help)
+            usage
+            exit 0
+            ;;
+        "")
+            usage >&2
+            exit 2
+            ;;
+        *)
+            err "Unknown subcommand: $1"
+            usage >&2
+            exit 2
+            ;;
+    esac
+    [ $# -eq 0 ] || die "Unknown argument for ${CMD}: $1"
 
-case "$CMD" in
-    prepare) cmd_prepare ;;
-    forward) cmd_forward ;;
-    fallback) cmd_fallback ;;
-    verify) cmd_verify ;;
-    cleanup) cmd_cleanup ;;
-    all)
-        cmd_prepare
-        cmd_forward
-        cmd_fallback
-        cmd_verify
-        _summary_set REHEARSAL_STATUS verified
-        _write_summary_json
-        cmd_cleanup
-        ;;
-esac
+    case "$CMD" in
+        prepare) cmd_prepare ;;
+        forward) cmd_forward ;;
+        fallback) cmd_fallback ;;
+        verify) cmd_verify ;;
+        cleanup) cmd_cleanup ;;
+        all)
+            cmd_prepare
+            cmd_forward
+            cmd_fallback
+            cmd_verify
+            _summary_set REHEARSAL_STATUS verified
+            _write_summary_json
+            cmd_cleanup
+            ;;
+    esac
+fi

@@ -2,6 +2,10 @@
 # SPDX-FileCopyrightText: 2023-2026 NukeHub Developers
 # SPDX-License-Identifier: BSD-2-Clause
 
+# The sourced rehearsal helpers read harness globals dynamically; shellcheck
+# cannot follow that contract across the source boundary.
+# shellcheck disable=SC2030,SC2031,SC2034,SC2329
+
 # Hermetic contract checks for scripts/ci/upgrade-rehearsal.sh.
 # No Docker daemon, network, or running stack is required.
 
@@ -69,7 +73,7 @@ pass "python fixture syntax"
 for subcommand in prepare forward fallback verify cleanup all; do
     assert_contains "$TMP_ROOT/help.txt" "$subcommand" "help lists ${subcommand}"
 done
-for input in REHEARSAL_PROJECT REHEARSAL_INJECT REHEARSAL_EXPECTED_HEAD; do
+for input in REHEARSAL_PROJECT REHEARSAL_INJECT REHEARSAL_EXPECTED_HEAD REHEARSAL_STRICT REHEARSAL_FORCE_DB_MIGRATE_FAILURE COMPOSE; do
     assert_contains "$TMP_ROOT/help.txt" "$input" "help documents ${input}"
 done
 run_expect_failure "unknown subcommand" "$REHEARSAL" nonsense
@@ -118,6 +122,34 @@ assert_contains "$WORK/rehearsal.env" "NUKELAB_IMAGE_TAG=rehearsal-${PROJECT}-pr
 assert_not_contains "$WORK/rehearsal.env" "DATABASE_HOST=db" "no production database host"
 assert_contains "$WORK/summary.env" "REHEARSAL_STATUS=prepared" "prepared status"
 assert_contains "$WORK/summary.env" "REHEARSAL_CTL_ISOLATION=" "capability record"
+assert_contains "$WORK/summary.env" "REHEARSAL_STRICT=true" "strict mode default"
+
+# ── One resolved Compose command ───────────────────────────────────────────
+
+FAKE_COMPOSE="$TMP_ROOT/fake-compose"
+FAKE_COMPOSE_LOG="$TMP_ROOT/fake-compose.log"
+export FAKE_COMPOSE_LOG
+: > "$FAKE_COMPOSE_LOG"
+cat > "$FAKE_COMPOSE" << 'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "${FAKE_COMPOSE_LOG:?}"
+case "${1:-}" in
+    version) printf '2.26.1-fake\n' ;;
+    --version) printf 'fake-compose 2.26.1\n' ;;
+esac
+exit 0
+EOF
+chmod +x "$FAKE_COMPOSE"
+
+COMPOSE_WORK="$TMP_ROOT/compose-work"
+COMPOSE="$FAKE_COMPOSE" \
+    REHEARSAL_PROJECT="${PROJECT}-compose" \
+    REHEARSAL_WORK_DIR="$COMPOSE_WORK" \
+    REHEARSAL_DRY_RUN=true \
+    "$REHEARSAL" prepare > "$TMP_ROOT/prepare-compose.log"
+assert_contains "$COMPOSE_WORK/summary.env" "REHEARSAL_COMPOSE_EXECUTABLE=${FAKE_COMPOSE}" "compose executable evidence"
+assert_contains "$COMPOSE_WORK/summary.env" "REHEARSAL_COMPOSE_VERSION=2.26.1-fake" "compose version evidence"
+assert_contains "$FAKE_COMPOSE_LOG" "version --short" "provided Compose command probed"
 
 # ── Summary parsing and consistency ────────────────────────────────────────
 
@@ -161,6 +193,15 @@ REHEARSAL_PREVIOUS_VERSION=2.4.0
 REHEARSAL_CANDIDATE_VERSION=2.4.1
 REHEARSAL_BASELINE_REVISION=0af8d939f206
 REHEARSAL_EXPECTED_HEAD=d42cf30ea917
+REHEARSAL_STRICT=true
+REHEARSAL_COMMIT=bb921b2800f5c353cf883fea1abcb8cf54b575e3
+REHEARSAL_COMPOSE_EXECUTABLE=/usr/local/libexec/docker-compose-2.26.1
+REHEARSAL_COMPOSE_VERSION=2.26.1
+REHEARSAL_SHIPPED_PATH=available
+REHEARSAL_DB_MIGRATE_MODE=nukelabctl
+REHEARSAL_DOCTOR_FORWARD_MODE=nukelabctl
+REHEARSAL_FIXTURE_WRITE_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+REHEARSAL_FORWARD_FIXTURE_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 REHEARSAL_MODE=head-upgrade
 REHEARSAL_INITIAL_REVISION_OBSERVED=d42cf30ea917
 REHEARSAL_FORWARD_REVISION_OBSERVED=d42cf30ea917
@@ -175,7 +216,19 @@ REHEARSAL_CHECK_CHECKPOINT=pass
 REHEARSAL_CHECK_SCHEMA_HEAD=pass
 REHEARSAL_CHECK_SETTINGS_CONTRACT=pass
 REHEARSAL_CHECK_WORKER_SESSION_CONFIG=pass
-REHEARSAL_CHECK_LIVE_WORK_GUARD=pass
+REHEARSAL_CHECK_CANDIDATE_MIGRATION=pass
+REHEARSAL_CHECK_LIVE_WORK_GUARD_BLOCK=pass
+REHEARSAL_CHECK_COLD_MAINTENANCE=pass
+REHEARSAL_CHECK_MAINTENANCE_PERSISTED=pass
+REHEARSAL_CHECK_MAINTENANCE_BACKEND_HEALTH=pass
+REHEARSAL_CHECK_MAINTENANCE_CELERY_START=pass
+REHEARSAL_CHECK_MAINTENANCE_WORKER_HEARTBEAT=pass
+REHEARSAL_CHECK_MAINTENANCE_LOCAL_DOCTOR=pass
+REHEARSAL_CHECK_MAINTENANCE_PRIVATE_CLEAR=pass
+REHEARSAL_CHECK_MAINTENANCE_PUBLIC_CLOSED=pass
+REHEARSAL_CHECK_MAINTENANCE_PUBLIC_VERIFIED=pass
+REHEARSAL_CHECK_FORWARD_FIXTURE_WRITE=pass
+REHEARSAL_CHECK_PRE_UPGRADE=pass
 REHEARSAL_SETTINGS_PREVIOUS=pass
 REHEARSAL_SETTINGS_CANDIDATE=pass
 REHEARSAL_SETTINGS_MISSING_SESSION=pass
@@ -210,6 +263,287 @@ run_expect_failure "tampered checkpoint hash" \
     REHEARSAL_WORK_DIR="$TMP_ROOT/bad-hash" \
     REHEARSAL_VERIFY_FILES_ONLY=true \
     "$REHEARSAL" verify
+
+cp -R "$FORWARDED" "$TMP_ROOT/cleaned-failed"
+sed -i 's/^REHEARSAL_STATUS=forwarded/REHEARSAL_STATUS=cleaned/' \
+    "$TMP_ROOT/cleaned-failed/summary.env"
+cat >> "$TMP_ROOT/cleaned-failed/summary.env" << 'EOF'
+REHEARSAL_STATUS_BEFORE_CLEANUP=failed
+REHEARSAL_FALLBACK_FIXTURE_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+REHEARSAL_DOCTOR_FALLBACK_MODE=nukelabctl
+REHEARSAL_CHECK_FALLBACK=pass
+REHEARSAL_CHECK_FALLBACK_WORKER_HEARTBEAT=pass
+REHEARSAL_CHECK_FALLBACK_FIXTURE_WRITE=pass
+REHEARSAL_CHECK_FALLBACK_FIXTURE_ROW=pass
+REHEARSAL_CHECK_FALLBACK_SCHEMA_HEAD=pass
+REHEARSAL_CHECK_NO_RESTORE=pass
+EOF
+python3 "$REPO_ROOT/scripts/ci/fixtures/summary_to_json.py" \
+    "$TMP_ROOT/cleaned-failed/summary.env" "$TMP_ROOT/cleaned-failed/summary.json"
+run_expect_failure "cleanup preserves a failed rehearsal result" \
+    env REHEARSAL_PROJECT="$PROJECT" \
+    REHEARSAL_WORK_DIR="$TMP_ROOT/cleaned-failed" \
+    REHEARSAL_VERIFY_FILES_ONLY=true \
+    "$REHEARSAL" verify
+assert_contains "$TMP_ROOT/expected-failure.log" \
+    "cleanup preserved a failed rehearsal" \
+    "cleanup preserves the failed result"
+
+# ── Sourced harness contracts ──────────────────────────────────────────────
+
+# The script exposes its helpers when sourced and does not dispatch phases.
+# shellcheck disable=SC1090
+source "$REHEARSAL"
+trap cleanup EXIT
+PROJECT="nukelab-rehearsal-contract"
+
+(
+    export FAKE_COMPOSE_LOG
+    COMPOSE="bash $FAKE_COMPOSE"
+    ENGINE=docker
+    SUMMARY_ENV="$TMP_ROOT/compose-argv.env"
+    : > "$SUMMARY_ENV"
+    _resolve_compose
+    [ "$COMPOSE_CMD" = "bash $FAKE_COMPOSE" ]
+    [ "${COMPOSE_ARGV[0]}" = "bash" ]
+    ENV_FILE="$TMP_ROOT/compose-argv.env"
+    PROJECT="nukelab-rehearsal-contract"
+    BASE_OVERLAY="$TMP_ROOT/base.yml"
+    IMAGES_OVERLAY="$TMP_ROOT/images.yml"
+    PGBOUNCER_ENABLED=false
+    COMPAT_ACTIVE=false
+    EVIDENCE_DIR=""
+    _compose config --quiet
+) || fail "multi-word COMPOSE command was not used by the harness"
+assert_contains "$FAKE_COMPOSE_LOG" "config --quiet" "multi-word Compose invocation"
+assert_contains "$TMP_ROOT/compose-argv.env" "REHEARSAL_COMPOSE_EXECUTABLE=bash ${FAKE_COMPOSE}" "multi-word Compose evidence"
+
+FAKE_REPO="$TMP_ROOT/fake-repo"
+FAKE_CTL_LOG="$TMP_ROOT/fake-ctl.log"
+mkdir -p "$FAKE_REPO"
+: > "$FAKE_CTL_LOG"
+export FAKE_CTL_LOG
+cat > "$FAKE_REPO/nukelabctl" << 'EOF'
+#!/bin/bash
+printf 'COMPOSE=%s\n' "${COMPOSE:-}" >> "${FAKE_CTL_LOG:?}"
+printf 'COMPOSE_OVERLAYS=%s\n' "${COMPOSE_OVERLAYS:-}" >> "${FAKE_CTL_LOG:?}"
+printf 'DOCTOR_API_PROBE=%s\n' "${DOCTOR_API_PROBE:-}" >> "${FAKE_CTL_LOG:?}"
+printf 'ARGS=%s\n' "$*" >> "${FAKE_CTL_LOG:?}"
+EOF
+chmod +x "$FAKE_REPO/nukelabctl"
+
+(
+    export FAKE_CTL_LOG
+    REPO_ROOT="$FAKE_REPO"
+    COMPOSE_CMD="$FAKE_COMPOSE"
+    COMPOSE_ARGV=("$FAKE_COMPOSE")
+    COMPOSE_VERSION=2.26.1-fake
+    ENGINE=docker
+    ENV_FILE="$TMP_ROOT/fake.env"
+    : > "$ENV_FILE"
+    PROJECT="nukelab-rehearsal-contract"
+    STATE_FILE="$TMP_ROOT/fake-state.sh"
+    REHEARSAL_HTTP_PORT=18080
+    REHEARSAL_PROBE_RETRIES=1
+    REHEARSAL_PROBE_DELAY_SECONDS=1
+    REHEARSAL_PUBLIC_TIMEOUT_SECONDS=10
+    BASE_OVERLAY="$TMP_ROOT/base.yml"
+    IMAGES_OVERLAY="$TMP_ROOT/images.yml"
+    PGBOUNCER_ENABLED=false
+    COMPAT_ACTIVE=false
+    _run_ctl version
+    _run_ctl_bounded_local 10 doctor --post-upgrade
+) || fail "shipped nukelabctl probe failed"
+assert_contains "$FAKE_CTL_LOG" "COMPOSE=${FAKE_COMPOSE}" "shipped path receives the resolved Compose command"
+assert_contains "$FAKE_CTL_LOG" "COMPOSE_OVERLAYS=${TMP_ROOT}/base.yml ${TMP_ROOT}/images.yml" "shipped path receives the same overlays"
+assert_contains "$FAKE_CTL_LOG" "ARGS=version" "shipped path invoked"
+assert_contains "$FAKE_CTL_LOG" "DOCTOR_API_PROBE=local" "local doctor probe mode"
+
+STRICT_SUMMARY="$TMP_ROOT/strict-migrate.env"
+: > "$STRICT_SUMMARY"
+if (
+    REHEARSAL_STRICT=true
+    REHEARSAL_FORCE_DB_MIGRATE_FAILURE=true
+    SUMMARY_ENV="$STRICT_SUMMARY"
+    EVIDENCE_DIR="$TMP_ROOT/strict-migrate-evidence"
+    mkdir -p "$EVIDENCE_DIR"
+    _alembic_upgrade() { touch "$TMP_ROOT/strict-fallback"; }
+    _run_db_migrate
+); then
+    fail "forced shipped db-migrate failure unexpectedly succeeded in strict mode"
+fi
+[ ! -e "$TMP_ROOT/strict-fallback" ] || fail "strict mode fell back to direct Alembic"
+assert_contains "$STRICT_SUMMARY" "REHEARSAL_DB_MIGRATE_MODE=forced-failure" "strict migration failure recorded"
+
+NONSTRICT_SUMMARY="$TMP_ROOT/nonstrict-migrate.env"
+: > "$NONSTRICT_SUMMARY"
+rm -f "$TMP_ROOT/diagnostic-fallback"
+(
+    REHEARSAL_STRICT=false
+    REHEARSAL_FORCE_DB_MIGRATE_FAILURE=true
+    SUMMARY_ENV="$NONSTRICT_SUMMARY"
+    EVIDENCE_DIR="$TMP_ROOT/nonstrict-migrate-evidence"
+    mkdir -p "$EVIDENCE_DIR"
+    _alembic_upgrade() { touch "$TMP_ROOT/diagnostic-fallback"; }
+    _run_db_migrate
+) || fail "diagnostic migration fallback failed"
+[ -e "$TMP_ROOT/diagnostic-fallback" ] || fail "diagnostic mode did not record the direct fallback"
+assert_contains "$NONSTRICT_SUMMARY" "REHEARSAL_DB_MIGRATE_MODE=compose-fallback" "diagnostic fallback recorded separately"
+
+STRICT_DOCTOR_SUMMARY="$TMP_ROOT/strict-doctor.env"
+: > "$STRICT_DOCTOR_SUMMARY"
+if (
+    REHEARSAL_STRICT=true
+    SUMMARY_ENV="$STRICT_DOCTOR_SUMMARY"
+    EVIDENCE_DIR="$TMP_ROOT/strict-doctor-evidence"
+    mkdir -p "$EVIDENCE_DIR"
+    _ctl_enabled() { return 0; }
+    _ctl_allow_maintenance_supported() { return 0; }
+    _run_ctl() { return 1; }
+    _run_logged() {
+        local log="$1"
+        shift
+        "$@" >> "$log" 2>&1
+    }
+    _verify_direct() {
+        touch "$TMP_ROOT/strict-direct-ran"
+        return 0
+    }
+    _run_doctor 2.4.1 unit false
+); then
+    fail "strict doctor fallback unexpectedly passed"
+fi
+[ -e "$TMP_ROOT/strict-direct-ran" ] || fail "supplemental direct verifier did not run"
+assert_contains "$STRICT_DOCTOR_SUMMARY" "REHEARSAL_DOCTOR_UNIT_MODE=nukelabctl-failed" "strict doctor failure recorded"
+assert_contains "$STRICT_DOCTOR_SUMMARY" "REHEARSAL_DOCTOR_UNIT_DIRECT_MODE=compose-supplemental-pass" "supplemental direct result recorded separately"
+
+(
+    REHEARSAL_STRICT=false
+    SUMMARY_ENV="$TMP_ROOT/diagnostic-doctor.env"
+    : > "$SUMMARY_ENV"
+    EVIDENCE_DIR="$TMP_ROOT/diagnostic-doctor-evidence"
+    mkdir -p "$EVIDENCE_DIR"
+    _ctl_enabled() { return 1; }
+    _ctl_allow_maintenance_supported() { return 0; }
+    _run_logged() {
+        local log="$1"
+        shift
+        "$@" >> "$log" 2>&1
+    }
+    _verify_direct() { return 0; }
+    _run_doctor 2.4.1 unit false
+) || fail "diagnostic doctor fallback failed"
+assert_contains "$TMP_ROOT/diagnostic-doctor.env" "REHEARSAL_DOCTOR_UNIT_MODE=compose-fallback" "diagnostic doctor fallback recorded"
+
+NOCTL="$TMP_ROOT/no-ctl"
+mkdir -p "$NOCTL"
+if (
+    REHEARSAL_STRICT=true
+    REPO_ROOT="$NOCTL"
+    REHEARSAL_CTL_MODE=auto
+    SUMMARY_ENV="$TMP_ROOT/no-ctl.env"
+    : > "$SUMMARY_ENV"
+    _ctl_isolation_supported() { return 0; }
+    _ctl_allow_maintenance_supported() { return 0; }
+    _ctl_local_probe_supported() { return 0; }
+    _require_strict_shipped_path
+); then
+    fail "strict mode accepted a missing shipped nukelabctl path"
+fi
+pass "strict mode requires the shipped nukelabctl path"
+
+printf 'Live-work guard found work that must be drained before cutover: server_rows=1\n' \
+    > "$TMP_ROOT/busy.log"
+if ! _preflight_log_shows_busy "$TMP_ROOT/busy.log"; then
+    fail "busy-fixture preflight marker was not detected"
+fi
+printf 'Live-work guard could not verify a drained stack: unavailable\n' \
+    > "$TMP_ROOT/unavailable.log"
+if _preflight_log_shows_busy "$TMP_ROOT/unavailable.log"; then
+    fail "unavailable preflight was misclassified as the busy fixture"
+fi
+pass "busy-fixture preflight marker detection"
+
+COLD_SUMMARY="$TMP_ROOT/cold-maintenance.env"
+COLD_COMPOSE_LOG="$TMP_ROOT/cold-compose.log"
+COLD_CLEAR_MARKER="$TMP_ROOT/cold-clear.marker"
+COLD_DOCTOR_LOG="$TMP_ROOT/cold-doctor.log"
+: > "$COLD_SUMMARY"
+: > "$COLD_COMPOSE_LOG"
+(
+    REHEARSAL_STRICT=true
+    SUMMARY_ENV="$COLD_SUMMARY"
+    EVIDENCE_DIR="$TMP_ROOT/cold-evidence"
+    mkdir -p "$EVIDENCE_DIR"
+    PROJECT="nukelab-rehearsal-contract"
+    REHEARSAL_WORKER_TIMEOUT_SECONDS=10
+    REHEARSAL_PUBLIC_TIMEOUT_SECONDS=10
+    _summary_set REHEARSAL_CHECK_MAINTENANCE_PERSISTED pass
+    _compose() { printf '%s\n' "$*" >> "$COLD_COMPOSE_LOG"; }
+    _container_running() { return 1; }
+    _wait_running() { return 0; }
+    _wait_container_healthy() { return 0; }
+    _wait_backend_maintenance() { return 0; }
+    _wait_worker_heartbeat() { return 0; }
+    _ctl_enabled() { return 0; }
+    _run_logged() {
+        local log="$1"
+        shift
+        "$@" >> "$log" 2>&1
+    }
+    _run_ctl_bounded_local() { printf 'local doctor\n' >> "$COLD_DOCTOR_LOG"; }
+    _probe_health_version() { return 1; }
+    _clear_maintenance_private() { touch "$COLD_CLEAR_MARKER"; }
+    _wait_public() { return 0; }
+    _cold_start_maintenance
+) || fail "cold maintenance sequence failed with stubbed services"
+
+assert_contains "$COLD_SUMMARY" "REHEARSAL_CHECK_COLD_MAINTENANCE=pass" "cold maintenance check"
+assert_contains "$COLD_SUMMARY" "REHEARSAL_CHECK_MAINTENANCE_BACKEND_HEALTH=pass" "maintenance backend health check"
+assert_contains "$COLD_SUMMARY" "REHEARSAL_CHECK_MAINTENANCE_CELERY_START=pass" "maintenance Celery start check"
+assert_contains "$COLD_SUMMARY" "REHEARSAL_CHECK_MAINTENANCE_LOCAL_DOCTOR=pass" "maintenance local doctor check"
+assert_contains "$COLD_SUMMARY" "REHEARSAL_CHECK_MAINTENANCE_PUBLIC_CLOSED=pass" "closed-ingress check"
+assert_contains "$COLD_SUMMARY" "REHEARSAL_CHECK_MAINTENANCE_PRIVATE_CLEAR=pass" "private clear check"
+assert_contains "$COLD_SUMMARY" "REHEARSAL_CHECK_MAINTENANCE_PUBLIC_VERIFIED=pass" "public recovery check"
+[ -e "$COLD_CLEAR_MARKER" ] || fail "private maintenance clear was not invoked"
+assert_contains "$COLD_DOCTOR_LOG" "local doctor" "local doctor ran with ingress closed"
+assert_contains "$COLD_COMPOSE_LOG" "stop -t 20 backend celery-worker celery-beat" "candidate services stopped before cold start"
+assert_contains "$COLD_COMPOSE_LOG" "up -d --no-build backend celery-worker celery-beat" "candidate services started from stopped containers"
+assert_contains "$COLD_COMPOSE_LOG" "up -d --no-build frontend traefik" "ingress reopened after clearing maintenance"
+stop_line="$(grep -n 'stop -t 20 backend celery-worker celery-beat' "$COLD_COMPOSE_LOG" | cut -d: -f1)"
+start_line="$(grep -n 'up -d --no-build backend celery-worker celery-beat' "$COLD_COMPOSE_LOG" | cut -d: -f1)"
+ingress_line="$(grep -n 'up -d --no-build frontend traefik' "$COLD_COMPOSE_LOG" | cut -d: -f1)"
+[ "$stop_line" -lt "$start_line" ] || fail "candidate services are not stopped before the cold start"
+[ "$start_line" -lt "$ingress_line" ] || fail "ingress is opened before the candidate cold start"
+pass "cold maintenance startup sequence order"
+
+if (
+    REHEARSAL_STRICT=true
+    SUMMARY_ENV="$TMP_ROOT/cold-open.env"
+    : > "$SUMMARY_ENV"
+    EVIDENCE_DIR="$TMP_ROOT/cold-open-evidence"
+    mkdir -p "$EVIDENCE_DIR"
+    PROJECT="nukelab-rehearsal-contract"
+    REHEARSAL_WORKER_TIMEOUT_SECONDS=10
+    REHEARSAL_PUBLIC_TIMEOUT_SECONDS=10
+    _summary_set REHEARSAL_CHECK_MAINTENANCE_PERSISTED pass
+    _compose() { return 0; }
+    _container_running() { return 1; }
+    _wait_running() { return 0; }
+    _wait_container_healthy() { return 0; }
+    _wait_backend_maintenance() { return 0; }
+    _wait_worker_heartbeat() { return 0; }
+    _ctl_enabled() { return 0; }
+    _run_logged() { return 0; }
+    _run_ctl_bounded_local() { return 0; }
+    _probe_health_version() { return 0; }
+    _clear_maintenance_private() { return 0; }
+    _wait_public() { return 0; }
+    _cold_start_maintenance
+); then
+    fail "cold maintenance accepted public traffic with ingress closed"
+fi
+pass "cold maintenance rejects public traffic while ingress is closed"
 
 # ── Rendered overlay guard ─────────────────────────────────────────────────
 
