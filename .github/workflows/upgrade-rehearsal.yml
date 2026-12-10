@@ -1,0 +1,101 @@
+name: Upgrade Rehearsal
+
+# Forward and fallback production-upgrade rehearsal on an isolated Docker
+# stack. It is too heavy for the pull-request path; run it before cutting a
+# release and on manual dispatch. The rehearsal uses the released previous
+# images and locally built candidate images with the production Compose CLI
+# version, so it exercises the same command path an operator uses.
+
+on:
+  workflow_dispatch:
+    inputs:
+      previous_version:
+        description: 'Previously released version to install first'
+        type: string
+        default: '2.4.0'
+      candidate_version:
+        description: 'Candidate version baked into the locally built images'
+        type: string
+        default: '2.4.1'
+      inject:
+        description: 'Comma-separated failure injections (optional)'
+        type: string
+        default: ''
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  rehearsal:
+    name: Forward and fallback upgrade rehearsal
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CONTAINER_ENGINE: docker
+      COMPOSE: /usr/local/libexec/docker-compose-2.26.1
+      REHEARSAL_PROJECT: nukelab-rehearsal-ci
+      REHEARSAL_WORK_DIR: ${{ runner.temp }}/upgrade-rehearsal
+      REHEARSAL_PREVIOUS_VERSION: ${{ inputs.previous_version }}
+      REHEARSAL_CANDIDATE_VERSION: ${{ inputs.candidate_version }}
+      REHEARSAL_INJECT: ${{ inputs.inject }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Compose 2.26.1
+        run: |
+          sudo mkdir -p /usr/local/libexec
+          sudo curl -fsSL \
+            "https://github.com/docker/compose/releases/download/v2.26.1/docker-compose-linux-x86_64" \
+            -o "$COMPOSE"
+          sudo chmod +x "$COMPOSE"
+          "$COMPOSE" version
+
+      - name: Prepare previous and candidate images
+        run: |
+          set -euo pipefail
+          docker pull "ghcr.io/nukehub-dev/nukelab-backend:${REHEARSAL_PREVIOUS_VERSION}"
+          docker pull "ghcr.io/nukehub-dev/nukelab-frontend:${REHEARSAL_PREVIOUS_VERSION}"
+          docker tag \
+            "ghcr.io/nukehub-dev/nukelab-backend:${REHEARSAL_PREVIOUS_VERSION}" \
+            "nukelab-rehearsal-previous-backend:${REHEARSAL_PREVIOUS_VERSION}"
+          docker tag \
+            "ghcr.io/nukehub-dev/nukelab-frontend:${REHEARSAL_PREVIOUS_VERSION}" \
+            "nukelab-rehearsal-previous-frontend:${REHEARSAL_PREVIOUS_VERSION}"
+          docker build \
+            --build-arg "APP_VERSION=${REHEARSAL_CANDIDATE_VERSION}" \
+            -t "nukelab-rehearsal-candidate-backend:${REHEARSAL_CANDIDATE_VERSION}" \
+            ./backend
+          docker build \
+            -t "nukelab-rehearsal-candidate-frontend:${REHEARSAL_CANDIDATE_VERSION}" \
+            ./frontend
+
+      - name: Run forward and fallback rehearsal
+        env:
+          REHEARSAL_PREVIOUS_BACKEND_IMAGE: nukelab-rehearsal-previous-backend:${{ inputs.previous_version }}
+          REHEARSAL_PREVIOUS_FRONTEND_IMAGE: nukelab-rehearsal-previous-frontend:${{ inputs.previous_version }}
+          REHEARSAL_CANDIDATE_BACKEND_IMAGE: nukelab-rehearsal-candidate-backend:${{ inputs.candidate_version }}
+          REHEARSAL_CANDIDATE_FRONTEND_IMAGE: nukelab-rehearsal-candidate-frontend:${{ inputs.candidate_version }}
+        run: ./scripts/ci/upgrade-rehearsal.sh all
+
+      - name: Upload rehearsal evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: upgrade-rehearsal-evidence
+          path: ${{ runner.temp }}/upgrade-rehearsal/
+          if-no-files-found: warn
+
+      - name: Clean up rehearsal resources
+        if: always()
+        env:
+          REHEARSAL_PREVIOUS_BACKEND_IMAGE: nukelab-rehearsal-previous-backend:${{ inputs.previous_version }}
+          REHEARSAL_PREVIOUS_FRONTEND_IMAGE: nukelab-rehearsal-previous-frontend:${{ inputs.previous_version }}
+          REHEARSAL_CANDIDATE_BACKEND_IMAGE: nukelab-rehearsal-candidate-backend:${{ inputs.candidate_version }}
+          REHEARSAL_CANDIDATE_FRONTEND_IMAGE: nukelab-rehearsal-candidate-frontend:${{ inputs.candidate_version }}
+        run: ./scripts/ci/upgrade-rehearsal.sh cleanup || true

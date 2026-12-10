@@ -70,3 +70,4 @@ All files under `scripts/`, plus the top-level `nukelabctl` dispatcher.
 ## Child NAD Index
 
 - `ci/AGENTS.md` — Reproducible CI helpers for the disposable browser-e2e stack.
+- `tests/AGENTS.md` — Hermetic shell regression tests and the test runner.
