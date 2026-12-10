@@ -42,7 +42,7 @@ cmd_db_migrate() {
     fi
 
     local _migrate_exit=0
-    _run_quiet_unless_verbose $COMPOSE "${COMPOSE_ARGS[@]}" exec -e "DATABASE_URL=$direct_url" backend alembic upgrade head || _migrate_exit=$?
+    _run_quiet_unless_verbose $COMPOSE "${COMPOSE_ARGS[@]}" exec -T -e "DATABASE_URL=$direct_url" backend alembic upgrade head < /dev/null || _migrate_exit=$?
 
     if [ "$_migrate_exit" -ne 0 ]; then
         if $backup_created; then
@@ -63,7 +63,7 @@ _current_alembic_revision() {
     rev=$($COMPOSE "${COMPOSE_ARGS[@]}" exec -T postgres \
         psql -U "${DATABASE_USER:-nukelab}" -d "${DATABASE_NAME:-nukelab}" \
         -v ON_ERROR_STOP=1 -t -A \
-        -c "SELECT version_num FROM alembic_version LIMIT 1" 2> /dev/null | tr -d '[:space:]') || _exit=$?
+        -c "SELECT version_num FROM alembic_version LIMIT 1" 2> /dev/null < /dev/null | tr -d '[:space:]') || _exit=$?
     if [ "$_exit" -ne 0 ] || [ -z "$rev" ]; then
         echo "none"
     else
