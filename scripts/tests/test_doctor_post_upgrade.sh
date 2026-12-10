@@ -65,11 +65,14 @@ _doctor_container_running() { return 0; }
 _nukelab_version() { echo "2.4.1"; }
 testengine() { return 0; }
 LOCAL_PROBE_MODE=""
+LOCAL_HEALTH_CODE=200
+LOCAL_HEALTH_BODY='{"status":"healthy"}'
+LOCAL_PROCESS_VERSION="2.4.1"
 testcompose() {
     if [ -z "$LOCAL_PROBE_MODE" ]; then
         return 0
     fi
-    local arg url=""
+    local arg args=" $* " url=""
     for arg in "$@"; do
         case "$arg" in
             http://127.0.0.1:8000/*) url="$arg" ;;
@@ -78,9 +81,14 @@ testcompose() {
     if [ "$LOCAL_PROBE_MODE" = "unreachable" ]; then
         return 3
     fi
+    case "$args" in
+        *'from app.config import settings'*)
+            printf '%s\n' "$LOCAL_PROCESS_VERSION"
+            return 0
+            ;;
+    esac
     case "$url" in
-        */api/system/health) printf '200\n{"status":"healthy"}' ;;
-        */api/health/status) printf '200\n{"version":"2.4.1"}' ;;
+        */health) printf '%s\n%s' "$LOCAL_HEALTH_CODE" "$LOCAL_HEALTH_BODY" ;;
         *) return 3 ;;
     esac
 }
@@ -217,18 +225,232 @@ assert_contains "$output" "api=maintenance"
 assert_not_contains "$output" "SUPERSECRET"
 assert_equals "$(wc -l < "$CURL_LOG")" "2" "HTTP maintenance status is not retried"
 
-# ─── Case 2: --allow-maintenance accepts the expected state ────────────────
+# ─── Case 2: --allow-maintenance accepts the expected local state ──────────
 
 reset_curl
-curl_case 503 '{"status":"maintenance","message":"System under maintenance","secret":"SUPERSECRET"}' 0
-curl_case 200 '{"version":"2.4.1","secret":"SUPERSECRET"}' 0
+LOCAL_PROBE_MODE="success"
+LOCAL_HEALTH_CODE=503
+LOCAL_HEALTH_BODY='{"status":"maintenance","message":"System under maintenance","secret":"SUPERSECRET"}'
+DOCTOR_API_PROBE="local"
 DOCTOR_ALLOW_MAINTENANCE=true
 
 output="$WORK/maintenance-allowed.out"
-run_post_upgrade "$output" || fail "--allow-maintenance must accept the expected maintenance state"
+run_post_upgrade "$output" || fail "--allow-maintenance must accept the expected local maintenance state"
 assert_contains "$output" "expected maintenance state"
+assert_contains "$output" "api=maintenance-expected"
 assert_contains "$output" "Post-upgrade verification passed"
 assert_not_contains "$output" "SUPERSECRET"
+
+LOCAL_PROBE_MODE=""
+LOCAL_HEALTH_CODE=200
+LOCAL_HEALTH_BODY='{"status":"healthy"}'
+DOCTOR_API_PROBE="public"
+DOCTOR_ALLOW_MAINTENANCE=false
+
+# ─── Case 2a: local scope excludes Traefik and frontend ───────────────────
+
+# Restore the real service-container check in a subshell. Only the app
+# services are running; explicit local mode must not require ingress.
+run_real_stack_check() {
+    local mode="$1" output="$2" state_file="$3"
+    (
+        # shellcheck source=../doctor/post_upgrade.sh
+        source "$ROOT/scripts/doctor/post_upgrade.sh"
+        _doctor_timeout() {
+            shift
+            "$@"
+        }
+        _has_overlay() { return 1; }
+        USE_DEV_MODE=false
+        DOCTOR_API_PROBE="$mode"
+        _DOCTOR_POST_STACK_STATE="unknown"
+        _DOCTOR_FAIL=0
+        _doctor_container_running() {
+            case "$1" in
+                nukelab-traefik | nukelab-frontend) return 1 ;;
+                *) return 0 ;;
+            esac
+        }
+        _doctor_post_check_stack
+        printf '%s\n' "$_DOCTOR_POST_STACK_STATE" > "$state_file"
+    ) > "$output" 2>&1
+}
+
+output="$WORK/stack-local.out"
+state="$WORK/stack-local.state"
+run_real_stack_check local "$output" "$state"
+[ "$(cat "$state")" = "pass" ] || fail "local scope must pass without traefik/frontend"
+assert_contains "$output" "local app readiness"
+assert_contains "$output" "Traefik and frontend are not required"
+assert_contains "$output" "postgres redis backend celery-worker celery-beat"
+assert_not_contains "$output" "not running"
+
+output="$WORK/stack-public.out"
+state="$WORK/stack-public.state"
+run_real_stack_check public "$output" "$state"
+[ "$(cat "$state")" = "fail" ] || fail "public scope must fail when traefik/frontend are stopped"
+assert_contains "$output" "public ingress readiness"
+assert_contains "$output" "Required service container(s) not running"
+assert_contains "$output" "traefik frontend"
+
+# ─── Case 2b: local maintenance passes only with --allow-maintenance ───────
+
+# The reader runs the real stack and API checks against a disposable local
+# fixture: only app services are running, the local probe returns maintenance,
+# and the remaining post-upgrade checks are stubbed.
+run_local_maintenance_reader() {
+    local allow="$1" output="$2"
+    (
+        # shellcheck source=../doctor/post_upgrade.sh
+        source "$ROOT/scripts/doctor/post_upgrade.sh"
+        _doctor_timeout() {
+            shift
+            "$@"
+        }
+        _has_overlay() { return 1; }
+        _doctor_check_recovery_config() { :; }
+        _doctor_load_schema() {
+            _DOCTOR_DB_STATE="reachable"
+            _DOCTOR_SCHEMA_WORKER_HB=true
+            _DOCTOR_SCHEMA_LAUNCH_COLUMNS=true
+            _DOCTOR_SCHEMA_BACKUP_COLUMNS=true
+            _DOCTOR_SCHEMA_RESTORE_COLUMNS=true
+        }
+        _doctor_post_check_engine() { _doctor_pass "Stub engine"; }
+        _doctor_post_check_images() { _doctor_pass "Stub image identity"; }
+        _doctor_post_check_schema() { _doctor_pass "Stub schema head"; }
+        _doctor_post_check_worker() { _doctor_pass "Celery worker heartbeat is fresh (required before app readiness)"; }
+        _doctor_post_check_beat() { _doctor_pass "Stub Beat presence"; }
+        _doctor_post_check_recovery() { _doctor_pass "Stub recovery rows"; }
+        _doctor_post_check_batch_jobs() { _doctor_pass "Stub batch tables"; }
+        _doctor_container_running() {
+            case "$1" in
+                nukelab-traefik | nukelab-frontend) return 1 ;;
+                *) return 0 ;;
+            esac
+        }
+        USE_DEV_MODE=false
+        DOCTOR_API_PROBE=local
+        DOCTOR_ALLOW_MAINTENANCE="$allow"
+        DOCTOR_EXPECTED_VERSION="2.4.1"
+        LOCAL_PROBE_MODE="success"
+        LOCAL_HEALTH_CODE=503
+        LOCAL_HEALTH_BODY='{"status":"maintenance","message":"System under maintenance"}'
+        _doctor_post_upgrade
+    ) > "$output" 2>&1
+}
+
+output="$WORK/local-maintenance-allowed.out"
+run_local_maintenance_reader true "$output" || fail "local maintenance must pass with --allow-maintenance"
+assert_contains "$output" "Readiness scope: local app services"
+assert_contains "$output" "expected maintenance state"
+assert_contains "$output" "Post-upgrade verification passed"
+assert_contains "$output" "scope=local"
+assert_contains "$output" "api=maintenance-expected"
+assert_not_contains "$output" "Required service container(s) not running"
+
+output="$WORK/local-maintenance-denied.out"
+if run_local_maintenance_reader false "$output"; then
+    fail "local maintenance must fail without --allow-maintenance"
+fi
+assert_contains "$output" "disable maintenance"
+assert_contains "$output" "api=maintenance"
+assert_not_contains "$output" "Post-upgrade verification passed"
+
+# ─── Case 2c: shutdown, malformed and unrelated bodies fail ───────────────
+
+reset_curl
+LOCAL_PROBE_MODE="success"
+DOCTOR_API_PROBE="local"
+DOCTOR_ALLOW_MAINTENANCE=true
+LOCAL_HEALTH_CODE=503
+LOCAL_HEALTH_BODY='{"status":"shutting_down","message":"Server is shutting down"}'
+output="$WORK/local-shutdown.out"
+if run_post_upgrade "$output"; then
+    fail "a shutting-down health response must fail"
+fi
+assert_contains "$output" "shutting down"
+assert_contains "$output" "api=degraded"
+assert_not_contains "$output" "Post-upgrade verification passed"
+
+LOCAL_HEALTH_CODE=200
+LOCAL_HEALTH_BODY='{"status": "healthy"'
+output="$WORK/local-malformed.out"
+if run_post_upgrade "$output"; then
+    fail "a malformed health body must fail"
+fi
+assert_contains "$output" "malformed or unreadable JSON body"
+assert_contains "$output" "api=degraded"
+
+LOCAL_HEALTH_CODE=503
+LOCAL_HEALTH_BODY='{"detail":"upstream unavailable"}'
+output="$WORK/local-unrelated-503.out"
+if run_post_upgrade "$output"; then
+    fail "an unrelated 503 body must fail"
+fi
+assert_contains "$output" "without an expected maintenance status"
+assert_contains "$output" "api=degraded"
+
+LOCAL_PROBE_MODE=""
+DOCTOR_API_PROBE="public"
+DOCTOR_ALLOW_MAINTENANCE=false
+LOCAL_HEALTH_CODE=200
+LOCAL_HEALTH_BODY='{"status":"healthy"}'
+
+# ─── Case 2d: public verification rejects maintenance even when allowed ───
+
+reset_curl
+curl_case 503 '{"status":"maintenance"}' 0
+curl_case 200 '{"version":"2.4.1"}' 0
+DOCTOR_API_PROBE="public"
+DOCTOR_ALLOW_MAINTENANCE=true
+output="$WORK/public-maintenance-allowed.out"
+if run_post_upgrade "$output"; then
+    fail "public verification must require a healthy 200"
+fi
+assert_contains "$output" "via the public ingress"
+assert_contains "$output" "disable maintenance"
+assert_contains "$output" "api=maintenance"
+DOCTOR_ALLOW_MAINTENANCE=false
+
+# ─── Case 2e: a fresh worker heartbeat is required for app readiness ──────
+
+run_real_worker_check() {
+    local worker_row="$1" worker_running="$2" output="$3" state_file="$4"
+    (
+        # shellcheck source=../doctor/post_upgrade.sh
+        source "$ROOT/scripts/doctor/post_upgrade.sh"
+        _doctor_timeout() {
+            shift
+            "$@"
+        }
+        _doctor_container_running() { "$worker_running"; }
+        _doctor_psql() { printf '%s\n' "$worker_row"; }
+        _DOCTOR_DB_STATE="reachable"
+        _DOCTOR_SCHEMA_WORKER_HB=true
+        _DOCTOR_POST_WORKER_STATE="unknown"
+        _DOCTOR_FAIL=0
+        _doctor_post_check_worker
+        printf '%s\n' "$_DOCTOR_POST_WORKER_STATE" > "$state_file"
+    ) > "$output" 2>&1
+}
+
+output="$WORK/worker-fresh.out"
+state="$WORK/worker-fresh.state"
+run_real_worker_check "1|0|2" true "$output" "$state"
+[ "$(cat "$state")" = "pass" ] || fail "a fresh heartbeat must pass the worker gate"
+assert_contains "$output" "required before app readiness"
+
+output="$WORK/worker-stale.out"
+state="$WORK/worker-stale.state"
+run_real_worker_check "0|1|300" true "$output" "$state"
+[ "$(cat "$state")" = "stale" ] || fail "a stale heartbeat must fail the worker gate"
+assert_contains "$output" "No fresh Celery worker heartbeat"
+
+output="$WORK/worker-missing.out"
+state="$WORK/worker-missing.state"
+run_real_worker_check "0|0|0" false "$output" "$state"
+[ "$(cat "$state")" = "missing" ] || fail "a stopped worker container must fail the worker gate"
 
 # ─── Case 3: transient ingress failure retries then succeeds ───────────────
 
@@ -315,7 +537,7 @@ LOCAL_FRONTEND_ID="$RUNNING_FRONTEND_ID"
 DIGEST_RESOLVE_FAIL=false
 
 run_real_image_check() {
-    local output="$1" state_file="$2"
+    local output="$1" state_file="$2" mode="${3:-public}" frontend_running="${4:-true}"
     (
         # Restore the real image-identity check (the test stubbed it above).
         # shellcheck source=../doctor/post_upgrade.sh
@@ -324,8 +546,15 @@ run_real_image_check() {
             shift
             "$@"
         }
-        _doctor_container_running() { return 0; }
+        _doctor_container_running() {
+            if [ "$1" = "nukelab-frontend" ]; then
+                "$frontend_running"
+                return
+            fi
+            return 0
+        }
         USE_DEV_MODE=false
+        DOCTOR_API_PROBE="$mode"
         NUKELAB_IMAGE_TAG="2.4.1"
         _DOCTOR_POST_EXPECTED_VERSION="2.4.1"
         _DOCTOR_POST_IMAGE_STATE="unknown"
@@ -388,6 +617,23 @@ assert_contains "$output" "unresolved locally"
 assert_contains "$output" "pull the pinned image"
 assert_not_contains "$output" "$DIGEST_REF"
 DIGEST_RESOLVE_FAIL=false
+
+# ─── Case 3g: local readiness does not require the frontend image ──────────
+
+output="$WORK/image-local-no-frontend.out"
+state="$WORK/image-local-no-frontend.state"
+run_real_image_check "$output" "$state" local false
+[ "$(cat "$state")" = "pass" ] || fail "local image identity must pass with the frontend stopped"
+assert_contains "$output" "Running service images match the pinned release 2.4.1"
+assert_not_contains "$output" "frontend="
+assert_not_contains "$output" "unavailable for: frontend"
+
+output="$WORK/image-public-no-frontend.out"
+state="$WORK/image-public-no-frontend.state"
+run_real_image_check "$output" "$state" public false
+[ "$(cat "$state")" = "mismatch" ] || fail "public image identity must fail with the frontend stopped"
+assert_contains "$output" "unavailable for: frontend"
+assert_contains "$output" "frontend=unavailable"
 
 # ─── Case 4: overall deadline stops the run ────────────────────────────────
 

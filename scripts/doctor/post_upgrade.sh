@@ -29,6 +29,7 @@ _DOCTOR_POST_CURL_RC=0
 _DOCTOR_POST_PROBE_CODE=""
 _DOCTOR_POST_PROBE_RC=0
 _DOCTOR_POST_API_PROBE_USED="unknown"
+_DOCTOR_POST_SCOPE="unknown"
 
 _doctor_post_age_label() {
     if [[ "${1:-}" =~ ^[0-9]+$ ]]; then
@@ -90,6 +91,38 @@ _doctor_post_resolve_local_image() {
 
 _doctor_post_is_positive_int() {
     [[ "${1:-}" =~ ^[1-9][0-9]*$ ]]
+}
+
+# Normalize the API probe mode without emitting a second warning; the API
+# check reports invalid values. "auto" starts with the public probe.
+_doctor_post_probe_mode() {
+    case "${DOCTOR_API_PROBE:-public}" in
+        local | public | auto) printf '%s\n' "${DOCTOR_API_PROBE:-public}" ;;
+        *) printf 'public\n' ;;
+    esac
+}
+
+# Explicit local probes verify the app services without ingress. Public and
+# auto-with-public runs require Traefik and the frontend container. Dev stacks
+# keep the previous behavior: Vite serves the frontend and ingress is optional.
+_doctor_post_requires_ingress() {
+    if ${USE_DEV_MODE:-false}; then
+        return 1
+    fi
+    case "$(_doctor_post_probe_mode)" in
+        local) return 1 ;;
+        # auto without curl cannot attempt the public probe.
+        auto) command -v curl > /dev/null 2>&1 || return 1 ;;
+    esac
+    return 0
+}
+
+_doctor_post_set_scope() {
+    if _doctor_post_requires_ingress; then
+        _DOCTOR_POST_SCOPE="public"
+    else
+        _DOCTOR_POST_SCOPE="local"
+    fi
 }
 
 # Start the overall post-upgrade deadline. Every probe is capped by the
@@ -182,9 +215,11 @@ _doctor_post_check_engine() {
     fi
     _doctor_pass "Container engine reachable: ${CONTAINER_ENGINE}"
 
-    if [ "${DOCTOR_API_PROBE:-public}" = "public" ] && ! command -v curl > /dev/null 2>&1; then
+    local mode
+    mode="$(_doctor_post_probe_mode)"
+    if [ "$mode" = "public" ] && ! command -v curl > /dev/null 2>&1; then
         _doctor_fail "curl is required for the public API probe; install curl or use DOCTOR_API_PROBE=local"
-    elif [ "${DOCTOR_API_PROBE:-public}" = "auto" ] && ! command -v curl > /dev/null 2>&1; then
+    elif [ "$mode" = "auto" ] && ! command -v curl > /dev/null 2>&1; then
         _doctor_warn "curl not found; DOCTOR_API_PROBE=auto will use the backend-local probe"
     fi
     if ! command -v timeout > /dev/null 2>&1; then
@@ -194,7 +229,7 @@ _doctor_post_check_engine() {
 
 _doctor_post_check_stack() {
     local -a expected=(postgres redis backend celery-worker celery-beat)
-    if ! $USE_DEV_MODE; then
+    if _doctor_post_requires_ingress; then
         expected+=(traefik frontend)
     fi
     if [ "${PGBOUNCER_ENABLED:-false}" = "true" ] || _has_overlay "compose.pgbouncer.yml"; then
@@ -202,7 +237,10 @@ _doctor_post_check_stack() {
     fi
 
     local -a running=() missing=()
-    local service
+    local service readiness="local app readiness"
+    if _doctor_post_requires_ingress; then
+        readiness="public ingress readiness"
+    fi
     for service in "${expected[@]}"; do
         if _doctor_container_running "$(_doctor_container_name "$service")"; then
             running+=("$service")
@@ -213,10 +251,14 @@ _doctor_post_check_stack() {
 
     if [ ${#missing[@]} -eq 0 ]; then
         _DOCTOR_POST_STACK_STATE="pass"
-        _doctor_pass "Required services running: ${running[*]}"
+        if [ "$readiness" = "public ingress readiness" ]; then
+            _doctor_pass "Required services running for ${readiness}: ${running[*]}"
+        else
+            _doctor_pass "Required services running for ${readiness}: ${running[*]} (Traefik and frontend are not required)"
+        fi
     else
         _DOCTOR_POST_STACK_STATE="fail"
-        _doctor_fail "Required service container(s) not running: ${missing[*]}; run ./nukelabctl status and ./nukelabctl logs <service>"
+        _doctor_fail "Required service container(s) not running for ${readiness}: ${missing[*]}; run ./nukelabctl status and ./nukelabctl logs <service>"
     fi
 }
 
@@ -335,19 +377,99 @@ sys.stdout.buffer.write(body)
     _DOCTOR_POST_PROBE_RC=0
 }
 
+# Read the running backend process release version for the local probe. The
+# maintenance middleware blocks the public /api/health/status route while
+# maintenance is enabled, so the ingress-closed verifier must not depend on
+# it. This is read-only and mirrors the schema probe's container exec.
+_doctor_post_local_version_request() {
+    local out="$1"
+    local budget seconds output rc=0 version
+    budget=$(_doctor_post_probe_timeout 8)
+    if [ "$budget" -le 0 ]; then
+        _DOCTOR_POST_PROBE_CODE=""
+        _DOCTOR_POST_PROBE_RC=124
+        : > "$out"
+        return
+    fi
+    seconds="$budget"
+    [ "$seconds" -gt 5 ] && seconds=5
+
+    # shellcheck disable=SC2086
+    output=$(_doctor_timeout "$budget" $COMPOSE "${COMPOSE_ARGS[@]}" exec -T \
+        -e PYTHONDONTWRITEBYTECODE=1 backend python -c \
+        'from app.config import settings; print(settings.app_version)' 2> /dev/null < /dev/null) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        _DOCTOR_POST_PROBE_CODE=""
+        _DOCTOR_POST_PROBE_RC="$rc"
+        : > "$out"
+        return
+    fi
+
+    version=$(printf '%s\n' "$output" | tr -d '\r\n')
+    if [[ ! "$version" =~ ^[A-Za-z0-9._+-]{1,64}$ ]]; then
+        _DOCTOR_POST_PROBE_CODE=""
+        _DOCTOR_POST_PROBE_RC=3
+        : > "$out"
+        return
+    fi
+    printf '{"version":"%s"}' "$version" > "$out"
+    _DOCTOR_POST_PROBE_CODE="200"
+    _DOCTOR_POST_PROBE_RC=0
+}
+
+# Read the top-level "status" value from a compact JSON object. Returns
+# non-zero for an unreadable or malformed body so a truncated response or an
+# unrelated HTML error page is never mistaken for a usable health state.
+_doctor_post_json_status() {
+    local file="$1" body
+    body=$(tr -d '\r\n' < "$file")
+    if command -v python3 > /dev/null 2>&1; then
+        printf '%s' "$body" | python3 -c '
+import json
+import sys
+
+try:
+    payload = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+status = payload.get("status") if isinstance(payload, dict) else None
+if isinstance(status, str):
+    sys.stdout.write(status)
+'
+        return
+    fi
+
+    # Minimal structural fallback for hosts without python3. Health responses
+    # are single compact JSON objects, so reject anything else outright. A
+    # valid object without a status field is still returned with no output so
+    # the caller can report the missing expected status.
+    case "$body" in
+        \{*\}) ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "$body" | sed -n 's/^.*"status"[[:space:]]*:[[:space:]]*"\([^"]*\)".*$/\1/p' \
+        | head -n 1
+    return 0
+}
+
 # Fetch one API component through the selected probe. Public probes use the
 # configured ingress base URL; local probes run inside the backend container.
+# The local probe uses the root health route so a shutting-down API is
+# distinguished from maintenance. /api/health is avoided because its
+# redirect behavior varies with the mounted root path.
 _doctor_post_probe_api() {
     local kind="$1" component="$2" out="$3" base="$4"
     case "$kind" in
         local)
             local url
             case "$component" in
-                health) url="http://127.0.0.1:8000/api/system/health" ;;
-                status) url="http://127.0.0.1:8000/api/health/status" ;;
+                health)
+                    url="http://127.0.0.1:8000/health"
+                    _doctor_post_local_request "$out" "$url"
+                    ;;
+                status) _doctor_post_local_version_request "$out" ;;
                 *) return 2 ;;
             esac
-            _doctor_post_local_request "$out" "$url"
             ;;
         public)
             local url
@@ -366,10 +488,12 @@ _doctor_post_probe_api() {
     esac
 }
 
-# Check the public health and release-status endpoints through the local edge.
-# /api/health/status is unauthenticated and only exposes the release version.
-# DOCTOR_API_PROBE selects public (default), local (inside the backend
-# container), or auto (public, then local only on connection failures).
+# Check API health and the running release version. Public mode uses the local
+# edge; local mode uses the root health route and reads the version from the
+# backend process because the maintenance middleware blocks the public status
+# route while maintenance is enabled. DOCTOR_API_PROBE selects public
+# (default), local (inside the backend container), or auto (public, then local
+# only on connection failures).
 _doctor_post_check_api() {
     local base="${DOCTOR_API_BASE_URL:-http://127.0.0.1:8080}"
     base="${base%/}"
@@ -426,45 +550,67 @@ _doctor_post_check_api() {
     health_code="$_DOCTOR_POST_PROBE_CODE"
     probe_rc="$_DOCTOR_POST_PROBE_RC"
 
+    local health_path="/api/system/health"
+    if [ "$kind" = "local" ]; then
+        health_path="/health"
+    fi
     if [ "$probe_rc" -ne 0 ]; then
         _DOCTOR_POST_API_STATE="unreachable"
         if [ "$probe_rc" -eq 124 ]; then
-            _doctor_fail "API health ${probe_label} exhausted the post-upgrade deadline at /api/system/health; check ./nukelabctl logs backend"
+            _doctor_fail "API health ${probe_label} exhausted the post-upgrade deadline at ${health_path}; check ./nukelabctl logs backend"
         elif [ "$kind" = "local" ]; then
             _doctor_fail "API health is not reachable from inside the backend container (rc=${probe_rc} http=${health_code:-none}); check ./nukelabctl logs backend"
         else
-            _doctor_fail "API health endpoint is not reachable at ${base}/api/system/health (curl=${probe_rc} http=${health_code:-none}); check ./nukelabctl logs backend and ./nukelabctl logs traefik"
+            _doctor_fail "API health endpoint is not reachable at ${base}${health_path} (curl=${probe_rc} http=${health_code:-none}); check ./nukelabctl logs backend and ./nukelabctl logs traefik"
         fi
+        rm -f "$health_tmp" "$status_tmp"
+        return
+    fi
+
+    local health_status=""
+    if ! health_status=$(_doctor_post_json_status "$health_tmp"); then
+        _DOCTOR_POST_API_STATE="degraded"
+        _doctor_fail "API health endpoint returned HTTP ${health_code:-none} with a malformed or unreadable JSON body via the ${probe_label}; check ./nukelabctl logs backend"
         rm -f "$health_tmp" "$status_tmp"
         return
     fi
 
     case "$health_code" in
         200)
-            if grep -q '"status"[[:space:]]*:[[:space:]]*"healthy"' "$health_tmp"; then
+            if [ "$health_status" = "healthy" ]; then
                 if [ "$kind" = "local" ]; then
                     _doctor_pass "API basic health from inside the backend container returned healthy"
                 else
-                    _doctor_pass "API basic health: ${base}/api/system/health returned healthy"
+                    _doctor_pass "API basic health: ${base}${health_path} returned healthy"
                 fi
             else
                 _DOCTOR_POST_API_STATE="degraded"
-                _doctor_fail "API health endpoint returned HTTP 200 without a healthy status; check ./nukelabctl logs backend"
+                _doctor_fail "API health endpoint returned HTTP 200 without a healthy status (status=${health_status:-none}); check ./nukelabctl logs backend"
             fi
             ;;
         503)
-            if grep -q '"status"[[:space:]]*:[[:space:]]*"maintenance"' "$health_tmp"; then
-                if $DOCTOR_ALLOW_MAINTENANCE; then
-                    _DOCTOR_POST_API_STATE="maintenance-expected"
-                    _doctor_pass "API reports the expected maintenance state (HTTP 503) via the ${probe_label}; remaining checks continue (--allow-maintenance)"
-                else
-                    _DOCTOR_POST_API_STATE="maintenance"
-                    _doctor_fail "API is in maintenance mode (HTTP 503); disable maintenance before resuming traffic, or pass --allow-maintenance when maintenance is the expected state"
-                fi
-            else
-                _DOCTOR_POST_API_STATE="degraded"
-                _doctor_fail "API health endpoint returned HTTP 503 without a maintenance status; check ./nukelabctl logs backend"
-            fi
+            case "$health_status" in
+                maintenance)
+                    if [ "$kind" = "local" ] && $DOCTOR_ALLOW_MAINTENANCE; then
+                        _DOCTOR_POST_API_STATE="maintenance-expected"
+                        _doctor_pass "API reports the expected maintenance state (HTTP 503) via the ${probe_label}; local app readiness continues (--allow-maintenance)"
+                    elif [ "$kind" = "local" ]; then
+                        _DOCTOR_POST_API_STATE="maintenance"
+                        _doctor_fail "API is in maintenance mode (HTTP 503); disable maintenance before resuming traffic, or pass --allow-maintenance when maintenance is the expected state"
+                    else
+                        _DOCTOR_POST_API_STATE="maintenance"
+                        _doctor_fail "API is in maintenance mode (HTTP 503) via the public ingress; disable maintenance and confirm a healthy local response before public verification"
+                    fi
+                    ;;
+                shutting_down)
+                    _DOCTOR_POST_API_STATE="degraded"
+                    _doctor_fail "API reports that it is shutting down (HTTP 503); wait for the backend to finish starting before verifying readiness"
+                    ;;
+                *)
+                    _DOCTOR_POST_API_STATE="degraded"
+                    _doctor_fail "API health endpoint returned HTTP 503 without an expected maintenance status (status=${health_status:-none}); check ./nukelabctl logs backend"
+                    ;;
+            esac
             ;;
         *)
             _DOCTOR_POST_API_STATE="unreachable"
@@ -489,9 +635,13 @@ _doctor_post_check_api() {
     if [ "$probe_rc" -ne 0 ] || [ "$status_code" != "200" ]; then
         _DOCTOR_POST_API_STATE="unreachable"
         if [ "$probe_rc" -eq 124 ]; then
-            _doctor_fail "API release-version ${probe_label} exhausted the post-upgrade deadline at /api/health/status; expected version ${_DOCTOR_POST_EXPECTED_VERSION}"
+            if [ "$kind" = "local" ]; then
+                _doctor_fail "API release-version ${probe_label} exhausted the post-upgrade deadline reading the running backend process; expected version ${_DOCTOR_POST_EXPECTED_VERSION}"
+            else
+                _doctor_fail "API release-version ${probe_label} exhausted the post-upgrade deadline at /api/health/status; expected version ${_DOCTOR_POST_EXPECTED_VERSION}"
+            fi
         elif [ "$kind" = "local" ]; then
-            _doctor_fail "API release version is not reachable from inside the backend container (rc=${probe_rc} http=${status_code:-none}); expected version ${_DOCTOR_POST_EXPECTED_VERSION}"
+            _doctor_fail "API release version could not be read from the running backend process (rc=${probe_rc} http=${status_code:-none}); expected version ${_DOCTOR_POST_EXPECTED_VERSION}"
         else
             _doctor_fail "API release status endpoint is not reachable at ${base}/api/health/status (curl=${probe_rc} http=${status_code:-none}); expected version ${_DOCTOR_POST_EXPECTED_VERSION}"
         fi
@@ -531,8 +681,12 @@ _doctor_post_check_api() {
 # Compare running service image identity with the expected pinned tag and with
 # each other. Config.Image is a registry reference; no credentials are exposed.
 _doctor_post_check_images() {
+    local require_frontend=false
+    if _doctor_post_requires_ingress; then
+        require_frontend=true
+    fi
     local -a services=(backend celery-worker celery-beat)
-    if ! $USE_DEV_MODE; then
+    if $require_frontend; then
         services+=(frontend)
     fi
 
@@ -587,7 +741,7 @@ _doctor_post_check_images() {
     fi
 
     local -a check_services=(backend celery-worker celery-beat)
-    if ! $USE_DEV_MODE; then
+    if $require_frontend; then
         check_services+=(frontend)
     fi
 
@@ -609,7 +763,13 @@ _doctor_post_check_images() {
         if [ "$_DOCTOR_POST_IMAGE_STATE" = "unknown" ]; then
             _DOCTOR_POST_IMAGE_STATE="unpinned"
         fi
-        _doctor_info "Running service image references: backend=$(_doctor_post_describe_image "${refs[backend]:-unavailable}") celery-worker=$(_doctor_post_describe_image "${refs["celery-worker"]:-unavailable}") celery-beat=$(_doctor_post_describe_image "${refs["celery-beat"]:-unavailable}") frontend=$(_doctor_post_describe_image "${refs[frontend]:-unavailable}")"
+        local frontend_reference=""
+        if $require_frontend; then
+            frontend_reference=" frontend=$(_doctor_post_describe_image "${refs[frontend]:-unavailable}")"
+        else
+            frontend_reference=" (frontend image is not required for local app readiness)"
+        fi
+        _doctor_info "Running service image references: backend=$(_doctor_post_describe_image "${refs[backend]:-unavailable}") celery-worker=$(_doctor_post_describe_image "${refs["celery-worker"]:-unavailable}") celery-beat=$(_doctor_post_describe_image "${refs["celery-beat"]:-unavailable}")${frontend_reference}"
         _doctor_warn "Image tag is not pinned (NUKELAB_IMAGE_TAG=${expected_tag:-unset}); pin a release to verify exact image identity"
         return
     fi
@@ -793,7 +953,7 @@ FROM worker_heartbeats"); then
 
     if [ "$fresh" -gt 0 ]; then
         _DOCTOR_POST_WORKER_STATE="pass"
-        _doctor_pass "Celery worker heartbeat is fresh: fresh=${fresh} stale=${stale_count} last=$(_doctor_post_age_label "$age") (threshold=${stale}s)"
+        _doctor_pass "Celery worker heartbeat is fresh (required before app readiness): fresh=${fresh} stale=${stale_count} last=$(_doctor_post_age_label "$age") (threshold=${stale}s)"
         if [ "$stale_count" -gt 0 ]; then
             _doctor_warn "${stale_count} stale Celery worker heartbeat row(s) remain; inspect only if they are unexpected"
         fi
@@ -1042,7 +1202,7 @@ _doctor_post_run_checks() {
     local -a labels=(
         "Container engine and prerequisites"
         "Required service containers"
-        "Public API health and release version"
+        "API health and release version"
         "Running service image identity"
         "Database schema head compatibility"
         "Celery worker heartbeat"
@@ -1050,6 +1210,13 @@ _doctor_post_run_checks() {
         "Unresolved recovery rows"
         "Optional batch-job tables"
     )
+    if [ "$_DOCTOR_POST_SCOPE" = "local" ]; then
+        labels[1]="Required local app services"
+        labels[2]="Local API health and release version"
+    else
+        labels[1]="Required app and ingress services"
+        labels[2]="Public API health and release version"
+    fi
     local total=${#names[@]}
     local i
     _DOCTOR_POST_CHECK_INDEX=0
@@ -1066,11 +1233,17 @@ _doctor_post_run_checks() {
 
 _doctor_post_upgrade() {
     _DOCTOR_POST_EXPECTED_VERSION="$(_doctor_post_resolve_expected_version)"
+    _doctor_post_set_scope
 
     step "Post-upgrade deployment verification"
     _doctor_info "Read-only mode: no volumes, migrations, containers, images, or jobs are changed"
     _doctor_info "Expected release version: ${_DOCTOR_POST_EXPECTED_VERSION}"
     _doctor_info "API endpoint: ${DOCTOR_API_BASE_URL:-http://127.0.0.1:8080}  container prefix: ${DOCTOR_CONTAINER_PREFIX:-nukelab}"
+    if [ "$_DOCTOR_POST_SCOPE" = "local" ]; then
+        _doctor_info "Readiness scope: local app services (Traefik and frontend are not required; a fresh worker heartbeat is required before app readiness)"
+    else
+        _doctor_info "Readiness scope: public ingress (Traefik and frontend are required; a fresh worker heartbeat is required before app readiness)"
+    fi
 
     if [[ ! "$_DOCTOR_POST_EXPECTED_VERSION" =~ ^[A-Za-z0-9._+-]{1,64}$ ]]; then
         die "Expected release version is not a valid release identifier: ${_DOCTOR_POST_EXPECTED_VERSION}"
@@ -1089,7 +1262,7 @@ _doctor_post_upgrade() {
     _doctor_post_run_checks
 
     echo ""
-    _doctor_info "Post-upgrade probe summary: services=${_DOCTOR_POST_STACK_STATE} api=${_DOCTOR_POST_API_STATE} api_probe=${_DOCTOR_POST_API_PROBE_USED} api_version=${_DOCTOR_POST_API_VERSION_STATE} images=${_DOCTOR_POST_IMAGE_STATE} schema=${_DOCTOR_POST_SCHEMA_STATE} worker=${_DOCTOR_POST_WORKER_STATE} beat=${_DOCTOR_POST_BEAT_STATE} recovery=${_DOCTOR_POST_RECOVERY_STATE} batch=${_DOCTOR_POST_BATCH_STATE}"
+    _doctor_info "Post-upgrade probe summary: scope=${_DOCTOR_POST_SCOPE} services=${_DOCTOR_POST_STACK_STATE} api=${_DOCTOR_POST_API_STATE} api_probe=${_DOCTOR_POST_API_PROBE_USED} api_version=${_DOCTOR_POST_API_VERSION_STATE} images=${_DOCTOR_POST_IMAGE_STATE} schema=${_DOCTOR_POST_SCHEMA_STATE} worker=${_DOCTOR_POST_WORKER_STATE} beat=${_DOCTOR_POST_BEAT_STATE} recovery=${_DOCTOR_POST_RECOVERY_STATE} batch=${_DOCTOR_POST_BATCH_STATE}"
     _doctor_info "Post-upgrade versions: expected=${_DOCTOR_POST_EXPECTED_VERSION} observed=${_DOCTOR_POST_OBSERVED_VERSION:-unavailable}"
 
     if $_DOCTOR_POST_DEADLINE_REACHED; then
