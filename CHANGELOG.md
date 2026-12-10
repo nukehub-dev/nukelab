@@ -14,6 +14,44 @@ section.
 
 ## [Unreleased]
 
+### Added
+
+- Read-only `./nukelabctl doctor --pre-upgrade` verifies candidate image
+  presence and identity, rendered production settings, schema compatibility,
+  maintenance state, proxy configuration, and the live-work drain guard before
+  downtime.
+- An isolated forward/fallback upgrade rehearsal and an opt-in `Upgrade
+  Rehearsal` workflow exercise the shipped operator path with the production
+  Compose CLI version and upload image, revision, checkpoint and timing
+  evidence.
+- A hermetic shell regression suite under `scripts/tests/` runs in `selftest`
+  and the `Test Scripts` CI gate; shell linting is also a required CI job.
+
+### Changed
+
+- `./nukelabctl doctor --post-upgrade` retries transient ingress connection
+  failures, bounds the whole run with a deadline, detaches stdin from every
+  probe, accepts the expected maintenance state with `--allow-maintenance`,
+  verifies digest-pinned image identity, and can probe the backend container
+  locally when ingress is closed.
+- `./nukelabctl update` verifies pinned candidate images and effective Compose
+  rendering before reporting success. `db-migrate` keeps its snapshot contract
+  and detaches stdin for non-interactive probes.
+
+### Fixed
+
+- Production Compose now passes `SESSION_SECRET` to `celery-worker` and
+  `celery-beat`, and gives Beat the same `APP_ENV`, `DEV_MODE`, and
+  `JWT_SECRET` semantics as the worker, so production settings validation no
+  longer requires a worker-only overlay.
+- `check-env` accepts the supported optional keys that `.env.example`
+  comments out (`COMPOSE_OVERLAYS`, `NUKELAB_IMAGE_TAG`, `NUKELAB_VERSION`,
+  `XFS_QUOTA_DEVICE_PATH`) while still reporting missing, unknown and retired
+  keys; messages list key names only.
+- `nukelabctl` resolves a usable home directory when `HOME` is unset, so
+  detached operator and service-managed launchers do not abort before running
+  the verifier.
+
 ## [2.4.0] - 2026-12-01
 
 ### Added

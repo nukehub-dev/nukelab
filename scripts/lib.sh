@@ -1154,19 +1154,23 @@ _stop_orphan_if_unmanaged() {
 }
 
 is_backend_container_running() {
-    # Check via compose first (respects selected overlays), but fall back to
-    # checking the container engine directly. This lets `nukelabctl test backend`
-    # work even when the stack was started with a slightly different set of
-    # overlays (e.g. dev mode) because the container name stays the same.
-    if $COMPOSE "${COMPOSE_ARGS[@]}" ps 2> /dev/null | grep -q 'Up .*nukelab-backend'; then
+    # Prefer compose service state so isolated projects (and custom container
+    # names) work without hardcoded names. `ps -q` only prints running
+    # containers for the selected service.
+    if $COMPOSE "${COMPOSE_ARGS[@]}" ps -q backend 2> /dev/null | grep -q .; then
         return 0
     fi
 
+    # Fall back to checking the container engine directly. This lets
+    # `nukelabctl test backend` work even when the stack was started with a
+    # slightly different set of overlays (e.g. dev mode) because the container
+    # name stays the same.
+    local _prefix="${NUKELAB_CONTAINER_PREFIX:-nukelab}"
     local _container_cmd="podman"
     if [ "$CONTAINER_ENGINE" = "docker" ]; then
         _container_cmd="docker"
     fi
-    $_container_cmd ps --filter "name=^nukelab-backend$" --filter "status=running" --format "{{.Names}}" 2> /dev/null | grep -qx "nukelab-backend"
+    $_container_cmd ps --filter "name=^${_prefix}-backend$" --filter "status=running" --format "{{.Names}}" 2> /dev/null | grep -qx "${_prefix}-backend"
 }
 
 _has_overlay() {

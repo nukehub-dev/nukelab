@@ -7,7 +7,8 @@ builds, starts, waits on, and stops the disposable production stack that runs
 the browser suite; the same commands work on a local checkout.
 `seed-jobs-fixture.py` seeds the zero-cost and paid batch-job plans and the
 approved local-identity revision used by the job browser and drill lanes, and
-`jobs-drill.sh` runs the opt-in checkpoint interruption drill. The same
+`jobs-drill.sh` runs the opt-in checkpoint interruption drill. `upgrade-rehearsal.sh`
+runs the isolated forward/fallback production-upgrade rehearsal. The same
 commands work locally.
 
 ## Ownership
@@ -94,6 +95,18 @@ remain owned by `.github/workflows/` and their respective domains.
   is disabled. Local runs can omit `E2E_JOBS_REQUIRE_PAID` for a zero-cost-only
   stack. Keep it separate from the `@workspace` lane and exclude `@jobs-runtime`
   from the general browser job.
+- `upgrade-rehearsal.sh` takes exactly one subcommand: `prepare`, `forward`,
+  `fallback`, `verify`, `cleanup`, or `all`. It derives a project-scoped
+  Compose overlay that prefixes every container name, named volume, and network
+  and moves Traefik to high host ports; it refuses the production `nukelab` /
+  `nukelab-dev` projects. It uses the shipped `nukelabctl` path when
+  `NUKELAB_ENV_FILE`, `NUKELAB_PROJECT_OVERRIDE`,
+  `NUKELAB_STATE_FILE_OVERRIDE`, `DOCTOR_API_BASE_URL`, and
+  `DOCTOR_CONTAINER_PREFIX` are available, and records the fallback otherwise.
+  It writes `summary.env`, `summary.json`, logs and checkpoint hashes to the
+  private work directory; `cleanup` removes only rehearsal resources and
+  preserves evidence. It never pulls candidate images or touches production
+  mounts, queues, or networks.
 
 ## Work Guidance
 
@@ -114,10 +127,24 @@ remain owned by `.github/workflows/` and their respective domains.
 ## Verification
 
 ```bash
-bash -n scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh
-shellcheck -x scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh
-shfmt -d scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh
+bash -n scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh scripts/ci/upgrade-rehearsal.sh
+shellcheck -x scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh scripts/ci/upgrade-rehearsal.sh
+shfmt -d scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh scripts/ci/upgrade-rehearsal.sh
 python3 -m py_compile scripts/ci/seed-jobs-fixture.py
+./scripts/tests/test_rehearsal_contract.sh
+```
+
+`upgrade-rehearsal.sh` is exercised by the opt-in `Upgrade Rehearsal`
+workflow with Compose 2.26.1. Reproduce it locally on a disposable Docker host:
+
+```bash
+REHEARSAL_PROJECT=nukelab-rehearsal-local \
+REHEARSAL_WORK_DIR=/tmp/nukelab-rehearsal-local \
+REHEARSAL_PREVIOUS_BACKEND_IMAGE=ghcr.io/nukehub-dev/nukelab-backend:2.4.0 \
+REHEARSAL_PREVIOUS_FRONTEND_IMAGE=ghcr.io/nukehub-dev/nukelab-frontend:2.4.0 \
+REHEARSAL_CANDIDATE_BACKEND_IMAGE=nukelab-rehearsal-candidate-backend:2.4.1 \
+REHEARSAL_CANDIDATE_FRONTEND_IMAGE=nukelab-rehearsal-candidate-frontend:2.4.1 \
+  ./scripts/ci/upgrade-rehearsal.sh all
 ```
 
 The drill is opt-in: `.github/workflows/jobs-drill.yml` runs nightly and on

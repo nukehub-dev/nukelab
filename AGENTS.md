@@ -113,6 +113,7 @@ checks:
 ./nukelabctl lint all       # ruff + eslint/prettier + shellcheck/shfmt + markdownlint/lychee
 ./nukelabctl test all       # frontend unit tests + backend pytest suite in a one-off container
 ./nukelabctl selftest       # nukelabctl sanity check + shellcheck + shfmt strict
+./scripts/tests/run.sh      # hermetic shell regressions (also run by selftest and CI)
 ```
 
 Notes:

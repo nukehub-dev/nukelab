@@ -587,6 +587,10 @@ RECOVERY_INITIAL_DELAY_SECONDS=60
 NUKELAB_VERSION=${version}
 NUKELAB_IMAGE_TAG=rehearsal-${PROJECT}-previous
 NUKELAB_ENV_FILE=${ENV_FILE}
+# Let the shipped nukelabctl path resolve the same isolation overlays when it
+# is used for db-migrate or doctor. Paths are absolute and private to the
+# rehearsal work directory.
+COMPOSE_OVERLAYS=${BASE_OVERLAY} ${IMAGES_OVERLAY}
 EOF
     chmod 600 "$ENV_FILE"
 }
@@ -2281,6 +2285,20 @@ cmd_forward() {
     else
         _record_check live_work_guard fail
         die "Fixture work was not drained"
+    fi
+
+    if _ctl_enabled; then
+        say "Forward: shipped pre-upgrade preflight"
+        if _run_logged "$EVIDENCE_DIR/doctor-pre-upgrade.log" \
+            _run_ctl_bounded "${REHEARSAL_PUBLIC_TIMEOUT_SECONDS}" \
+            doctor --pre-upgrade --expected-version "$REHEARSAL_CANDIDATE_VERSION"; then
+            _record_check pre_upgrade pass
+        else
+            _record_check pre_upgrade fail
+            die "doctor --pre-upgrade failed before the checkpoint was taken"
+        fi
+    else
+        _record_check pre_upgrade skipped
     fi
 
     _summary_set REHEARSAL_PRE_FORWARD_REVISION "$(_db_revision)"
