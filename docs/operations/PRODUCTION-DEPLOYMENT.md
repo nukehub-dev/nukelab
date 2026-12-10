@@ -234,7 +234,9 @@ When neither variable is pinned, deploys keep the source-build behavior.
    `DOCTOR_API_PROBE=local` runs the health and release-version checks inside
    the backend container. This verifies the exact service image identity,
    Alembic head, worker heartbeat, Beat presence and recovery rows without
-   public traffic. Then clear maintenance, confirm the local health endpoint is
+   public traffic. Then clear the persisted maintenance flag from
+   Administration → System settings (or `PUT /api/system/config` with
+   `{"maintenance_mode": false}`), confirm the local health endpoint is
    healthy, open ingress, and rerun the public verifier:
 
    ```bash
