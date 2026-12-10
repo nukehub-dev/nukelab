@@ -474,6 +474,7 @@ services:
             - SERVER_AUTH_MAX_TOKENS_PER_MINUTE=${SERVER_AUTH_MAX_TOKENS_PER_MINUTE:-10}
             - SERVER_AUTH_AUDIT_LOG=${SERVER_AUTH_AUDIT_LOG:-true}
             - JWT_SECRET=${JWT_SECRET:-dev-jwt-secret}
+            - SESSION_SECRET=${SESSION_SECRET:-dev-session-secret-change-in-production}
             # User auth - asymmetric EdDSA (Ed25519) signing for access tokens
             - USER_AUTH_KEY_ALGORITHM=${USER_AUTH_KEY_ALGORITHM:-EdDSA}
             - USER_AUTH_SECRETS_DIR=${USER_AUTH_SECRETS_DIR:-/run/user-secrets}
@@ -630,6 +631,14 @@ services:
             - PGBOUNCER_ENABLED=${PGBOUNCER_ENABLED:-false}
             - DATABASE_PGBOUNCER_URL=${DATABASE_PGBOUNCER_URL:-}
             - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
+            # Production settings imported through app.worker. The user-auth
+            # path is validated at startup in production and must match the
+            # mounted secrets volume used by the backend and worker.
+            - APP_ENV=${APP_ENV:-development}
+            - DEV_MODE=${DEV_MODE:-true}
+            - JWT_SECRET=${JWT_SECRET:-dev-jwt-secret}
+            - SESSION_SECRET=${SESSION_SECRET:-dev-session-secret-change-in-production}
+            - USER_AUTH_SECRETS_DIR=${USER_AUTH_SECRETS_DIR:-/run/user-secrets}
             - SENTRY_DSN=${SENTRY_DSN:-}
             - SENTRY_RELEASE=${SENTRY_RELEASE:-}
             # OpenTelemetry distributed tracing
