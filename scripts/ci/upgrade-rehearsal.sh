@@ -2560,7 +2560,16 @@ _verify_summary_files() {
                 failures=$((failures + 1))
             fi
             local required_check
-            for required_check in prepare initial_schema forward worker_heartbeat public_version checkpoint schema_head settings_contract worker_session_config live_work_guard; do
+            local -a required_checks=(
+                prepare initial_schema forward worker_heartbeat public_version
+                checkpoint schema_head settings_contract worker_session_config
+                live_work_guard
+            )
+            if [ "$(_summary_get REHEARSAL_CTL_ISOLATION || true)" = "supported" ] \
+                && [ "$(_summary_get REHEARSAL_CTL_MODE || true)" != "compose" ]; then
+                required_checks+=(pre_upgrade)
+            fi
+            for required_check in "${required_checks[@]}"; do
                 value="$(_summary_get "REHEARSAL_CHECK_${required_check^^}" || true)"
                 if [ "$value" = "pass" ]; then
                     printf '[PASS] check %s\n' "$required_check"
