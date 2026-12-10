@@ -6,13 +6,16 @@
 # Sourced by scripts/manage.d/doctor.sh after its output and preflight helpers.
 #
 # This mode never writes SQL, migrates, restarts, pulls, or changes the running
-# stack. Candidate Alembic probes run in a temporary networkless container.
-# Secret values, payloads, mounts and owner identifiers are never printed.
+# stack. Candidate identity is resolved from the rendered Compose project and
+# the inspected local image IDs. Alembic probes run against that local ID with
+# an explicit no-pull policy. The proxy probe is isolated, read-only and
+# networkless. Secret values, payloads, mounts and owner identifiers are never
+# printed.
 
 _DOCTOR_PRE_TOTAL_CHECKS=8
 _DOCTOR_PRE_CHECK_INDEX=0
 _DOCTOR_PRE_RENDERED_CONFIG=""
-_DOCTOR_PRE_BACKEND_IMAGE_REF=""
+_DOCTOR_PRE_EXPECTED_VERSION=""
 _DOCTOR_PRE_BACKEND_IMAGE_ID=""
 _DOCTOR_PRE_CANDIDATE_HEAD=""
 
@@ -108,16 +111,68 @@ _doctor_pre_env_value() {
     ' <<< "$block"
 }
 
-_doctor_pre_ref_is_pinned() {
-    local ref="$1" last
-    case "$ref" in
+# ─── Candidate release identity ────────────────────────────────────────────
+
+# An explicit --expected-version wins; otherwise use the resolved
+# NUKELAB_VERSION, then the checkout version helper. A leading "v" is
+# normalized away to match the bare-semver image tags CI publishes.
+_doctor_pre_expected_version() {
+    local version="${DOCTOR_EXPECTED_VERSION:-}"
+    if [ -z "$version" ]; then
+        version="${NUKELAB_VERSION:-}"
+    fi
+    if [ -z "$version" ] && declare -F _nukelab_version > /dev/null 2>&1; then
+        version="$(_nukelab_version)"
+    fi
+    printf '%s\n' "${version#v}"
+}
+
+_doctor_pre_ref_is_digest() {
+    case "$1" in
         *"@sha256:"*) return 0 ;;
     esac
+    return 1
+}
+
+_doctor_pre_ref_is_pinned() {
+    local ref="$1" last
+    if _doctor_pre_ref_is_digest "$ref"; then
+        return 0
+    fi
     last="${ref##*/}"
     [[ "$last" == *:* ]] || return 1
     [ "${last##*:}" != "latest" ]
 }
 
+# Print the tag from a tag-pinned reference; fail for digests and untagged
+# references.
+_doctor_pre_ref_tag() {
+    local ref="$1" last
+    if _doctor_pre_ref_is_digest "$ref"; then
+        return 1
+    fi
+    last="${ref##*/}"
+    [[ "$last" == *:* ]] || return 1
+    printf '%s\n' "${last##*:}"
+}
+
+# Print the repository portion of a reference (everything before a digest or
+# the final tag).
+_doctor_pre_ref_repository() {
+    local ref="$1" last
+    if _doctor_pre_ref_is_digest "$ref"; then
+        printf '%s\n' "${ref%%@*}"
+        return 0
+    fi
+    last="${ref##*/}"
+    if [[ "$last" == *:* ]]; then
+        printf '%s\n' "${ref%:*}"
+        return 0
+    fi
+    printf '%s\n' "$ref"
+}
+
+# Resolve a reference to a local image ID. `image inspect` never pulls.
 _doctor_pre_inspect_image() {
     local ref="$1" image_id
     image_id=$(_doctor_pre_timeout 15 "$CONTAINER_ENGINE" image inspect "$ref" \
@@ -126,10 +181,57 @@ _doctor_pre_inspect_image() {
     printf '%s\n' "$image_id"
 }
 
+# Read the baked release version from the local backend image environment.
+_doctor_pre_image_app_version() {
+    local image_id="$1" envs
+    envs=$(_doctor_pre_timeout 15 "$CONTAINER_ENGINE" image inspect "$image_id" \
+        --format '{{range .Config.Env}}{{println .}}{{end}}' 2> /dev/null < /dev/null) || return 1
+    awk '
+        index($0, "APP_VERSION=") == 1 {
+            value = substr($0, length("APP_VERSION=") + 1)
+            print value
+            exit
+        }
+    ' <<< "$envs"
+}
+
+# A frontend reference is tied to the configured release pin when its tag
+# equals that pin. A digest-pinned reference is tied when it resolves to the
+# same local image as the pin's local tag. The pin is the configured
+# NUKELAB_IMAGE_TAG (falling back to the effective frontend tag or the expected
+# release when the environment does not carry a release pin).
+_doctor_pre_frontend_matches_release() {
+    local image_id="$1" ref="$2" pin="$3" tag repo pinned_id
+    if tag=$(_doctor_pre_ref_tag "$ref"); then
+        [ "$tag" = "$pin" ]
+        return
+    fi
+    repo=$(_doctor_pre_ref_repository "$ref") || return 1
+    pinned_id=$(_doctor_pre_inspect_image "${repo}:${pin}") || return 1
+    [ "$pinned_id" = "$image_id" ]
+}
+
+# Resolve the configured release pin used for the frontend identity check.
+_doctor_pre_release_pin() {
+    local pin="${NUKELAB_IMAGE_TAG:-}" frontend_ref="${1:-}" expected="${2:-}" tag
+    if [ -n "$pin" ] && [ "$pin" != "latest" ]; then
+        printf '%s\n' "$pin"
+        return 0
+    fi
+    if tag=$(_doctor_pre_ref_tag "$frontend_ref") && [ "$tag" != "latest" ]; then
+        printf '%s\n' "$tag"
+        return 0
+    fi
+    printf '%s\n' "$expected"
+}
+
 _doctor_pre_run_candidate() {
-    local ref="$1"
+    local image_id="$1"
     shift
-    _doctor_pre_timeout 30 "$CONTAINER_ENGINE" run --rm --network none "$ref" alembic "$@" 2> /dev/null < /dev/null
+    # The inspected local image ID cannot be pulled; --pull=never makes the
+    # no-pull contract explicit for engines that support the flag.
+    _doctor_pre_timeout 30 "$CONTAINER_ENGINE" run --rm --network none --pull=never \
+        "$image_id" alembic "$@" 2> /dev/null < /dev/null
 }
 
 # ─── Required checks ───────────────────────────────────────────────────────
@@ -182,8 +284,20 @@ _doctor_pre_check_config() {
 _doctor_pre_check_images() {
     local -a services=(backend frontend celery-worker celery-beat)
     local service ref image_id
-    local failed=false warned=false
+    local failed=false
     local -A ids=() refs=()
+    local expected
+
+    _DOCTOR_PRE_BACKEND_IMAGE_ID=""
+    _DOCTOR_PRE_EXPECTED_VERSION=""
+    expected=$(_doctor_pre_expected_version)
+    if [ -z "$expected" ]; then
+        _DOCTOR_PRE_IMAGES_STATE="fail"
+        _doctor_fail "Requested release version could not be resolved; pass --expected-version or pin NUKELAB_VERSION"
+        return
+    fi
+    _DOCTOR_PRE_EXPECTED_VERSION="$expected"
+    _doctor_info "Requested release version: ${expected}"
 
     for service in "${services[@]}"; do
         if ! ref=$(_doctor_pre_service_image "$service") || [ -z "$ref" ]; then
@@ -195,20 +309,19 @@ _doctor_pre_check_images() {
         refs["$service"]="$ref"
 
         if ! _doctor_pre_ref_is_pinned "$ref"; then
-            warned=true
-            _doctor_warn "Candidate image is not pinned for ${service}: ${ref} (latest or untagged); pin a release tag before cutover"
+            _DOCTOR_PRE_IMAGES_STATE="fail"
+            _doctor_fail "Candidate image reference is not pinned for service: ${service}; use a release tag other than latest or a digest"
+            failed=true
+            continue
         fi
 
-        image_id=""
-        if image_id=$(_doctor_pre_inspect_image "$ref"); then
-            ids["$service"]="$image_id"
-        elif _doctor_pre_ref_is_pinned "$ref"; then
+        if ! image_id=$(_doctor_pre_inspect_image "$ref"); then
+            _DOCTOR_PRE_IMAGES_STATE="fail"
+            _doctor_fail "Candidate image is missing locally for service: ${service}; pull or build the candidate before downtime"
             failed=true
-            _doctor_fail "Pinned candidate image is missing locally: ${service} (${ref}); pull or build the candidate before downtime"
-        else
-            warned=true
-            _doctor_warn "Unpinned candidate image is not available locally: ${service} (${ref})"
+            continue
         fi
+        ids["$service"]="$image_id"
     done
 
     local backend_id="${ids[backend]:-}"
@@ -216,24 +329,52 @@ _doctor_pre_check_images() {
     local beat_id="${ids["celery-beat"]:-}"
     if [ -n "$backend_id" ] && [ -n "$worker_id" ] && [ -n "$beat_id" ]; then
         if [ "$backend_id" = "$worker_id" ] && [ "$backend_id" = "$beat_id" ]; then
+            _DOCTOR_PRE_BACKEND_IMAGE_ID="$backend_id"
             _doctor_pass "Candidate backend, Celery worker and Beat resolve to one image ID: ${backend_id}"
         else
             failed=true
-            _doctor_fail "Candidate backend service images differ: backend=${refs[backend]:-unavailable} celery-worker=${refs["celery-worker"]:-unavailable} celery-beat=${refs["celery-beat"]:-unavailable}; pin one backend image for all three"
+            _doctor_fail "Candidate backend service images differ across backend, celery-worker and celery-beat; pin one backend image for all three"
         fi
     fi
 
-    _DOCTOR_PRE_BACKEND_IMAGE_REF="${refs[backend]:-}"
-    _DOCTOR_PRE_BACKEND_IMAGE_ID="$backend_id"
+    if [ -n "$backend_id" ]; then
+        local app_version=""
+        if ! app_version=$(_doctor_pre_image_app_version "$backend_id"); then
+            failed=true
+            _doctor_fail "Candidate backend image does not report APP_VERSION for service: backend"
+        elif [ -z "$app_version" ]; then
+            failed=true
+            _doctor_fail "Candidate backend image has no baked release version for service: backend; expected=${expected}"
+        elif [ "$app_version" != "$expected" ]; then
+            failed=true
+            _doctor_fail "Candidate backend image release version does not match the requested release: expected=${expected} observed=${app_version} for service: backend"
+        else
+            _doctor_pass "Candidate backend image baked release version matches the requested release: ${app_version}"
+        fi
+    elif ! $failed; then
+        failed=true
+        _doctor_fail "Candidate backend image identity is unavailable for service: backend"
+    fi
+
+    local frontend_id="${ids[frontend]:-}"
+    if [ -n "$frontend_id" ]; then
+        local pin
+        pin=$(_doctor_pre_release_pin "${refs[frontend]:-}" "$expected")
+        _doctor_info "Configured release pin: ${pin}"
+        if _doctor_pre_frontend_matches_release "$frontend_id" "${refs[frontend]:-}" "$pin"; then
+            _doctor_pass "Candidate frontend image is tied to the configured release pin: ${pin}"
+        else
+            failed=true
+            _doctor_fail "Candidate frontend image is stale or not tied to the configured release pin: pin=${pin} for service: frontend; tag the verified frontend image with that pin, or provide a digest that resolves to the same local image"
+        fi
+    fi
 
     if $failed; then
         _DOCTOR_PRE_IMAGES_STATE="fail"
-    elif $warned; then
-        _DOCTOR_PRE_IMAGES_STATE="warn"
-    else
-        _DOCTOR_PRE_IMAGES_STATE="pass"
-        _doctor_pass "Pinned candidate images are present locally for backend, frontend, celery-worker and celery-beat"
+        return
     fi
+    _DOCTOR_PRE_IMAGES_STATE="pass"
+    _doctor_pass "Pinned candidate images are present locally for backend, frontend, celery-worker and celery-beat"
 }
 
 _doctor_pre_check_settings() {
@@ -365,15 +506,15 @@ _doctor_pre_check_schema() {
         return
     fi
 
-    local backend_ref="$_DOCTOR_PRE_BACKEND_IMAGE_REF"
-    if [ -z "$backend_ref" ]; then
+    local backend_image_id="$_DOCTOR_PRE_BACKEND_IMAGE_ID"
+    if [ -z "$backend_image_id" ]; then
         _DOCTOR_PRE_SCHEMA_STATE="unavailable"
         _doctor_fail "Candidate backend image is unavailable; the Alembic head cannot be read"
         return
     fi
 
     local heads_out
-    if ! heads_out=$(_doctor_pre_run_candidate "$backend_ref" heads); then
+    if ! heads_out=$(_doctor_pre_run_candidate "$backend_image_id" heads); then
         _DOCTOR_PRE_SCHEMA_STATE="unavailable"
         _doctor_fail "Candidate backend image could not report an Alembic head; current=${current} observed=unavailable"
         return
@@ -408,7 +549,7 @@ _doctor_pre_check_schema() {
         return
     fi
 
-    if _doctor_pre_run_candidate "$backend_ref" show "$current" > /dev/null 2>&1; then
+    if _doctor_pre_run_candidate "$backend_image_id" show "$current" > /dev/null 2>&1; then
         _DOCTOR_PRE_SCHEMA_STATE="pass"
         _doctor_pass "Current schema revision is known to the candidate backend image: current=${current} candidate_head=${_DOCTOR_PRE_CANDIDATE_HEAD} (migration required)"
     else
@@ -458,6 +599,9 @@ _doctor_pre_container_count() {
     awk 'NF { count++ } END { print count + 0 }' <<< "$output"
 }
 
+# The guard mirrors the application's active/protected states. The queries are
+# read-only and repeatable after admission closes. Any unavailable observation
+# fails closed; no protected row is ever modified or deleted.
 _doctor_pre_check_live_work() {
     if [ "$_DOCTOR_DB_STATE" != "reachable" ]; then
         _DOCTOR_PRE_LIVE_WORK_STATE="unavailable"
@@ -465,7 +609,8 @@ _doctor_pre_check_live_work() {
         return
     fi
 
-    local queued launches recovery batch_active=0 batch_exists active_servers
+    local queued launches recovery batch_active=0 batch_exists
+    local active_servers backup_active restore_active volume_guards
     if ! queued=$(_doctor_psql "SELECT count(*) FROM server_queue WHERE status IN ('pending', 'scheduled', 'starting')"); then
         _DOCTOR_PRE_LIVE_WORK_STATE="unavailable"
         _doctor_fail "Live-work guard could not count queued launches"
@@ -490,6 +635,21 @@ SELECT
         _doctor_fail "Live-work guard could not count unresolved recovery rows"
         return
     fi
+    if ! backup_active=$(_doctor_psql "SELECT count(*) FROM volume_backups WHERE status IN ('pending', 'in_progress', 'recovery_required')"); then
+        _DOCTOR_PRE_LIVE_WORK_STATE="unavailable"
+        _doctor_fail "Live-work guard could not count active volume backups"
+        return
+    fi
+    if ! restore_active=$(_doctor_psql "SELECT count(*) FROM volume_restores WHERE status IN ('pending', 'in_progress', 'recovery_required')"); then
+        _DOCTOR_PRE_LIVE_WORK_STATE="unavailable"
+        _doctor_fail "Live-work guard could not count active volume restores"
+        return
+    fi
+    if ! volume_guards=$(_doctor_psql "SELECT count(*) FROM volume_operations WHERE state IN ('reserved', 'running', 'recovery_required')"); then
+        _DOCTOR_PRE_LIVE_WORK_STATE="unavailable"
+        _doctor_fail "Live-work guard could not count active volume operation guards"
+        return
+    fi
 
     if ! batch_exists=$(_doctor_psql "SELECT to_regclass('public.batch_jobs') IS NOT NULL"); then
         _DOCTOR_PRE_LIVE_WORK_STATE="unavailable"
@@ -497,14 +657,14 @@ SELECT
         return
     fi
     if [ "$batch_exists" = "t" ]; then
-        if ! batch_active=$(_doctor_psql "SELECT count(*) FROM batch_jobs WHERE state IN ('queued', 'starting', 'running', 'cancelling')"); then
+        if ! batch_active=$(_doctor_psql "SELECT count(*) FROM batch_jobs WHERE state IN ('queued', 'starting', 'running', 'cancelling', 'recovery_required')"); then
             _DOCTOR_PRE_LIVE_WORK_STATE="unavailable"
             _doctor_fail "Live-work guard could not count active batch jobs"
             return
         fi
     fi
 
-    local prefix server_count launch_count
+    local prefix server_count launch_count job_count recovery_count
     prefix="${DOCTOR_CONTAINER_PREFIX:-nukelab}"
     if ! server_count=$(_doctor_pre_container_count "${prefix}-server-"); then
         _DOCTOR_PRE_LIVE_WORK_STATE="unavailable"
@@ -516,28 +676,302 @@ SELECT
         _doctor_fail "Live-work guard could not count reserved launch containers"
         return
     fi
-    local container_count=$((server_count + launch_count))
+    if ! job_count=$(_doctor_pre_container_count "${prefix}-job-"); then
+        _DOCTOR_PRE_LIVE_WORK_STATE="unavailable"
+        _doctor_fail "Live-work guard could not count active batch-job containers"
+        return
+    fi
+    if ! recovery_count=$(_doctor_pre_container_count "${prefix}-recovery-"); then
+        _DOCTOR_PRE_LIVE_WORK_STATE="unavailable"
+        _doctor_fail "Live-work guard could not count active volume recovery containers"
+        return
+    fi
+    local container_count=$((server_count + launch_count + job_count + recovery_count))
 
     queued="${queued:-0}"
     launches="${launches:-0}"
     active_servers="${active_servers:-0}"
     recovery="${recovery:-0}"
     batch_active="${batch_active:-0}"
-    if [ "$container_count" -gt 0 ] || [ "$active_servers" -gt 0 ] || [ "$queued" -gt 0 ] || [ "$launches" -gt 0 ] || [ "$batch_active" -gt 0 ] || [ "$recovery" -gt 0 ]; then
+    backup_active="${backup_active:-0}"
+    restore_active="${restore_active:-0}"
+    volume_guards="${volume_guards:-0}"
+    if [ "$container_count" -gt 0 ] || [ "$active_servers" -gt 0 ] || [ "$queued" -gt 0 ] || [ "$launches" -gt 0 ] || [ "$batch_active" -gt 0 ] || [ "$recovery" -gt 0 ] || [ "$backup_active" -gt 0 ] || [ "$restore_active" -gt 0 ] || [ "$volume_guards" -gt 0 ]; then
         _DOCTOR_PRE_LIVE_WORK_STATE="busy"
-        _doctor_fail "Live-work guard found work that must be drained before cutover: containers=${container_count} server_rows=${active_servers} queued_launches=${queued} active_launches=${launches} batch_jobs=${batch_active} recovery_rows=${recovery}"
+        _doctor_fail "Live-work guard found work that must be drained before cutover: containers=${container_count} server_rows=${active_servers} queued_launches=${queued} active_launches=${launches} batch_jobs=${batch_active} recovery_rows=${recovery} volume_backups=${backup_active} volume_restores=${restore_active} volume_guards=${volume_guards}"
         return
     fi
 
     _DOCTOR_PRE_LIVE_WORK_STATE="pass"
-    _doctor_pass "Live-work guard is clear: containers=0 server_rows=0 queued_launches=0 active_launches=0 batch_jobs=0 recovery_rows=0"
+    _doctor_pass "Live-work guard is clear: containers=0 server_rows=0 queued_launches=0 active_launches=0 batch_jobs=0 recovery_rows=0 volume_backups=0 volume_restores=0 volume_guards=0"
+}
+
+# ─── Effective proxy configuration ─────────────────────────────────────────
+
+# Print the rendered bind mounts for one service as type|source|target.
+_doctor_pre_service_mounts() {
+    local service="$1"
+    _doctor_pre_service_block "$service" | awk '
+        function flush() {
+            if (type != "" && source != "" && target != "") {
+                print type "|" source "|" target
+            }
+            type = ""
+            source = ""
+            target = ""
+        }
+        /^    volumes:[[:space:]]*$/ { in_volumes = 1; next }
+        in_volumes && /^    [A-Za-z0-9_.-]+:/ { flush(); exit }
+        in_volumes && /^      - / {
+            flush()
+            line = $0
+            sub(/^      - /, "", line)
+            if (line ~ /^type:/) {
+                sub(/^type:[[:space:]]*/, "", line)
+                type = line
+            } else if (line != "") {
+                count = split(line, parts, ":")
+                if (count >= 2 && parts[1] != "" && parts[2] != "") {
+                    type = "bind"
+                    source = parts[1]
+                    target = parts[2]
+                }
+            }
+            next
+        }
+        in_volumes && /^        / {
+            line = $0
+            sub(/^        /, "", line)
+            key = line
+            sub(/:.*/, "", key)
+            value = line
+            sub(/^[^:]*:[[:space:]]*/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            if (key == "type") {
+                type = value
+            } else if (key == "source") {
+                source = value
+            } else if (key == "target") {
+                target = value
+            }
+        }
+        END { flush() }
+    '
+}
+
+# Resolve a container path to the host source of its bind mount. Supports an
+# exact file bind and a parent-directory bind (a file under that directory).
+_doctor_pre_resolve_mount() {
+    local service="$1" container_path="$2"
+    local mounts kind source target best_source="" best_target=""
+    mounts=$(_doctor_pre_service_mounts "$service") || return 1
+    [ -n "$mounts" ] || return 1
+    while IFS='|' read -r kind source target; do
+        [ "$kind" = "bind" ] || continue
+        [ -n "$source" ] && [ -n "$target" ] || continue
+        if [ "$target" = "$container_path" ]; then
+            printf '%s\n' "$source"
+            return 0
+        fi
+        case "$container_path" in
+            "$target"/*)
+                if [ ${#target} -gt ${#best_target} ]; then
+                    best_source="$source"
+                    best_target="$target"
+                fi
+                ;;
+        esac
+    done <<< "$mounts"
+    if [ -n "$best_target" ]; then
+        printf '%s/%s\n' "${best_source%/}" "${container_path#"$best_target"/}"
+        return 0
+    fi
+    return 1
+}
+
+# Print the command tokens rendered for one service.
+_doctor_pre_service_command() {
+    local service="$1"
+    _doctor_pre_service_block "$service" | awk '
+        function emit(line) {
+            sub(/^[[:space:]]*-[[:space:]]*/, "", line)
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (line != "") print line
+        }
+        /^    command:/ {
+            if (in_command) exit
+            in_command = 1
+            line = $0
+            sub(/^    command:[[:space:]]*/, "", line)
+            if (line != "") emit(line)
+            next
+        }
+        in_command && /^    [A-Za-z0-9_.-]+:/ { exit }
+        in_command { emit($0) }
+    '
+}
+
+_doctor_pre_traefik_config_path() {
+    local service="$1" line token
+    local -a tokens=() parts=()
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        read -r -a parts <<< "$line"
+        tokens+=("${parts[@]}")
+    done < <(_doctor_pre_service_command "$service")
+    local i
+    for ((i = 0; i < ${#tokens[@]}; i++)); do
+        token="${tokens[$i]}"
+        token="${token%\"}"
+        token="${token#\"}"
+        case "$token" in
+            --configFile=* | --configfile=*)
+                token="${token#*=}"
+                token="${token%\"}"
+                token="${token#\"}"
+                [ -n "$token" ] && printf '%s\n' "$token" && return 0
+                ;;
+            --configFile | --configfile)
+                token="${tokens[$((i + 1))]:-}"
+                token="${token%\"}"
+                token="${token#\"}"
+                [ -n "$token" ] && printf '%s\n' "$token" && return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+# Read providers.file.directory or providers.file.filename from the static
+# Traefik configuration. Handles block and inline YAML maps.
+_doctor_pre_file_provider_path() {
+    local static_file="$1" key="$2"
+    awk -v want="$key" '
+        function trim(value) {
+            sub(/^[[:space:]]+/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            if (value ~ /^".*"$/ || value ~ /^\x27.*\x27$/) {
+                value = substr(value, 2, length(value) - 2)
+            }
+            return value
+        }
+        function inline_value(line, wanted,    value, parts, count, i, pair, key_name) {
+            value = line
+            sub(/^[^{]*\{/, "", value)
+            sub(/\}.*$/, "", value)
+            count = split(value, parts, ",")
+            for (i = 1; i <= count; i++) {
+                pair = parts[i]
+                key_name = pair
+                sub(/:.*/, "", key_name)
+                key_name = trim(key_name)
+                if (key_name == wanted) {
+                    return trim(substr(pair, index(pair, ":") + 1))
+                }
+            }
+            return ""
+        }
+        /^[[:space:]]*#/ { next }
+        /^[[:space:]]*$/ { next }
+        {
+            match($0, /^[[:space:]]*/)
+            indent = RLENGTH
+            line = $0
+            sub(/^[[:space:]]*/, "", line)
+            if (line ~ /^providers:[[:space:]]*$/) {
+                in_providers = 1
+                providers_indent = indent
+                in_file = 0
+                next
+            }
+            if (in_providers && indent <= providers_indent) {
+                in_providers = 0
+                in_file = 0
+            }
+            if (!in_providers) next
+            if (line ~ /^file:[[:space:]]*\{/) {
+                value = inline_value(line, want)
+                if (value != "") {
+                    print value
+                    exit
+                }
+                next
+            }
+            if (line ~ /^file:[[:space:]]*$/) {
+                in_file = 1
+                file_indent = indent
+                next
+            }
+            if (in_file) {
+                if (indent <= file_indent) {
+                    in_file = 0
+                    next
+                }
+                if (line ~ "^" want ":[[:space:]]*") {
+                    value = line
+                    sub("^" want ":[[:space:]]*", "", value)
+                    print trim(value)
+                    exit
+                }
+            }
+        }
+    ' "$static_file"
+}
+
+# Probe one host-resolved configuration input with the exact selected local
+# proxy image. The probe has no network, no published ports, no daemon socket,
+# no live certificate storage and read-only configuration mounts.
+_doctor_pre_probe_proxy() {
+    local image_id="$1" static_container="$2" static_host="$3"
+    local dynamic_container="${4:-}" dynamic_host="${5:-}"
+    local log rc=0
+    local -a cmd=("$CONTAINER_ENGINE" run --rm --network none --read-only --tmpfs /tmp --tmpfs /letsencrypt --pull=never)
+
+    cmd+=(-v "${static_host}:${static_container}:ro")
+    if [ -n "$dynamic_container" ]; then
+        cmd+=(-v "${dynamic_host}:${dynamic_container}:ro")
+    fi
+    cmd+=(
+        "$image_id" traefik
+        "--configFile=${static_container}"
+        --providers.docker=false
+        --entrypoints.web.address=:18080
+        --entrypoints.websecure.address=:18443
+        --certificatesresolvers.letsencrypt.acme.storage=/tmp/acme.json
+        --log.level=ERROR
+    )
+
+    if ! log=$(mktemp 2> /dev/null); then
+        return 1
+    fi
+    _doctor_timeout 20 "${cmd[@]}" < /dev/null > "$log" 2>&1 || rc=$?
+    local output=""
+    if [ -r "$log" ]; then
+        output=$(< "$log")
+    fi
+    rm -f "$log"
+
+    # 124 means the proxy started with the rendered configuration and was
+    # stopped by the bounded timeout. A static parse rejection exits nonzero.
+    # The file provider logs these markers when the dynamic configuration
+    # cannot be collected or parsed while the process keeps running.
+    if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ]; then
+        case "$output" in
+            *"collecting file configs:"* | *"Error while building configuration"* | *"error while parsing configuration"*) return 1 ;;
+        esac
+        return 0
+    fi
+    return 1
 }
 
 _doctor_pre_check_proxy() {
-    local container running_image="" selected_image="" ref="" config_file="${DIR:-.}/infrastructure/traefik/traefik.yml"
-    local config_dir="${DIR:-.}/infrastructure/traefik"
-    container="$(_doctor_container_name traefik)"
+    local container running_image="" selected_image="" image_id=""
+    local static_container="/etc/traefik/traefik.yml"
+    local static_host="" dynamic_kind="" dynamic_container="" dynamic_host=""
+    local command_path="" value=""
 
+    container="$(_doctor_container_name traefik)"
     if _doctor_container_running "$container"; then
         if running_image=$(_doctor_pre_timeout 10 "$CONTAINER_ENGINE" inspect "$container" \
             --format '{{.Config.Image}}' 2> /dev/null < /dev/null) && [ -n "$running_image" ]; then
@@ -550,74 +984,93 @@ _doctor_pre_check_proxy() {
     fi
 
     selected_image=$(_doctor_pre_service_image traefik) || selected_image=""
-    if [ -n "$selected_image" ]; then
-        _doctor_info "Candidate proxy image: ${selected_image}"
+    if [ -z "$selected_image" ]; then
+        _DOCTOR_PRE_PROXY_STATE="fail"
+        _doctor_fail "Effective proxy image reference is unavailable for service: traefik"
+        return
+    fi
+    _doctor_info "Candidate proxy image: ${selected_image}"
+
+    if ! image_id=$(_doctor_pre_inspect_image "$selected_image"); then
+        _DOCTOR_PRE_PROXY_STATE="fail"
+        _doctor_fail "Candidate proxy image is missing locally for service: traefik; pull the selected proxy image before downtime"
+        return
     fi
 
-    if [ ! -f "$config_file" ]; then
-        _DOCTOR_PRE_PROXY_STATE="warn"
-        _doctor_warn "Static Traefik configuration not found at infrastructure/traefik/traefik.yml; proxy validation skipped"
+    command_path=$(_doctor_pre_traefik_config_path traefik) || command_path=""
+    if [ -n "$command_path" ]; then
+        static_container="$command_path"
+    fi
+
+    if ! static_host=$(_doctor_pre_resolve_mount traefik "$static_container"); then
+        _DOCTOR_PRE_PROXY_STATE="fail"
+        _doctor_fail "Effective proxy static configuration mount could not be resolved for service: traefik"
+        return
+    fi
+    case "$static_host" in
+        /*) ;;
+        *) static_host="${DIR:-.}/${static_host}" ;;
+    esac
+    if [ ! -f "$static_host" ] || [ ! -r "$static_host" ]; then
+        _DOCTOR_PRE_PROXY_STATE="fail"
+        _doctor_fail "Effective proxy static configuration is missing or unreadable for service: traefik"
         return
     fi
 
-    # Validate the candidate proxy image from the effective Compose config, not
-    # only the currently running proxy, so a version change is caught before
-    # downtime. Fall back to the running image only when the config is silent.
-    ref="$selected_image"
-    if [ -z "$ref" ]; then
-        ref="$running_image"
+    if value=$(_doctor_pre_file_provider_path "$static_host" filename) && [ -n "$value" ]; then
+        dynamic_kind="filename"
+        dynamic_container="$value"
+    elif value=$(_doctor_pre_file_provider_path "$static_host" directory) && [ -n "$value" ]; then
+        dynamic_kind="directory"
+        dynamic_container="$value"
     fi
-    if [ -z "$ref" ]; then
-        _DOCTOR_PRE_PROXY_STATE="warn"
-        _doctor_warn "Proxy image is not selected in the effective Compose configuration; static configuration validation skipped"
-        return
+
+    if [ -n "$dynamic_container" ]; then
+        if ! dynamic_host=$(_doctor_pre_resolve_mount traefik "$dynamic_container"); then
+            _DOCTOR_PRE_PROXY_STATE="fail"
+            _doctor_fail "Effective proxy dynamic configuration mount could not be resolved for service: traefik"
+            return
+        fi
+        case "$dynamic_host" in
+            /*) ;;
+            *) dynamic_host="${DIR:-.}/${dynamic_host}" ;;
+        esac
+        if [ "$dynamic_kind" = "directory" ]; then
+            if [ ! -d "$dynamic_host" ] || [ ! -r "$dynamic_host" ] || [ ! -x "$dynamic_host" ]; then
+                _DOCTOR_PRE_PROXY_STATE="fail"
+                _doctor_fail "Effective proxy dynamic configuration directory is missing or unreadable for service: traefik"
+                return
+            fi
+        elif [ ! -f "$dynamic_host" ] || [ ! -r "$dynamic_host" ]; then
+            _DOCTOR_PRE_PROXY_STATE="fail"
+            _doctor_fail "Effective proxy dynamic configuration file is missing or unreadable for service: traefik"
+            return
+        fi
     fi
-    if ! _doctor_pre_inspect_image "$ref" > /dev/null 2>&1; then
-        _DOCTOR_PRE_PROXY_STATE="warn"
-        _doctor_warn "Proxy image is not available locally: ${ref}; static configuration validation skipped"
-        return
-    fi
+
     if ! command -v timeout > /dev/null 2>&1; then
-        _DOCTOR_PRE_PROXY_STATE="warn"
-        _doctor_warn "timeout not found; bounded proxy config validation skipped"
+        _DOCTOR_PRE_PROXY_STATE="fail"
+        _doctor_fail "Effective Traefik configuration is required to be validated, but timeout is unavailable for a bounded probe"
         return
     fi
 
-    local log rc=0
-    if ! log=$(mktemp 2> /dev/null); then
-        _DOCTOR_PRE_PROXY_STATE="warn"
-        _doctor_warn "Proxy config validation skipped: unable to create a temporary log"
-        return
-    fi
-
-    _doctor_timeout 20 "$CONTAINER_ENGINE" run --rm --network none \
-        -v "${config_dir}:/etc/traefik:ro" \
-        "$ref" traefik --configFile=/etc/traefik/traefik.yml \
-        --providers.docker=false \
-        --entryPoints.web.address=:18080 \
-        --entryPoints.websecure.address=:18443 \
-        --certificatesResolvers.letsencrypt.acme.storage=/tmp/acme.json \
-        --log.level=ERROR < /dev/null > "$log" 2>&1 || rc=$?
-    rm -f "$log"
-
-    # 124 means the proxy started with the static configuration and was stopped
-    # by the bounded timeout, which is the expected success path.
-    if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ]; then
+    if _doctor_pre_probe_proxy "$image_id" "$static_container" "$static_host" \
+        "$dynamic_container" "$dynamic_host"; then
         _DOCTOR_PRE_PROXY_STATE="pass"
-        _doctor_pass "Static Traefik configuration is accepted by the candidate proxy image: ${ref}"
+        _doctor_pass "Effective Traefik configuration is accepted by the selected local proxy image"
     else
         _DOCTOR_PRE_PROXY_STATE="fail"
-        _doctor_fail "Static Traefik configuration is rejected by the candidate proxy image: ${ref}; review infrastructure/traefik before cutover"
+        _doctor_fail "Effective Traefik configuration is rejected by the selected local proxy image for service: traefik; review the site overlay and static/dynamic configuration before cutover"
     fi
 }
 
 _doctor_pre_upgrade() {
     step "Pre-upgrade deployment preflight"
+    _DOCTOR_PRE_BACKEND_IMAGE_ID=""
+    _DOCTOR_PRE_CANDIDATE_HEAD=""
+    _DOCTOR_PRE_EXPECTED_VERSION=""
     _doctor_info "Read-only mode: no migrations, writes, restarts, pulls, or stack changes"
     _doctor_info "API endpoint: ${DOCTOR_API_BASE_URL:-http://127.0.0.1:8080}  container prefix: ${DOCTOR_CONTAINER_PREFIX:-nukelab}"
-    if [ -n "${DOCTOR_EXPECTED_VERSION:-}" ]; then
-        _doctor_info "Expected release version: ${DOCTOR_EXPECTED_VERSION}"
-    fi
 
     # Load the schema view used by the schema, maintenance and live-work checks.
     _doctor_load_schema
@@ -626,7 +1079,7 @@ _doctor_pre_upgrade() {
     _doctor_pre_check_engine
     _doctor_pre_progress "Effective Compose configuration rendering"
     _doctor_pre_check_config
-    _doctor_pre_progress "Pinned candidate images"
+    _doctor_pre_progress "Candidate release identity and local images"
     _doctor_pre_check_images
     _doctor_pre_progress "Rendered per-service production settings"
     _doctor_pre_check_settings
@@ -636,11 +1089,14 @@ _doctor_pre_upgrade() {
     _doctor_pre_check_maintenance
     _doctor_pre_progress "Live-work drain guard"
     _doctor_pre_check_live_work
-    _doctor_pre_progress "Proxy image and static configuration"
+    _doctor_pre_progress "Effective proxy configuration"
     _doctor_pre_check_proxy
 
     echo ""
     _doctor_info "Pre-upgrade probe summary: engine=${_DOCTOR_PRE_ENGINE_STATE} compose=${_DOCTOR_PRE_CONFIG_STATE} images=${_DOCTOR_PRE_IMAGES_STATE} settings=${_DOCTOR_PRE_SETTINGS_STATE} schema=${_DOCTOR_PRE_SCHEMA_STATE} maintenance=${_DOCTOR_PRE_MAINTENANCE_STATE} live_work=${_DOCTOR_PRE_LIVE_WORK_STATE} proxy=${_DOCTOR_PRE_PROXY_STATE}"
+    if [ -n "$_DOCTOR_PRE_EXPECTED_VERSION" ]; then
+        _doctor_info "Requested release version: ${_DOCTOR_PRE_EXPECTED_VERSION}"
+    fi
     if [ -n "$_DOCTOR_PRE_CANDIDATE_HEAD" ]; then
         _doctor_info "Candidate Alembic head: ${_DOCTOR_PRE_CANDIDATE_HEAD}"
     fi
