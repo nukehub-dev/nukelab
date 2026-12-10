@@ -68,6 +68,7 @@ CANDIDATE_HEAD="d42cf30ea917"
 MAINTENANCE_STATE="false"
 QUEUED_LAUNCHES=0
 ACTIVE_LAUNCHES=0
+ACTIVE_SERVERS=0
 RECOVERY_ROWS=0
 ACTIVE_BATCH=0
 BATCH_TABLE="t"
@@ -175,6 +176,7 @@ testengine() {
             echo "$REF_TRAEFIK"
             ;;
         run)
+            printf 'run %s\n' "$*" >> "$ENGINE_LOG"
             case " $* " in
                 *" alembic heads "*)
                     echo "${CANDIDATE_HEAD} (head)"
@@ -212,6 +214,7 @@ _doctor_psql() {
         *"to_regclass('public.system_settings')"*) echo "t" ;;
         *"FROM system_settings WHERE key = 'maintenance_mode'"*) echo "$MAINTENANCE_STATE" ;;
         *"FROM server_queue"*) echo "$QUEUED_LAUNCHES" ;;
+        *"FROM servers WHERE status"*) echo "$ACTIVE_SERVERS" ;;
         *"FROM server_launch_operations WHERE state IN ('prepared', 'executing')"*) echo "$ACTIVE_LAUNCHES" ;;
         *"FROM server_launch_operations WHERE state = 'uncertain'"*) echo "$RECOVERY_ROWS" ;;
         *"to_regclass('public.batch_jobs')"*) echo "$BATCH_TABLE" ;;
@@ -240,6 +243,8 @@ assert_contains "$output" "Pre-upgrade preflight passed"
 assert_contains "$output" "Candidate Alembic head: d42cf30ea917"
 assert_contains "$output" "current=0af8d939f206 candidate_head=d42cf30ea917 (migration required)"
 assert_contains "$ENGINE_LOG" "name=^rehearsal-server-"
+assert_contains "$ENGINE_LOG" "infrastructure/traefik:/etc/traefik:ro"
+assert_contains "$ENGINE_LOG" "docker.io/library/traefik:v3.7.19"
 assert_not_contains "$output" "SUPER-JWT-SECRET-123"
 assert_not_contains "$output" "SUPER-SESSION-SECRET-456"
 
@@ -254,6 +259,18 @@ assert_contains "$output" "Live-work guard found work that must be drained"
 assert_contains "$output" "queued_launches=1"
 assert_contains "$output" "live_work=busy"
 QUEUED_LAUNCHES=0
+
+# ─── Case 2b: an active server row blocks the cutover ──────────────────────
+
+ACTIVE_SERVERS=1
+output="$WORK/live-server-row.out"
+if run_pre_upgrade "$output"; then
+    fail "active server rows must fail the live-work guard"
+fi
+assert_contains "$output" "Live-work guard found work that must be drained"
+assert_contains "$output" "server_rows=1"
+assert_contains "$output" "live_work=busy"
+ACTIVE_SERVERS=0
 
 # ─── Case 3: missing rendered required key fails ───────────────────────────
 

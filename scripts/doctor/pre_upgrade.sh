@@ -465,7 +465,7 @@ _doctor_pre_check_live_work() {
         return
     fi
 
-    local queued launches recovery batch_active=0 batch_exists
+    local queued launches recovery batch_active=0 batch_exists active_servers
     if ! queued=$(_doctor_psql "SELECT count(*) FROM server_queue WHERE status IN ('pending', 'scheduled', 'starting')"); then
         _DOCTOR_PRE_LIVE_WORK_STATE="unavailable"
         _doctor_fail "Live-work guard could not count queued launches"
@@ -474,6 +474,11 @@ _doctor_pre_check_live_work() {
     if ! launches=$(_doctor_psql "SELECT count(*) FROM server_launch_operations WHERE state IN ('prepared', 'executing')"); then
         _DOCTOR_PRE_LIVE_WORK_STATE="unavailable"
         _doctor_fail "Live-work guard could not count active launch operations"
+        return
+    fi
+    if ! active_servers=$(_doctor_psql "SELECT count(*) FROM servers WHERE status IN ('starting', 'running', 'stopping')"); then
+        _DOCTOR_PRE_LIVE_WORK_STATE="unavailable"
+        _doctor_fail "Live-work guard could not count active server rows"
         return
     fi
     if ! recovery=$(_doctor_psql "
@@ -515,20 +520,22 @@ SELECT
 
     queued="${queued:-0}"
     launches="${launches:-0}"
+    active_servers="${active_servers:-0}"
     recovery="${recovery:-0}"
     batch_active="${batch_active:-0}"
-    if [ "$container_count" -gt 0 ] || [ "$queued" -gt 0 ] || [ "$launches" -gt 0 ] || [ "$batch_active" -gt 0 ] || [ "$recovery" -gt 0 ]; then
+    if [ "$container_count" -gt 0 ] || [ "$active_servers" -gt 0 ] || [ "$queued" -gt 0 ] || [ "$launches" -gt 0 ] || [ "$batch_active" -gt 0 ] || [ "$recovery" -gt 0 ]; then
         _DOCTOR_PRE_LIVE_WORK_STATE="busy"
-        _doctor_fail "Live-work guard found work that must be drained before cutover: containers=${container_count} queued_launches=${queued} active_launches=${launches} batch_jobs=${batch_active} recovery_rows=${recovery}"
+        _doctor_fail "Live-work guard found work that must be drained before cutover: containers=${container_count} server_rows=${active_servers} queued_launches=${queued} active_launches=${launches} batch_jobs=${batch_active} recovery_rows=${recovery}"
         return
     fi
 
     _DOCTOR_PRE_LIVE_WORK_STATE="pass"
-    _doctor_pass "Live-work guard is clear: containers=0 queued_launches=0 active_launches=0 batch_jobs=0 recovery_rows=0"
+    _doctor_pass "Live-work guard is clear: containers=0 server_rows=0 queued_launches=0 active_launches=0 batch_jobs=0 recovery_rows=0"
 }
 
 _doctor_pre_check_proxy() {
-    local container running_image="" ref="" config_file="${DIR:-.}/infrastructure/traefik/traefik.yml"
+    local container running_image="" selected_image="" ref="" config_file="${DIR:-.}/infrastructure/traefik/traefik.yml"
+    local config_dir="${DIR:-.}/infrastructure/traefik"
     container="$(_doctor_container_name traefik)"
 
     if _doctor_container_running "$container"; then
@@ -542,15 +549,23 @@ _doctor_pre_check_proxy() {
         _doctor_warn "Proxy container is not running; the running proxy image was not reported"
     fi
 
+    selected_image=$(_doctor_pre_service_image traefik) || selected_image=""
+    if [ -n "$selected_image" ]; then
+        _doctor_info "Candidate proxy image: ${selected_image}"
+    fi
+
     if [ ! -f "$config_file" ]; then
         _DOCTOR_PRE_PROXY_STATE="warn"
         _doctor_warn "Static Traefik configuration not found at infrastructure/traefik/traefik.yml; proxy validation skipped"
         return
     fi
 
-    ref="$running_image"
+    # Validate the candidate proxy image from the effective Compose config, not
+    # only the currently running proxy, so a version change is caught before
+    # downtime. Fall back to the running image only when the config is silent.
+    ref="$selected_image"
     if [ -z "$ref" ]; then
-        ref=$(_doctor_pre_service_image traefik) || ref=""
+        ref="$running_image"
     fi
     if [ -z "$ref" ]; then
         _DOCTOR_PRE_PROXY_STATE="warn"
@@ -576,7 +591,7 @@ _doctor_pre_check_proxy() {
     fi
 
     _doctor_timeout 20 "$CONTAINER_ENGINE" run --rm --network none \
-        -v "${config_file}:/etc/traefik/traefik.yml:ro" \
+        -v "${config_dir}:/etc/traefik:ro" \
         "$ref" traefik --configFile=/etc/traefik/traefik.yml \
         --providers.docker=false \
         --entryPoints.web.address=:18080 \
@@ -589,10 +604,10 @@ _doctor_pre_check_proxy() {
     # by the bounded timeout, which is the expected success path.
     if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ]; then
         _DOCTOR_PRE_PROXY_STATE="pass"
-        _doctor_pass "Static Traefik configuration is accepted by the selected proxy image: ${ref}"
+        _doctor_pass "Static Traefik configuration is accepted by the candidate proxy image: ${ref}"
     else
         _DOCTOR_PRE_PROXY_STATE="fail"
-        _doctor_fail "Static Traefik configuration is rejected by the selected proxy image: ${ref}; review infrastructure/traefik before cutover"
+        _doctor_fail "Static Traefik configuration is rejected by the candidate proxy image: ${ref}; review infrastructure/traefik before cutover"
     fi
 }
 
