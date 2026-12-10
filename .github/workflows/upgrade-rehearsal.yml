@@ -20,7 +20,7 @@ on:
       inject:
         description: 'Comma-separated failure injections (optional)'
         type: string
-        default: ''
+        default: 'transient-ingress,missing-home,maintenance,interrupted,failed-startup'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -43,6 +43,8 @@ jobs:
       REHEARSAL_PREVIOUS_VERSION: ${{ inputs.previous_version }}
       REHEARSAL_CANDIDATE_VERSION: ${{ inputs.candidate_version }}
       REHEARSAL_INJECT: ${{ inputs.inject }}
+      REHEARSAL_REQUIRE_SHARED_OVERRIDES: "true"
+      REHEARSAL_REQUIRE_INJECTION_PASS: "true"
     steps:
       - name: Checkout
         uses: actions/checkout@v6

@@ -49,6 +49,7 @@ All files under `scripts/`, plus the top-level `nukelabctl` dispatcher.
 - Do not hardcode the version string or names of named volumes/services; use `_nukelab_version` and `_backend_services`. Discover compose-managed volumes via the `com.docker.compose.project` label rather than hardcoded name prefixes.
 - Git tags (`vX.Y.Z`) are the release source of truth. `scripts/bump-version.sh X.Y.Z` syncs `VERSION`, the frontend package and lockfile, and `CHANGELOG.md`. The backend version comes from the CI `APP_VERSION` build arg and falls back to `0.0.0-dev`. Keep the script's printed next steps aligned with the [root release instructions](../AGENTS.md#releases), including the roadmap closeout after tagged verification.
 - `_backend_services` returns a space-separated string meant to word-split; do not quote it at the call site (`# shellcheck disable=SC2086`).
+- `is_backend_container_running` resolves the `backend` service through the active Compose project first, with an engine fallback on `${NUKELAB_CONTAINER_PREFIX:-nukelab}-backend`. Keep it project-aware so isolated stacks and custom container names work.
 - Environment build order matters: `manage.d/build.sh` builds `services/build-auth-sidecar.sh` before any `env base` build (base embeds the sidecar binary), then `conda-base`, then `workspace`/`dev`. `build-all.sh` mirrors that order. Keep the sidecar first when touching build orchestration.
 - When adding or changing `nukelabctl` commands, targets, or flags, update
   `scripts/nukelabctl-completion.bash` so bash tab-completion stays in sync.
