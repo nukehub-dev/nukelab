@@ -18,7 +18,7 @@ ${BOLD}Options:${RESET}
   --pre-upgrade              Run a read-only upgrade preflight (drain, images,
                              settings, schema, maintenance, proxy)
   --allow-maintenance        With --post-upgrade: accept an HTTP 503 maintenance
-                             state from the public health endpoint
+                             state from the health endpoint
   --expected-version <ver>   Release version expected by --post-upgrade or
                              --pre-upgrade
                              (default: resolved NUKELAB_VERSION/VERSION/git tag)
