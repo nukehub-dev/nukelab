@@ -1028,9 +1028,15 @@ _alembic_upgrade() {
 _run_db_migrate() {
     local log="$EVIDENCE_DIR/db-migrate.log"
     if _ctl_enabled; then
-        if _run_logged "$log" _run_ctl db-migrate --no-backup; then
-            _summary_set REHEARSAL_DB_MIGRATE_MODE nukelabctl
-            return 0
+        # The documented path recreates only the backend from the candidate
+        # image before db-migrate; do the same so the shipped command has a
+        # running backend and the candidate Alembic scripts.
+        if _compose up -d --no-deps backend > /dev/null 2>&1 \
+            && _wait_running 120 "${PROJECT}-backend"; then
+            if _run_logged "$log" _run_ctl db-migrate --no-backup; then
+                _summary_set REHEARSAL_DB_MIGRATE_MODE nukelabctl
+                return 0
+            fi
         fi
         warn "nukelabctl db-migrate failed; falling back to a direct candidate migration"
     fi
