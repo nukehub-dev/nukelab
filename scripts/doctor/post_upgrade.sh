@@ -253,7 +253,7 @@ _doctor_post_curl_request() {
     while :; do
         rc=0
         code=$(_doctor_post_curl_code "$out" "$url") || rc=$?
-        if { [ "$rc" -eq 7 ] || [ "$rc" -eq 52 ] || [ "$rc" -eq 56 ]; } && [ "$attempt" -lt "$retries" ]; then
+        if { [ "$rc" -eq 7 ] || [ "$rc" -eq 28 ] || [ "$rc" -eq 35 ] || [ "$rc" -eq 52 ] || [ "$rc" -eq 56 ]; } && [ "$attempt" -lt "$retries" ]; then
             attempt=$((attempt + 1))
             local remaining wait
             wait="$delay"
@@ -406,7 +406,7 @@ _doctor_post_check_api() {
     _doctor_post_probe_api "$kind" health "$health_tmp" "$base"
     if [ "$mode" = "auto" ] && [ "$kind" = "public" ]; then
         case "$_DOCTOR_POST_PROBE_RC" in
-            7 | 52 | 56)
+            7 | 28 | 35 | 52 | 56)
                 _doctor_info "Public ingress connection failed; falling back to the backend-local API probe"
                 kind="local"
                 _doctor_post_probe_api "$kind" health "$health_tmp" "$base"
@@ -469,7 +469,7 @@ _doctor_post_check_api() {
     _doctor_post_probe_api "$kind" status "$status_tmp" "$base"
     if [ "$mode" = "auto" ] && [ "$kind" = "public" ]; then
         case "$_DOCTOR_POST_PROBE_RC" in
-            7 | 52 | 56)
+            7 | 28 | 35 | 52 | 56)
                 _doctor_info "Public ingress release-version probe failed; falling back to the backend-local API probe"
                 kind="local"
                 probe_label="backend-local probe"

@@ -247,6 +247,22 @@ assert_equals "$_DOCTOR_POST_API_STATE" "pass" "transient retry API state"
 assert_contains "$output" "retrying"
 assert_equals "$(wc -l < "$CURL_LOG")" "3" "retry curl call count"
 
+# ─── Case 3a: a bounded request timeout also retries ───────────────────────
+
+reset_curl
+curl_case 000 '' 28
+curl_case 200 '{"status":"healthy"}' 0
+curl_case 200 '{"version":"2.4.1"}' 0
+_DOCTOR_FAIL=0
+_DOCTOR_POST_EXPECTED_VERSION="2.4.1"
+_DOCTOR_POST_API_STATE="unknown"
+
+output="$WORK/transient-timeout.out"
+_doctor_post_check_api > "$output" 2>&1
+assert_equals "$_DOCTOR_POST_API_STATE" "pass" "transient timeout API state"
+assert_contains "$output" "retrying"
+assert_equals "$(wc -l < "$CURL_LOG")" "3" "timeout retry curl call count"
+
 # ─── Case 3b: local API probe works without ingress ────────────────────────
 
 reset_curl
