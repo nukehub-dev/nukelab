@@ -172,8 +172,25 @@ When neither variable is pinned, deploys keep the source-build behavior.
    ./nukelabctl update
    ```
 
-2. Stop the old workers and Beat before running the schema migration. Use the
-   compose command for your engine, keeping the `nukelab` project/env:
+   `update` verifies that the pinned candidate images are present locally and
+   that the effective Compose configuration renders before it reports success.
+
+2. While the old stack is still running, run the read-only preflight:
+
+   ```bash
+   ./nukelabctl doctor --pre-upgrade --expected-version <new-version>
+   ```
+
+   It verifies candidate image presence and identity, rendered settings for the
+   API, worker and Beat, the current schema against the candidate Alembic head,
+   proxy configuration compatibility, and the live-work guard. Active servers,
+   queued launches, active batch jobs, or unresolved recovery rows fail the
+   preflight; drain them and rerun. Do not start the maintenance window while
+   the preflight reports a required failure.
+
+3. Enter maintenance mode and stop the old workers and Beat before running the
+   schema migration. Use the compose command for your engine, keeping the
+   `nukelab` project/env:
 
    ```bash
    docker compose --env-file .env stop celery-worker celery-beat
@@ -185,7 +202,7 @@ When neither variable is pinned, deploys keep the source-build behavior.
    Old and new workers must not process the same durable queue/lifecycle schema
    concurrently.
 
-3. Recreate only the backend from the new image so `db-migrate` uses the new
+4. Recreate only the backend from the new image so `db-migrate` uses the new
    Alembic scripts, then take the snapshot and migrate:
 
    ```bash
@@ -197,23 +214,31 @@ When neither variable is pinned, deploys keep the source-build behavior.
    backend uses the same environment. Keep `AUTO_CREATE_TABLES=false`; schema
    changes are applied explicitly.
 
-4. Restart the API, workers and Beat together so they run the same image and
+5. Restart the API, workers and Beat together so they run the same image and
    schema:
 
    ```bash
    ./nukelabctl restart
    ```
 
-5. Run the read-only post-upgrade verifier. It checks the required service
-   containers, public API health and release version, running service image
-   identity, database Alembic head compatibility, Celery worker heartbeat and
-   Beat presence, unresolved recovery rows, and batch-job tables when installed.
-   It never migrates, writes, restarts, pulls, or prints credentials:
+6. Verify the candidate before normal traffic resumes. While persisted
+   maintenance is still enabled and ingress is closed, run:
 
    ```bash
-   ./nukelabctl doctor --post-upgrade
-   # Pin the expected release explicitly when it is not resolved from the env:
-   ./nukelabctl doctor --post-upgrade --expected-version 2.4.0
+   DOCTOR_API_PROBE=local ./nukelabctl doctor --post-upgrade \
+     --allow-maintenance --expected-version <new-version>
+   ```
+
+   `--allow-maintenance` accepts the documented
+   `503 {"status":"maintenance"}` response as the expected state, and
+   `DOCTOR_API_PROBE=local` runs the health and release-version checks inside
+   the backend container. This verifies the exact service image identity,
+   Alembic head, worker heartbeat, Beat presence and recovery rows without
+   public traffic. Then clear maintenance, confirm the local health endpoint is
+   healthy, open ingress, and rerun the public verifier:
+
+   ```bash
+   ./nukelabctl doctor --post-upgrade --expected-version <new-version>
    ```
 
    The output reports the expected and observed release version and schema
@@ -221,9 +246,30 @@ When neither variable is pinned, deploys keep the source-build behavior.
    least one failed. Warnings require review but do not fail. Fix failures before
    resuming normal traffic. In particular, unresolved `uncertain` /
    `recovery_required` rows must be reconciled first. A deployment without batch
-   jobs reports its batch tables as not installed, not as a failure.
+   jobs reports its batch tables as not installed, not as a failure. Transient
+   first-connection resets are retried; `DOCTOR_POST_UPGRADE_TIMEOUT_SECONDS`
+   (default `300`) bounds the whole run.
 
-6. Review the admin setup checklist before resuming normal traffic.
+7. Review the admin setup checklist before resuming normal traffic.
+
+If the deployment previously used a worker-only Compose overlay to supply
+`SESSION_SECRET`, keep that overlay until this release is deployed and
+verified. Release Compose now passes `SESSION_SECRET` to both `celery-worker`
+and `celery-beat`; remove the overlay only after the worker heartbeat and Beat
+presence checks pass.
+
+### Upgrade rehearsal
+
+`scripts/ci/upgrade-rehearsal.sh` runs the documented forward and fallback path
+on an isolated Docker stack with the production Compose CLI version, PgBouncer,
+the previous release images, the candidate images, and a seeded PostgreSQL and
+volume fixture. It uses a dedicated project, network, named volumes and high
+host ports, refuses to run against the production project, and writes image
+identities, Alembic revisions, checkpoint hashes, phase timings and check
+results to its work directory. The opt-in `Upgrade Rehearsal` workflow runs the
+same script before a release and uploads that evidence. Run it with
+`./scripts/ci/upgrade-rehearsal.sh --help` for the available subcommands and
+environment inputs.
 
 ---
 

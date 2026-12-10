@@ -157,11 +157,21 @@ Production requires `init-user-auth-keys` before the backend starts.
 
 ```bash
 ./nukelabctl doctor          # Check host readiness (tolerates a stopped stack)
+./nukelabctl doctor --pre-upgrade
 ./nukelabctl doctor --post-upgrade
+./nukelabctl doctor --post-upgrade --allow-maintenance
 ./nukelabctl doctor --post-upgrade --expected-version 2.4.0
 ./nukelabctl version         # Show platform and engine versions
 ./nukelabctl install-completion
 ```
+
+`doctor --pre-upgrade` is the read-only pre-downtime check. It verifies the
+candidate images are present locally, the effective Compose settings render for
+every application service, the current schema revision is known to the
+candidate image, the proxy configuration parses with the selected proxy image,
+and no live work (active servers, queued launches, active batch jobs, or
+unresolved recovery rows) would make a cutover unsafe. It exits `1` when an
+operator must drain or fix the candidate first.
 
 `doctor --post-upgrade` verifies a running deployment without changing it:
 required service containers, public API health and release version, running
@@ -169,7 +179,14 @@ service image identity, database Alembic head compatibility, Celery worker
 heartbeat and Beat presence, unresolved recovery rows, and optional batch-job
 tables. It reports expected and observed values and exits `1` when a required
 check fails; warnings do not fail the run. `--expected-version` overrides the
-version resolved from `NUKELAB_VERSION`, `VERSION`, or `git describe`. Run
+version resolved from `NUKELAB_VERSION`, `VERSION`, or `git describe`.
+`--allow-maintenance` treats the documented `503 {"status":"maintenance"}`
+response as the expected state so the remaining checks can run before ingress
+reopens. Transient ingress connection failures are retried, every probe is
+bounded, and `DOCTOR_POST_UPGRADE_TIMEOUT_SECONDS` (default `300`) caps the
+whole run. `DOCTOR_API_PROBE=local` runs the same health and version checks
+inside the backend container when ingress is closed; `DOCTOR_API_BASE_URL` and
+`DOCTOR_CONTAINER_PREFIX` select an isolated stack. Run
 `./nukelabctl doctor --help` for the complete check list.
 
 ### Load testing

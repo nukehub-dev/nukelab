@@ -148,6 +148,11 @@ Notes:
   newer schema. To roll back, pin the previous release, run `./nukelabctl
   update`, restore the `backups/pre-migrate-*` snapshot with `./nukelabctl
   restore --stamp <previous-revision> <snapshot>`, and restart.
+- Before tagging, run the opt-in `Upgrade Rehearsal` workflow (or
+  `scripts/ci/upgrade-rehearsal.sh all` on an isolated host) against the
+  previous release and the candidate images. It exercises the shipped
+  forward/fallback path with the production Compose CLI version and uploads
+  evidence; a required failure blocks the release.
 - Cut a release with `scripts/bump-version.sh X.Y.Z` — it syncs `VERSION`,
   `frontend/package.json`, `frontend/package-lock.json`, and `CHANGELOG.md`
   (the backend version is dynamic via `APP_VERSION`;
