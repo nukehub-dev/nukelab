@@ -182,8 +182,10 @@ _doctor_post_check_engine() {
     fi
     _doctor_pass "Container engine reachable: ${CONTAINER_ENGINE}"
 
-    if [ "${DOCTOR_API_PROBE:-public}" != "local" ] && ! command -v curl > /dev/null 2>&1; then
+    if [ "${DOCTOR_API_PROBE:-public}" = "public" ] && ! command -v curl > /dev/null 2>&1; then
         _doctor_fail "curl is required for the public API probe; install curl or use DOCTOR_API_PROBE=local"
+    elif [ "${DOCTOR_API_PROBE:-public}" = "auto" ] && ! command -v curl > /dev/null 2>&1; then
+        _doctor_warn "curl not found; DOCTOR_API_PROBE=auto will use the backend-local probe"
     fi
     if ! command -v timeout > /dev/null 2>&1; then
         _doctor_warn "timeout not found; probes use tool-native timeouts only"
@@ -383,10 +385,14 @@ _doctor_post_check_api() {
     local health_code="" status_code="" probe_rc=0
     local observed="" kind="$mode" probe_label="public ingress"
 
-    if [ "$kind" = "auto" ]; then
+    if [ "$mode" = "auto" ] && ! command -v curl > /dev/null 2>&1; then
+        _doctor_info "curl not found; using the backend-local API probe"
+        mode="local"
+        kind="local"
+    elif [ "$kind" = "auto" ]; then
         kind="public"
     fi
-    if [ "$mode" != "local" ] && ! command -v curl > /dev/null 2>&1; then
+    if [ "$mode" = "public" ] && ! command -v curl > /dev/null 2>&1; then
         _DOCTOR_POST_API_STATE="unavailable"
         _doctor_fail "curl is required for the public API probe; install curl or use DOCTOR_API_PROBE=local"
         return
