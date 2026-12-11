@@ -166,88 +166,446 @@ When neither variable is pinned, deploys keep the source-build behavior.
 
 ## Upgrade runbook
 
-1. Pin the new release and pull/build its images:
+This procedure upgrades a running production stack while ingress stays closed
+until the candidate passes local readiness. It is written for Docker Compose
+2.26.1, where `up -d --no-deps --no-build --pull never` is supported. Substitute
+the target release (`2.4.1` in the examples). Run the whole cutover from one
+shell so the resolved Compose command and recorded variables stay in scope.
+
+**Stop conditions.** Do not open ingress when a stop, drain, checkpoint or local
+verification step fails, or when a required observation is unavailable. A failed
+checkpoint also prevents candidate creation. Never recreate PostgreSQL, Redis or
+PgBouncer; their original container identities must survive the cutover. Do not
+run `./nukelabctl restart` or `./nukelabctl start` during this window: both can
+start Traefik and the frontend before the local gate passes.
+
+### Resolve one Compose command
+
+Every manual Compose command and every `nukelabctl` invocation in this window
+must use the same project, env file and file list. `nukelabctl` restores its file
+list from `.nukelab-state.sh` (written by the last start or restart) and honors a
+`COMPOSE` override for the base command.
+
+```bash
+cd /srv/nukelab
+set -euo pipefail
+export CONTAINER_ENGINE=docker
+export COMPOSE_PROJECT_NAME=nukelab
+export NUKELAB_COMPOSE_BASE="docker compose --env-file .env --project-name nukelab"
+COMPOSE=( $NUKELAB_COMPOSE_BASE )
+source .nukelab-state.sh
+COMPOSE+=("${NUKELAB_COMPOSE_ARGS[@]}")
+printf '%q ' "${COMPOSE[@]}"; echo
+```
+
+The final line prints the manual command, for example
+`docker compose --env-file .env --project-name nukelab -f /srv/nukelab/compose.yml -f /srv/nukelab/site.yml`.
+The exports keep `nukelabctl` on the Docker engine and on the same project as
+the manual command. The blocks assume this dedicated shell with
+`set -euo pipefail`, so an unhandled failure stops the cutover. If
+`.nukelab-state.sh` is missing, build the array from the base and the files used
+at the last start, for example:
+
+```bash
+COMPOSE=(docker compose --env-file .env --project-name nukelab \
+  -f compose.yml -f compose.pgbouncer.yml -f site/production.yml)
+```
+
+`nukelabctl` must resolve the same list from `PGBOUNCER_ENABLED` and
+`COMPOSE_OVERLAYS` when no state file exists. If the effective file list changed
+since the last start, finish that change in a separate window before beginning;
+do not change `.env`, the project name, or the file list during the cutover.
+
+Confirm that the manual and `nukelabctl` paths target the same stack:
+
+```bash
+docker compose "${COMPOSE[@]}" config --quiet
+docker compose "${COMPOSE[@]}" config --format json | jq -r '.name'
+state_project=$(sed -n 's/^NUKELAB_PROJECT_NAME=//p' .nukelab-state.sh)
+[ -z "$state_project" ] || [ "$state_project" = "nukelab" ] || {
+    echo "unexpected state project: $state_project" >&2
+    exit 1
+}
+grep '^NUKELAB_COMPOSE_ARGS=' .nukelab-state.sh
+docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.project.config_files"}}' nukelab-postgres
+```
+
+`config` must render, its `name` must equal `nukelab`, and the recorded state
+project (when present) and `-f` list must match the running PostgreSQL
+container's Compose labels. `./nukelabctl status` must list the same containers.
+If any of these do not agree, stop before downtime and repair the configuration.
+
+`nukelabctl` does not accept the array. Prefix each command with the shared base
+so it appends the same restored file list:
+
+```bash
+COMPOSE="$NUKELAB_COMPOSE_BASE" ./nukelabctl status
+```
+
+### Stage the candidate and run live preflight
+
+1. Before changing `.env`, record the currently deployed pins for the private
+   cutover record:
 
    ```bash
-   ./nukelabctl update
+   PREVIOUS_NUKELAB_VERSION=$(sed -n 's/^NUKELAB_VERSION=//p' .env)
+   PREVIOUS_NUKELAB_IMAGE_TAG=$(sed -n 's/^NUKELAB_IMAGE_TAG=//p' .env)
    ```
 
-   `update` verifies that the pinned candidate images are present locally and
-   that the effective Compose configuration renders before it reports success.
+2. Pin the candidate release in `.env` (or in the site overlay for digest pins)
+   and keep explicit schema creation off:
 
-2. While the old stack is still running, run the read-only preflight:
-
-   ```bash
-   ./nukelabctl doctor --pre-upgrade --expected-version <new-version>
+   ```env
+   NUKELAB_VERSION=2.4.1
+   NUKELAB_IMAGE_TAG=2.4.1
+   AUTO_CREATE_TABLES=false
    ```
 
-   It verifies the requested release’s local image identity, rendered settings
-   for the API, worker and Beat, the current schema against the candidate
-   Alembic head, the effective proxy configuration from the rendered mounts,
-   and the live-work guard. Identity requires pinned references, one backend
-   image ID across backend/worker/Beat, the backend’s baked `APP_VERSION`
-   matching `<new-version>`, and a frontend tied to the configured
-   `NUKELAB_IMAGE_TAG` pin (or a verified digest resolving to that tag’s local
-   image). The drain guard covers active servers, queued/active/uncertain
-   launches, active or recovery-required batch jobs, pending/in-progress/
-   recovery-required volume backups and restores, durable volume-operation
-   guards, and live workload containers; unavailable observations fail closed.
-   Drain the reported work and rerun. Do not start the maintenance window while
-   the preflight reports a required failure.
-
-3. Enter maintenance mode and stop the old workers and Beat before running the
-   schema migration. Use the compose command for your engine, keeping the
-   `nukelab` project/env:
+3. Stage the candidate images without restarting anything:
 
    ```bash
-   docker compose --env-file .env stop celery-worker celery-beat
-   # Podman: podman-compose --env-file .env stop celery-worker celery-beat
+   COMPOSE="$NUKELAB_COMPOSE_BASE" ./nukelabctl --skip-port-check update
    ```
 
-   Follow the lifecycle-journal drain requirements in
-   [OPERATIONS.md](OPERATIONS.md#lifecycle-journal-upgrades-and-uncertain-operations).
-   Old and new workers must not process the same durable queue/lifecycle schema
-   concurrently.
+   `--skip-port-check` is required because the old stack legitimately owns
+   8080/8443 during staging. `update` only pulls or builds and verifies that the
+   pinned candidate images are present and the effective configuration renders;
+   it never recreates containers. Use `update --build` when the site builds its
+   own images. When it prints `Update complete! Run './nukelabctl restart' to
+   apply changes.`, **do not run `restart`**: continue with preflight and the
+   targeted commands below.
 
-4. Recreate only the backend from the new image so `db-migrate` uses the new
-   Alembic scripts, then take the snapshot and migrate:
+4. Run the read-only preflight while the old stack is live:
 
    ```bash
-   docker compose --env-file .env up -d --no-deps backend
-   ./nukelabctl db-migrate
+   COMPOSE="$NUKELAB_COMPOSE_BASE" ./nukelabctl doctor --pre-upgrade --expected-version 2.4.1
    ```
 
-   Include any enabled Compose overlays (`-f`/`COMPOSE_FILE`) so the recreated
-   backend uses the same environment. Keep `AUTO_CREATE_TABLES=false`; schema
-   changes are applied explicitly.
+   Preflight requires pinned effective references and locally present images for
+   backend, frontend, celery-worker and celery-beat, one backend image ID across
+   backend, worker and Beat, the backend's baked `APP_VERSION=2.4.1`, the current
+   schema revision known to the candidate Alembic head, the effective proxy
+   configuration, and a clear live-work guard. It never pulls. It accepts the
+   frontend only with release evidence for the requested version:
 
-5. Restart the API, workers and Beat together so they run the same image and
-   schema:
+   - the local frontend image label
+     `org.opencontainers.image.version=2.4.1`; or
+   - an effective `<frontend-repo>:2.4.1` reference whose local image ID is the
+     inspected frontend image; or
+   - a digest that resolves to a local image carrying that expected-version tag
+     or label.
+
+   A configured `NUKELAB_IMAGE_TAG=2.4.1` or an arbitrary frontend alias alone
+   is not release evidence. Fix a failure before downtime; do not bypass it by
+   pointing at an older frontend tag.
+
+5. Drain the reported work. Stop user servers and new submissions through the
+   normal product controls, let queued launches, batch jobs, backups and restores
+   reach terminal state, and rerun the preflight until the live-work guard
+   reports zeros. Do not delete rows, guards or containers to force a drain. A
+   required observation that is unavailable fails the preflight; stop.
+
+### Enter maintenance, close ingress, stop the old application services
+
+1. Persist maintenance while the old backend is still running:
 
    ```bash
-   ./nukelabctl restart
+   docker compose "${COMPOSE[@]}" exec -T backend python - <<'PY'
+   import asyncio
+
+   from app.db.session import AsyncSessionLocal
+   from app.services.setting_service import SettingService
+
+
+   async def main() -> None:
+       async with AsyncSessionLocal() as db:
+           await SettingService(db).save_maintenance(
+               True, "Upgrading to 2.4.1"
+           )
+
+
+   asyncio.run(main())
+   PY
    ```
 
-6. Verify the candidate before normal traffic resumes. While persisted
-   maintenance is still enabled and ingress is closed, run:
+   Confirm the persisted value with the PostgreSQL container's own credentials:
 
    ```bash
-   DOCTOR_API_PROBE=local ./nukelabctl doctor --post-upgrade \
-     --allow-maintenance --expected-version <new-version>
+   maintenance=$(docker compose "${COMPOSE[@]}" exec -T postgres sh -c \
+     'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT value FROM system_settings WHERE key = \$\$maintenance_mode\$\$"')
+   [ "$maintenance" = "true" ] || {
+       echo "maintenance was not persisted: ${maintenance:-unavailable}" >&2
+       exit 1
+   }
    ```
 
-   `--allow-maintenance` accepts the documented
-   `503 {"status":"maintenance"}` response as the expected state for the local
-   probe, and `DOCTOR_API_PROBE=local` runs the health and release-version
-   checks inside the backend container without Traefik or the frontend. This
-   verifies the exact service image identity, Alembic head, worker heartbeat,
-   Beat presence and recovery rows without public traffic. With ingress still
-   closed, clear maintenance through the tested private path. Each uvicorn
-   worker keeps its own in-memory settings, so persist the flag, recreate only
-   the backend, and gate on the internal health endpoint:
+2. Close ingress explicitly, then stop the old application services:
 
    ```bash
-   docker compose --env-file .env exec -T backend python - <<'PY'
+   docker compose "${COMPOSE[@]}" stop -t 30 traefik
+   docker compose "${COMPOSE[@]}" stop -t 30 frontend
+   docker compose "${COMPOSE[@]}" stop -t 60 celery-beat celery-worker
+   docker compose "${COMPOSE[@]}" stop -t 60 backend
+   ```
+
+   Stopping the old frontend is required so local verification runs without it;
+   do not start it again until the local gate passes.
+
+3. Verify stopped and retained services. This is a required gate; if the
+   observation is unavailable or a service is in an unexpected state, stop:
+
+   ```bash
+   running=$(docker compose "${COMPOSE[@]}" ps --status running --services)
+   for service in backend celery-worker celery-beat frontend traefik; do
+       if grep -qx "$service" <<< "$running"; then
+           echo "required stop failed: $service is still running" >&2
+           exit 1
+       fi
+   done
+   retained=(postgres redis)
+   if docker compose "${COMPOSE[@]}" config --services | grep -qx pgbouncer; then
+       retained+=(pgbouncer)
+   fi
+   for service in "${retained[@]}"; do
+       if ! grep -qx "$service" <<< "$running"; then
+           echo "required service is not running: $service" >&2
+           exit 1
+       fi
+   done
+   ```
+
+   PostgreSQL, Redis and PgBouncer must remain running in their original
+   containers. Do not run `down`, `restart`, `up` without explicit service names,
+   or any command that removes containers.
+
+4. Recheck the drain after the admission barrier with the shipped guard:
+
+   ```bash
+   COMPOSE="$NUKELAB_COMPOSE_BASE" ./nukelabctl doctor --pre-upgrade --expected-version 2.4.1
+   ```
+
+   Maintenance enabled is expected and reported as a warning. Any required
+   failure, or an unavailable observation, stops the procedure with ingress
+   closed.
+
+### Capture and verify the PostgreSQL checkpoint
+
+Take this checkpoint before any candidate writer starts. The migration in the
+next step uses `--no-backup`; this verified dump is its explicit prerequisite.
+
+1. Record the baseline revision and refuse an unexpected schema:
+
+   ```bash
+   REVISION=$(docker compose "${COMPOSE[@]}" exec -T postgres sh -c \
+     'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT version_num FROM alembic_version"' \
+     | tr -d '[:space:]')
+   [ "$REVISION" = "d42cf30ea917" ] || {
+       echo "unexpected Alembic revision: ${REVISION:-unavailable}" >&2
+       exit 1
+   }
+   ```
+
+2. Dump with the shipped PostgreSQL path (the same
+   `docker compose exec postgres pg_dump` path used by `./nukelabctl backup` and
+   the automatic `db-migrate` snapshot) and protect the file:
+
+   ```bash
+   umask 077
+   install -d -m 700 backups
+   CHECKPOINT="backups/pre-migrate-${PREVIOUS_NUKELAB_VERSION:-2.4.0}-${REVISION}-$(date -u +%Y%m%dT%H%M%SZ).dump"
+   if ! docker compose "${COMPOSE[@]}" exec -T postgres \
+       sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' > "$CHECKPOINT"; then
+       rm -f "$CHECKPOINT"
+       echo "checkpoint dump failed; do not create the candidate" >&2
+       exit 1
+   fi
+   [ -s "$CHECKPOINT" ] || {
+       rm -f "$CHECKPOINT"
+       echo "checkpoint dump is empty; do not create the candidate" >&2
+       exit 1
+   }
+   CHECKPOINT_SHA256=$(sha256sum "$CHECKPOINT" | awk '{print $1}')
+   ```
+
+   The shipped `nukelabctl backup` path writes plain SQL into a `.dump` file.
+   `pg_restore --list` is only valid for custom-format archives, so verify this
+   archive by loading it into a throwaway database with the matching PostgreSQL
+   container. This proves the dump is readable without changing the production
+   database:
+
+   ```bash
+   VERIFY_DB="nukelab_checkpoint_verify_$(date +%s)_$$"
+   docker compose "${COMPOSE[@]}" exec -T postgres \
+       sh -c 'createdb -U "$POSTGRES_USER" "$1"' sh "$VERIFY_DB"
+   if ! docker compose "${COMPOSE[@]}" exec -T postgres \
+       sh -c 'psql -U "$POSTGRES_USER" -d "$1" -v ON_ERROR_STOP=1 -q -f -' sh "$VERIFY_DB" \
+       < "$CHECKPOINT" > /dev/null; then
+       docker compose "${COMPOSE[@]}" exec -T postgres \
+           sh -c 'dropdb --if-exists -U "$POSTGRES_USER" "$1"' sh "$VERIFY_DB" || true
+       echo "checkpoint verification failed; do not create the candidate" >&2
+       exit 1
+   fi
+   docker compose "${COMPOSE[@]}" exec -T postgres \
+       sh -c 'dropdb --if-exists -U "$POSTGRES_USER" "$1"' sh "$VERIFY_DB"
+   ```
+
+   If the site deliberately keeps custom-format archives instead,
+   `pg_restore --list < "$CHECKPOINT"` is the equivalent readability check;
+   restore those with `pg_restore` rather than `nukelabctl restore`.
+
+3. Record the rollback inputs in a private directory (mode 700, files mode 600):
+
+   ```bash
+   umask 077
+   RECORD_DIR="$HOME/.local/state/nukelab/upgrades/2.4.1-$(date -u +%Y%m%dT%H%M%SZ)"
+   install -d -m 700 "$RECORD_DIR"
+   {
+       printf 'release=2.4.1\n'
+       printf 'previous_release=%s\n' "${PREVIOUS_NUKELAB_VERSION:-2.4.0}"
+       printf 'previous_image_tag=%s\n' "${PREVIOUS_NUKELAB_IMAGE_TAG:-unset}"
+       printf 'alembic_revision=%s\n' "$REVISION"
+       printf 'checkpoint=%s\n' "$CHECKPOINT"
+       printf 'checkpoint_sha256=%s\n' "$CHECKPOINT_SHA256"
+       printf 'ingress_closed_utc=%s\n' "$(date -u +%FT%TZ)"
+       printf 'previous_images:\n'
+       docker compose "${COMPOSE[@]}" ps -a -q backend frontend celery-worker celery-beat \
+           | xargs -r docker inspect --format '  image={{.Image}} ref={{.Config.Image}} container={{.Id}}'
+       printf 'data_containers:\n'
+       docker compose "${COMPOSE[@]}" ps -a -q postgres redis \
+           | xargs -r docker inspect --format '  name={{.Name}} id={{.Id}}'
+   } > "$RECORD_DIR/cutover.txt"
+   chmod 600 "$RECORD_DIR/cutover.txt"
+   cat "$RECORD_DIR/cutover.txt"
+   ```
+
+   Add PgBouncer to the data-container capture when it is enabled. The record
+   must include the previous `NUKELAB_VERSION`/`NUKELAB_IMAGE_TAG` values and the
+   previous image IDs; if the previous release has no surviving tag, those IDs
+   are what you retag for rollback. Do not copy `.env` or any secret into the
+   record.
+
+   If any part of this step fails, stop. A failed checkpoint prevents candidate
+   creation; leave ingress closed and maintenance enabled while you restore the
+   old release or decide to roll back.
+
+### Recreate the candidate backend, migrate, start worker and Beat
+
+1. Recheck the checkpoint and the effective schema settings:
+
+   ```bash
+   [ -s "$CHECKPOINT" ] || { echo "checkpoint missing" >&2; exit 1; }
+   printf '%s  %s\n' "$CHECKPOINT_SHA256" "$CHECKPOINT" | sha256sum -c -
+   docker compose "${COMPOSE[@]}" config --format json \
+       | jq -e '.services.backend.environment.AUTO_CREATE_TABLES == "false"' > /dev/null
+   ```
+
+2. Recreate only the candidate backend from its pinned local image. Do not pull,
+   build, start dependencies or recreate data services:
+
+   ```bash
+   docker compose "${COMPOSE[@]}" up -d --wait --wait-timeout 180 --no-deps \
+       --no-build --pull never --force-recreate backend
+   ```
+
+   Confirm the running container uses the candidate image, maintenance is still
+   persisted, and schema creation is off:
+
+   ```bash
+   docker inspect nukelab-backend --format \
+       '{{range .Config.Env}}{{println .}}{{end}}' | grep -qx 'AUTO_CREATE_TABLES=false'
+   maintenance=$(docker compose "${COMPOSE[@]}" exec -T postgres sh -c \
+       'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT value FROM system_settings WHERE key = \$\$maintenance_mode\$\$"')
+   [ "$maintenance" = "true" ] || {
+       echo "maintenance is not persisted for the candidate: ${maintenance:-unavailable}" >&2
+       exit 1
+   }
+   ```
+
+3. Run the shipped migration with the earlier checkpoint as its prerequisite:
+
+   ```bash
+   COMPOSE="$NUKELAB_COMPOSE_BASE" ./nukelabctl db-migrate --no-backup
+   ```
+
+   `db-migrate --no-backup` never takes its own dump. It is allowed only after
+   the verified checkpoint above. If the command fails, or if you cannot prove
+   the checkpoint exists and verifies, stop: do not start worker or Beat and do
+   not open ingress.
+
+4. Confirm the schema revision, then start only the candidate worker and Beat:
+
+   ```bash
+   revision=$(docker compose "${COMPOSE[@]}" exec -T postgres sh -c \
+     'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT version_num FROM alembic_version"' \
+     | tr -d '[:space:]')
+   [ "$revision" = "d42cf30ea917" ] || {
+       echo "schema revision is ${revision:-unavailable}, expected d42cf30ea917" >&2
+       exit 1
+   }
+   docker compose "${COMPOSE[@]}" up -d --no-deps --no-build --pull never \
+       --force-recreate celery-worker celery-beat
+   ```
+
+   Confirm the frontend and Traefik are still stopped, backend, worker and Beat
+   share one image ID, and the data services still have their recorded container
+   identities:
+
+   ```bash
+   running=$(docker compose "${COMPOSE[@]}" ps --status running --services)
+   for service in frontend traefik; do
+       if grep -qx "$service" <<< "$running"; then
+           echo "ingress/frontend must stay stopped: $service is running" >&2
+           exit 1
+       fi
+   done
+   backend_image=$(docker inspect -f '{{.Image}}' nukelab-backend)
+   for container in nukelab-celery-worker nukelab-celery-beat; do
+       [ "$(docker inspect -f '{{.Image}}' "$container")" = "$backend_image" ] || {
+           echo "image mismatch: $container" >&2
+           exit 1
+       }
+   done
+   docker compose "${COMPOSE[@]}" ps -a -q postgres redis \
+       | xargs -r docker inspect --format '  name={{.Name}} id={{.Id}}'
+   ```
+
+   Compare the last output with the `data_containers` section of
+   `$RECORD_DIR/cutover.txt`; the IDs must be identical. If a data service was
+   recreated, stop with ingress closed and investigate before continuing.
+
+### Pass the local readiness gate, then clear maintenance privately
+
+1. Run local post-upgrade verification with the edge and frontend unavailable:
+
+   ```bash
+   DOCTOR_API_PROBE=local COMPOSE="$NUKELAB_COMPOSE_BASE" \
+       ./nukelabctl doctor --post-upgrade --allow-maintenance --expected-version 2.4.1
+   ```
+
+   Required services are PostgreSQL, Redis, backend, worker and Beat (plus
+   PgBouncer when enabled). `--allow-maintenance` accepts the documented local
+   `503 {"status":"maintenance"}` state. Worker readiness uses the current
+   container, not a historical row:
+
+   > A fresh running single-process `worker_heartbeats` row in the supported
+   > journal schema must match the full container ID and `.State.StartedAt` of
+   > the currently running `nukelab-celery-worker` container. A fresh row from
+   > another container, an earlier start of the same container, a missing
+   > identity, or an unregistered current worker fails the gate. Historical
+   > fresh-looking rows are advisory only. The verifier applies the same rule
+   > in local and public modes.
+
+   If this gate fails, stop. Keep ingress closed, keep maintenance enabled, and
+   fix or roll back before going further. If the only failure is that a
+   just-started worker has not registered yet, wait within the verifier's
+   freshness window and rerun the same command; never accept a row that does not
+   match the current container and start time.
+
+2. While ingress is still closed, clear maintenance through the same private
+   setting path used to set it:
+
+   ```bash
+   docker compose "${COMPOSE[@]}" exec -T backend python - <<'PY'
    import asyncio
 
    from app.db.session import AsyncSessionLocal
@@ -261,50 +619,123 @@ When neither variable is pinned, deploys keep the source-build behavior.
 
    asyncio.run(main())
    PY
+   ```
 
-   timeout 180 docker compose --env-file .env up -d --no-deps --force-recreate backend
+   Each uvicorn worker has its own in-memory settings, so force-recreate only the
+   backend and require an internal HTTP 200 `healthy` response within a bounded
+   deadline:
 
-   for attempt in $(seq 1 60); do
-       if docker compose --env-file .env exec -T backend python -c \
+   ```bash
+   timeout 180 docker compose "${COMPOSE[@]}" up -d --no-deps --no-build \
+       --pull never --force-recreate backend
+   deadline=$(( $(date +%s) + 180 ))
+   while :; do
+       if timeout 10 docker compose "${COMPOSE[@]}" exec -T backend python -c \
            'import json, sys, urllib.request; r = urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=3); sys.exit(0 if r.status == 200 and json.load(r).get("status") == "healthy" else 1)' \
            > /dev/null 2>&1; then
            break
        fi
-       [ "$attempt" -eq 60 ] && {
-           echo "backend did not report healthy within 120s" >&2
+       [ "$(date +%s)" -lt "$deadline" ] || {
+           echo "backend did not report healthy within 180s" >&2
            exit 1
        }
        sleep 2
    done
    ```
 
-   Include any enabled Compose overlays in every command. Do not clear
-   maintenance only through the admin UI or `PUT /api/system/config`: those
-   update the worker that handled the request, while the other uvicorn workers
-   keep returning 503 until the backend is recreated.
+   Do not clear maintenance only through the admin UI or
+   `PUT /api/system/config`: those update the worker that handled the request
+   while the other uvicorn workers keep returning 503 until they are recreated.
 
-   Then open ingress and rerun the public verifier:
+3. Re-run local verification without `--allow-maintenance`, so lingering
+   maintenance fails the gate:
 
    ```bash
-   ./nukelabctl doctor --post-upgrade --expected-version <new-version>
+   DOCTOR_API_PROBE=local COMPOSE="$NUKELAB_COMPOSE_BASE" \
+       ./nukelabctl doctor --post-upgrade --expected-version 2.4.1
    ```
 
-   The output reports the expected and observed release version and schema
-   revision. Exit status `0` means every required check passed; `1` means at
-   least one failed. Warnings require review but do not fail. Fix failures before
-   resuming normal traffic. In particular, unresolved `uncertain` /
-   `recovery_required` rows must be reconciled first. A deployment without batch
-   jobs reports its batch tables as not installed, not as a failure. Transient
-   first-connection resets are retried; `DOCTOR_POST_UPGRADE_TIMEOUT_SECONDS`
-   (default `300`) bounds the whole run.
+   Ingress and the frontend stay stopped until this passes. If it fails, stop
+   with ingress closed and choose rollback.
 
-7. Review the admin setup checklist before resuming normal traffic.
+### Start the frontend and Traefik, then verify publicly
 
-If the deployment previously used a worker-only Compose overlay to supply
-`SESSION_SECRET`, keep that overlay until this release is deployed and
-verified. Release Compose now passes `SESSION_SECRET` to both `celery-worker`
-and `celery-beat`; remove the overlay only after the worker heartbeat and Beat
-presence checks pass.
+Only continue when both local verification commands in the previous section
+exited `0` with ingress closed. Then:
+
+1. Start the frontend explicitly from its pinned local image and wait for its own
+   health check:
+
+   ```bash
+   docker compose "${COMPOSE[@]}" up -d --no-deps --no-build --pull never \
+       --force-recreate frontend
+   deadline=$(( $(date +%s) + 120 ))
+   while :; do
+       status=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' nukelab-frontend)
+       [ "$status" = "healthy" ] && break
+       [ "$(date +%s)" -lt "$deadline" ] || {
+           echo "frontend is not healthy: ${status:-unavailable}" >&2
+           exit 1
+       }
+       sleep 2
+   done
+   ```
+
+   The frontend must still satisfy the release-evidence rule from the preflight.
+   A running container alone is not release proof; if preflight was bypassed or
+   the image was retagged, stop here with ingress still closed.
+
+2. Start Traefik from the effective local configuration:
+
+   ```bash
+   docker compose "${COMPOSE[@]}" up -d --no-deps --no-build --pull never \
+       --force-recreate traefik
+   ```
+
+3. Verify the public path against the requested release:
+
+   ```bash
+   COMPOSE="$NUKELAB_COMPOSE_BASE" \
+       ./nukelabctl doctor --post-upgrade --expected-version 2.4.1
+   ```
+
+   Public mode requires Traefik and the frontend, checks the API version over
+   ingress, keeps the same worker identity rule, and verifies recovery rows and
+   optional batch tables. Exit status `0` means every required check passed; any
+   nonzero exit stops the procedure.
+
+   If the deployment previously used a worker-only Compose overlay to supply
+   `SESSION_SECRET`, keep that overlay until this release is deployed and
+   verified. Release Compose passes `SESSION_SECRET` to backend,
+   `celery-worker` and `celery-beat`; remove the overlay only after the worker
+   heartbeat and Beat presence checks pass. Transient first-connection resets are
+   retried, and `DOCTOR_POST_UPGRADE_TIMEOUT_SECONDS` (default `300`) bounds the
+   whole run. A deployment without batch jobs reports its batch tables as not
+   installed, not as a failure.
+
+**Failure handling.** Before the local gate passes, never start the frontend or
+Traefik. If frontend health, Traefik startup or public verification fails,
+immediately close ingress again:
+
+```bash
+docker compose "${COMPOSE[@]}" stop -t 30 traefik
+```
+
+Keep maintenance enabled (persist it again through the private path if the
+backend is still running and you had already cleared it), and do not reopen
+ingress until the stack passes local verification. Then follow the
+[rollback runbook](#rollback-runbook) with the `$CHECKPOINT`,
+`--stamp d42cf30ea917`, and the previous image IDs recorded in
+`$RECORD_DIR/cutover.txt`. During that rollback, keep Traefik stopped and use the
+targeted start and local-gate sequence from this runbook with the previous
+release; do not run a blanket `restart` before local verification passes.
+
+If the public verifier fails only because of a transient ingress connection,
+retry it within its bounded deadline; do not change the deployment to make it
+pass. Unresolved `uncertain` or `recovery_required` rows remain a hard failure.
+
+On success, append the public verifier result and final backend, frontend,
+worker and Beat image IDs to `$RECORD_DIR/cutover.txt`.
 
 ### Upgrade rehearsal
 
@@ -399,9 +830,12 @@ documented in [BATCH-JOBS.md](../architecture/BATCH-JOBS.md).
 ## Rollback runbook
 
 Rolling back to a previous release is safe only when the database schema is
-compatible with the older image. Because `./nukelabctl db-migrate` takes an
-automatic pre-migration snapshot, you can restore the exact state from before
-the failed upgrade.
+compatible with the older image. When the failed upgrade used
+`./nukelabctl db-migrate`, its automatic pre-migration snapshot is available;
+when it used `--no-backup`, use the verified checkpoint captured earlier in the
+[upgrade runbook](#upgrade-runbook) and keep its checksum with the rollback
+record. Resolve the Compose command and exports from
+[Resolve one Compose command](#resolve-one-compose-command) before starting.
 
 1. Pin the previous release in `.env`:
 
@@ -410,22 +844,33 @@ the failed upgrade.
    ```
 
 2. Pull or rebuild the previous images. `update` does not recreate the running
-   containers:
+   containers. `--skip-port-check` keeps staging usable while the old stack owns
+   the host ports:
 
    ```bash
-   ./nukelabctl update
+   COMPOSE="$NUKELAB_COMPOSE_BASE" ./nukelabctl --skip-port-check update
    ```
 
-3. Stop workers/Beat and place the API in maintenance mode before restoring.
-   Keep Postgres and the backend container running because `restore` uses the
-   backend image for the Alembic stamp.
+3. Keep ingress closed and persist maintenance before restoring, using the
+   private `SettingService.save_maintenance(True, ...)` call shown in the
+   [upgrade runbook](#enter-maintenance-close-ingress-stop-the-old-application-services).
+   Resolve the Compose command from the
+   [upgrade runbook](#resolve-one-compose-command), stop Traefik, and stop
+   workers/Beat. Keep Postgres and the backend container running because
+   `restore` uses the backend image for the Alembic stamp.
+
+   ```bash
+   docker compose "${COMPOSE[@]}" stop -t 30 traefik
+   docker compose "${COMPOSE[@]}" stop -t 30 frontend
+   docker compose "${COMPOSE[@]}" stop -t 60 celery-beat celery-worker
+   ```
 
 4. Restore the pre-migration snapshot and stamp the revision recorded in its
    filename. The snapshot name is
    `pre-migrate-<version>-<previous-revision>-<timestamp>.dump`:
 
    ```bash
-   ./nukelabctl restore --yes --stamp <previous-revision> \
+   COMPOSE="$NUKELAB_COMPOSE_BASE" ./nukelabctl restore --yes --stamp <previous-revision> \
      backups/pre-migrate-<previous-version>-<previous-revision>-<timestamp>.dump
    ```
 
@@ -433,16 +878,18 @@ the failed upgrade.
    old schema with the newer image's head and make the old image fail the
    startup schema guard.
 
-5. Restart the full stack so the API and workers boot from the pinned old image:
+5. Stop the candidate backend, pin or retag the previous images, and start the
+   previous release with ingress still stopped. Use the targeted start and
+   local-gate sequence from the upgrade runbook with the previous image pins or
+   recorded image IDs, keeping Traefik stopped until local verification passes.
+   Do not run a blanket `./nukelabctl restart` before that gate.
+
+6. After the local gate passes, start the frontend and Traefik as in the upgrade
+   runbook, then re-run the public verifier against the rolled-back release:
 
    ```bash
-   ./nukelabctl restart
-   ```
-
-6. Re-run the read-only verifier against the rolled-back release:
-
-   ```bash
-   ./nukelabctl doctor --post-upgrade --expected-version <previous-version>
+   COMPOSE="$NUKELAB_COMPOSE_BASE" \
+     ./nukelabctl doctor --post-upgrade --expected-version <previous-version>
    ```
 
    The observed API version, service image tags and database schema revision
