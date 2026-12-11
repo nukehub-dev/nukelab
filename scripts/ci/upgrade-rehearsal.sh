@@ -883,7 +883,7 @@ _configure_worker_session_compat() {
 
 _require_worker_session_secret() {
     local rendered="$WORK_DIR/rendered-compose.json"
-    if python3 - "$rendered" << 'PY'
+    if python3 -c '
 import json
 import sys
 
@@ -893,8 +893,7 @@ for name in ("celery-worker", "celery-beat"):
     value = env.get("SESSION_SECRET") if isinstance(env, dict) else None
     if not value:
         raise SystemExit(1)
-PY
-    then
+' "$rendered"; then
         printf '[PASS] worker and Beat receive SESSION_SECRET\n'
     elif [ "$REHEARSAL_WORKER_SESSION_COMPAT" = "false" ]; then
         warn "Worker and Beat intentionally do not receive SESSION_SECRET"
