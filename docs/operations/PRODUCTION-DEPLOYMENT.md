@@ -192,10 +192,10 @@ set -euo pipefail
 export CONTAINER_ENGINE=docker
 export COMPOSE_PROJECT_NAME=nukelab
 export NUKELAB_COMPOSE_BASE="docker compose --env-file .env --project-name nukelab"
-COMPOSE=( $NUKELAB_COMPOSE_BASE )
+COMPOSE=(--env-file .env --project-name nukelab)
 source .nukelab-state.sh
 COMPOSE+=("${NUKELAB_COMPOSE_ARGS[@]}")
-printf '%q ' "${COMPOSE[@]}"; echo
+printf 'docker compose '; printf '%q ' "${COMPOSE[@]}"; echo
 ```
 
 The final line prints the manual command, for example
@@ -207,7 +207,7 @@ the manual command. The blocks assume this dedicated shell with
 at the last start, for example:
 
 ```bash
-COMPOSE=(docker compose --env-file .env --project-name nukelab \
+COMPOSE=(--env-file .env --project-name nukelab \
   -f compose.yml -f compose.pgbouncer.yml -f site/production.yml)
 ```
 
