@@ -27,18 +27,20 @@ ${BOLD}Options:${RESET}
   --help, -h                 Show this help
 
 ${BOLD}Post-upgrade mode checks:${RESET}
-required service containers, public API health and release version, running
-service image identity, database schema head compatibility, Celery worker
-heartbeat and Beat presence, unresolved recovery rows, and optional batch-job
-tables. It never migrates, writes, restarts, pulls, or prints credentials.
+required service containers, API health and release version, running service
+image identity, database schema head compatibility, current Celery worker
+incarnation heartbeat and Beat presence, unresolved recovery rows, and optional
+batch-job tables. It never migrates, writes, restarts, pulls, or prints
+credentials.
 
 ${BOLD}Pre-upgrade mode checks:${RESET}
 engine and Compose reachability, effective Compose rendering, requested-release
-image identity (pin, backend APP_VERSION, frontend pin/digest), rendered
-production settings, current schema compatibility with the candidate backend
-image, maintenance state, the active/recovery drain guard, and the effective
-proxy configuration from the rendered mounts. It never writes, migrates,
-restarts, pulls, or changes the running stack, and never prints secret values.
+image identity (pin, backend APP_VERSION, frontend expected-version label/tag),
+rendered production settings, current schema compatibility with the candidate
+backend image, maintenance state, the active/recovery drain guard, and the
+effective proxy configuration from the rendered mounts. It never writes,
+migrates, restarts, pulls, or changes the running stack, and never prints
+secret values.
 
 Exit status is 0 when all required checks pass and 1 when any required check
 fails. Warnings require review but do not fail the run.

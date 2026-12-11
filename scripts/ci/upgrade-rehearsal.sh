@@ -52,6 +52,9 @@
 #   REHEARSAL_INJECT_STOP_FAILURE=true  Test-only ingress-stop failure
 #   REHEARSAL_INJECT_CHECKPOINT_FAILURE=true
 #                                        Test-only checkpoint failure
+#   REHEARSAL_INJECT_HISTORICAL_HEARTBEAT=true
+#                                        Seed a fresh historical worker row
+#                                        and prove it fails readiness
 #   REHEARSAL_DB_MIGRATE_TIMEOUT_SECONDS Default: 600
 #   REHEARSAL_REQUIRE_INJECTION_PASS     Default: true
 #   REHEARSAL_REQUIRE_SHARED_OVERRIDES   Default: false
@@ -90,6 +93,7 @@ REHEARSAL_CTL_MODE="${REHEARSAL_CTL_MODE:-auto}"
 REHEARSAL_FORCE_DB_MIGRATE_FAILURE="${REHEARSAL_FORCE_DB_MIGRATE_FAILURE:-false}"
 REHEARSAL_INJECT_STOP_FAILURE="${REHEARSAL_INJECT_STOP_FAILURE:-false}"
 REHEARSAL_INJECT_CHECKPOINT_FAILURE="${REHEARSAL_INJECT_CHECKPOINT_FAILURE:-false}"
+REHEARSAL_INJECT_HISTORICAL_HEARTBEAT="${REHEARSAL_INJECT_HISTORICAL_HEARTBEAT:-false}"
 REHEARSAL_DB_MIGRATE_TIMEOUT_SECONDS="${REHEARSAL_DB_MIGRATE_TIMEOUT_SECONDS:-600}"
 REHEARSAL_REQUIRE_INJECTION_PASS="${REHEARSAL_REQUIRE_INJECTION_PASS:-true}"
 REHEARSAL_REQUIRE_SHARED_OVERRIDES="${REHEARSAL_REQUIRE_SHARED_OVERRIDES:-false}"
@@ -194,6 +198,7 @@ Controls:
   REHEARSAL_FORCE_DB_MIGRATE_FAILURE   Test-only strict-migration failure path
   REHEARSAL_INJECT_STOP_FAILURE        Test-only ingress-stop failure
   REHEARSAL_INJECT_CHECKPOINT_FAILURE  Test-only checkpoint failure
+  REHEARSAL_INJECT_HISTORICAL_HEARTBEAT Test-only historical heartbeat
   REHEARSAL_DB_MIGRATE_TIMEOUT_SECONDS Default: 600
   REHEARSAL_REQUIRE_INJECTION_PASS     Default: true
   REHEARSAL_REQUIRE_SHARED_OVERRIDES   Default: false
@@ -420,6 +425,7 @@ _init_summary() {
     _summary_set REHEARSAL_FORCE_DB_MIGRATE_FAILURE "$REHEARSAL_FORCE_DB_MIGRATE_FAILURE"
     _summary_set REHEARSAL_INJECT_STOP_FAILURE "$REHEARSAL_INJECT_STOP_FAILURE"
     _summary_set REHEARSAL_INJECT_CHECKPOINT_FAILURE "$REHEARSAL_INJECT_CHECKPOINT_FAILURE"
+    _summary_set REHEARSAL_INJECT_HISTORICAL_HEARTBEAT "$REHEARSAL_INJECT_HISTORICAL_HEARTBEAT"
     _summary_set REHEARSAL_COMMIT "$(_git_value rev-parse HEAD)"
     _summary_set REHEARSAL_COMMIT_SHORT "$(_git_value rev-parse --short HEAD)"
     _summary_set REHEARSAL_COMPOSE_EXECUTABLE "${COMPOSE_CMD:-${COMPOSE:-}}"
@@ -1288,13 +1294,27 @@ _live_work_rows() {
     printf '%s\n' "$total"
 }
 
+_current_worker_identity() {
+    local name="${PROJECT}-celery-worker"
+    local line image_id started_at running
+    line="$("$ENGINE" inspect "$name" \
+        --format '{{.Id}}|{{.State.StartedAt}}|{{.State.Running}}' 2> /dev/null)" || return 1
+    IFS='|' read -r image_id started_at running <<< "$line"
+    [ "$running" = "true" ] || return 1
+    [[ "$image_id" =~ ^[0-9a-f]{64}$ ]] || return 1
+    [[ "$started_at" =~ ^[0-9A-Za-z.+:-]+$ ]] || return 1
+    printf '%s|%s\n' "$image_id" "$started_at"
+}
+
 _worker_heartbeat_fresh() {
     if ! _table_exists worker_heartbeats; then
         return 2
     fi
     local stale="${WORKER_HEARTBEAT_STALE_SECONDS:-20}"
-    local count
-    count="$(_psql_scalar "SELECT count(*) FROM worker_heartbeats WHERE state = 'running' AND single_process_container AND heartbeat_at >= (now() AT TIME ZONE 'UTC') - interval '${stale} seconds'" || echo 0)"
+    local identity image_id started_at count
+    identity="$(_current_worker_identity)" || return 1
+    IFS='|' read -r image_id started_at <<< "$identity"
+    count="$(_psql_scalar "SELECT count(*) FROM worker_heartbeats WHERE state = 'running' AND single_process_container AND container_id = '${image_id}' AND container_started_at = '${started_at}' AND heartbeat_at >= (now() AT TIME ZONE 'UTC') - interval '${stale} seconds'" || echo 0)"
     [ "${count:-0}" -gt 0 ]
 }
 
@@ -1764,6 +1784,102 @@ _assert_ingress_stopped() {
     done
 }
 
+_cold_start_historical_heartbeat() {
+    local log="$1"
+    local fake_worker="${PROJECT}-celery-worker"
+    local historical_id before_log after_log before_rc=0 after_rc=0
+
+    if ! _compose up -d --no-build --pull never backend celery-beat >> "$log" 2>&1; then
+        printf '[FAIL] backend/Beat did not start for the historical-heartbeat probe\n' >> "$log"
+        return 1
+    fi
+    _wait_running 300 "${PROJECT}-backend" "${PROJECT}-celery-beat" || return 1
+    _wait_container_healthy 300 "${PROJECT}-backend" || return 1
+    _wait_backend_maintenance 60 || return 1
+
+    "$ENGINE" rm -f "$fake_worker" > /dev/null 2>&1 || true
+    if ! "$ENGINE" run -d --name "$fake_worker" --network "${PROJECT}-network" \
+        --label "com.docker.compose.project=${PROJECT}" \
+        --label "com.docker.compose.service=celery-worker" \
+        "$PINNED_CANDIDATE_BACKEND" sleep 300 >> "$log" 2>&1; then
+        printf '[FAIL] could not create the unregistered current-worker fixture\n' >> "$log"
+        return 1
+    fi
+
+    historical_id="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+    if ! _psql_scalar "INSERT INTO worker_heartbeats
+        (executor_id, hostname, container_id, container_started_at, pid,
+         process_start_time, single_process_container, schema_version, state,
+         heartbeat_at, created_at, updated_at)
+        VALUES
+        (gen_random_uuid(), 'historical-worker', '${historical_id}',
+         '2020-01-01T00:00:00Z', 9999, '1', true, 'nukelab-journal/v1',
+         'running', (now() AT TIME ZONE 'UTC'), (now() AT TIME ZONE 'UTC'),
+         (now() AT TIME ZONE 'UTC'))" > /dev/null; then
+        "$ENGINE" rm -f "$fake_worker" > /dev/null 2>&1 || true
+        printf '[FAIL] could not seed the historical worker heartbeat\n' >> "$log"
+        return 1
+    fi
+    _summary_set REHEARSAL_HISTORICAL_HEARTBEAT_PHASE seeded
+
+    before_log="$EVIDENCE_DIR/doctor-historical-heartbeat-before.log"
+    if _ctl_enabled; then
+        if _run_ctl_bounded_local "$REHEARSAL_PUBLIC_TIMEOUT_SECONDS" \
+            doctor --post-upgrade --allow-maintenance \
+            --expected-version "$REHEARSAL_CANDIDATE_VERSION" > "$before_log" 2>&1; then
+            before_rc=0
+        else
+            before_rc=$?
+        fi
+    else
+        before_rc=1
+    fi
+    _summary_set REHEARSAL_DOCTOR_BEFORE_REGISTRATION_RC "$before_rc"
+    "$ENGINE" rm -f "$fake_worker" > /dev/null 2>&1 || true
+
+    if [ "$before_rc" -eq 0 ]; then
+        _record_check historical_heartbeat_rejected fail
+        printf '[FAIL] readiness accepted a fresh historical heartbeat without the current worker\n' >> "$log"
+        return 1
+    fi
+    _record_check historical_heartbeat_rejected pass
+    _summary_set REHEARSAL_HISTORICAL_HEARTBEAT_PHASE rejected
+    ok "Historical heartbeat did not satisfy readiness before the current worker registered"
+
+    if ! _compose up -d --no-build --pull never celery-worker celery-beat >> "$log" 2>&1; then
+        printf '[FAIL] candidate worker/Beat did not start after the historical probe\n' >> "$log"
+        return 1
+    fi
+    _wait_running 300 "${PROJECT}-celery-worker" "${PROJECT}-celery-beat" || return 1
+    if ! _wait_worker_heartbeat "$REHEARSAL_WORKER_TIMEOUT_SECONDS"; then
+        printf '[FAIL] current worker did not register its identity heartbeat\n' >> "$log"
+        return 1
+    fi
+
+    after_log="$EVIDENCE_DIR/doctor-historical-heartbeat-after.log"
+    if _ctl_enabled; then
+        if _run_ctl_bounded_local "$REHEARSAL_PUBLIC_TIMEOUT_SECONDS" \
+            doctor --post-upgrade --allow-maintenance \
+            --expected-version "$REHEARSAL_CANDIDATE_VERSION" > "$after_log" 2>&1; then
+            after_rc=0
+        else
+            after_rc=$?
+        fi
+    else
+        after_rc=1
+    fi
+    _summary_set REHEARSAL_DOCTOR_AFTER_REGISTRATION_RC "$after_rc"
+    if [ "$after_rc" -ne 0 ]; then
+        _record_check historical_heartbeat_registered fail
+        printf '[FAIL] readiness did not pass after the current worker registered\n' >> "$log"
+        return 1
+    fi
+    _record_check historical_heartbeat_registered pass
+    _record_check maintenance_celery_start pass
+    _summary_set REHEARSAL_HISTORICAL_HEARTBEAT_PHASE registered
+    ok "Current worker registered and readiness passed"
+}
+
 _cold_start_maintenance() {
     local log="$EVIDENCE_DIR/maintenance-cold-start.log"
     : > "$log"
@@ -1779,17 +1895,23 @@ _cold_start_maintenance() {
         return 1
     fi
     _assert_ingress_stopped
-    if ! _compose up -d --no-build --pull never backend celery-worker celery-beat >> "$log" 2>&1; then
-        printf '[FAIL] candidate services did not start from stopped containers\n' >> "$log"
-        return 1
+    if _is_true "${REHEARSAL_INJECT_HISTORICAL_HEARTBEAT:-false}"; then
+        if ! _cold_start_historical_heartbeat "$log"; then
+            return 1
+        fi
+    else
+        if ! _compose up -d --no-build --pull never backend celery-worker celery-beat >> "$log" 2>&1; then
+            printf '[FAIL] candidate services did not start from stopped containers\n' >> "$log"
+            return 1
+        fi
+        if ! _wait_running 300 \
+            "${PROJECT}-backend" "${PROJECT}-celery-worker" "${PROJECT}-celery-beat"; then
+            printf '[FAIL] candidate backend/worker/Beat containers are not running\n' >> "$log"
+            return 1
+        fi
+        _record_check maintenance_celery_start pass
+        ok "Candidate backend, worker and Beat started with ingress closed"
     fi
-    if ! _wait_running 300 \
-        "${PROJECT}-backend" "${PROJECT}-celery-worker" "${PROJECT}-celery-beat"; then
-        printf '[FAIL] candidate backend/worker/Beat containers are not running\n' >> "$log"
-        return 1
-    fi
-    _record_check maintenance_celery_start pass
-    ok "Candidate backend, worker and Beat started with ingress closed"
 
     if _wait_container_healthy 300 "${PROJECT}-backend"; then
         printf '[PASS] backend Docker healthcheck passed in maintenance\n' >> "$log"
@@ -3180,6 +3302,9 @@ _verify_summary_files() {
             )
             if [ "$strict_value" = "true" ]; then
                 required_checks+=(pre_upgrade maintenance_local_doctor)
+                if [ "$(_summary_get REHEARSAL_INJECT_HISTORICAL_HEARTBEAT || true)" = "true" ]; then
+                    required_checks+=(historical_heartbeat_rejected historical_heartbeat_registered)
+                fi
                 local shipped db_mode doctor_forward_mode doctor_fallback_mode
                 shipped="$(_summary_get REHEARSAL_SHIPPED_PATH || true)"
                 if [ "$shipped" = "available" ]; then

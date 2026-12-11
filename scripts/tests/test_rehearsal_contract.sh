@@ -73,7 +73,7 @@ pass "python fixture syntax"
 for subcommand in prepare forward fallback verify cleanup all; do
     assert_contains "$TMP_ROOT/help.txt" "$subcommand" "help lists ${subcommand}"
 done
-for input in REHEARSAL_PROJECT REHEARSAL_INJECT REHEARSAL_EXPECTED_HEAD REHEARSAL_STRICT REHEARSAL_FORCE_DB_MIGRATE_FAILURE COMPOSE; do
+for input in REHEARSAL_PROJECT REHEARSAL_INJECT REHEARSAL_EXPECTED_HEAD REHEARSAL_STRICT REHEARSAL_FORCE_DB_MIGRATE_FAILURE REHEARSAL_INJECT_STOP_FAILURE REHEARSAL_INJECT_CHECKPOINT_FAILURE REHEARSAL_INJECT_HISTORICAL_HEARTBEAT COMPOSE; do
     assert_contains "$TMP_ROOT/help.txt" "$input" "help documents ${input}"
 done
 run_expect_failure "unknown subcommand" "$REHEARSAL" nonsense

@@ -104,11 +104,15 @@ remain owned by `.github/workflows/` and their respective domains.
   executable/version. Strict mode is the default: the shipped
   `doctor --pre-upgrade`, `db-migrate` and `doctor --post-upgrade` paths are
   mandatory, and a skip, fallback or failure fails the run. The busy fixture
-  must fail preflight before drain; the candidate starts cold with persisted
-  maintenance and ingress closed, the local verifier must pass with
-  `--allow-maintenance`, maintenance is cleared through the private
-  `SettingService` path plus a bounded backend restart, and public verification
-  must then pass. `REHEARSAL_STRICT=false` is diagnostic only. It writes
+  must fail preflight before drain; ingress is stopped first and every stop is
+  verified before writers; the checkpoint is custom-format and verified with
+  `pg_restore --list`; test-only stop/checkpoint injections fail before a
+  candidate writer; the candidate starts cold with persisted maintenance and
+  ingress closed, the local verifier must pass with `--allow-maintenance`,
+  maintenance is cleared through the private `SettingService` path plus a
+  bounded backend restart, and public verification must then pass.
+  Targeted `up` uses `--no-build --pull never` and `--force-recreate` where
+  required. `REHEARSAL_STRICT=false` is diagnostic only. It writes
   `summary.env`, `summary.json`, logs and checkpoint hashes to the private work
   directory; `cleanup` removes only rehearsal resources and preserves
   evidence. It never pulls candidate images or touches production mounts,
