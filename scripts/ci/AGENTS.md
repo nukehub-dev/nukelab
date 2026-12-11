@@ -105,14 +105,15 @@ remain owned by `.github/workflows/` and their respective domains.
   `doctor --pre-upgrade`, `db-migrate` and `doctor --post-upgrade` paths are
   mandatory, and a skip, fallback or failure fails the run. The busy fixture
   must fail preflight before drain; ingress is stopped first and every stop is
-  verified before writers; the checkpoint is custom-format and verified with
-  `pg_restore --list`; test-only stop/checkpoint injections fail before a
+  verified before writers; the checkpoint uses the shipped plain-SQL dump path and is verified by
+  loading it into a scratch database; test-only stop/checkpoint injections fail before a
   candidate writer; the candidate starts cold with persisted maintenance and
   ingress closed, the local verifier must pass with `--allow-maintenance`,
   maintenance is cleared through the private `SettingService` path plus a
   bounded backend restart, and public verification must then pass. The
   historical-heartbeat injection proves a fresh old row cannot satisfy
-  readiness until the current worker registers. Candidate images carry
+  readiness until the current worker registers. The frontend is started and
+  health-checked before Traefik opens. Candidate images carry
   `org.opencontainers.image.version` so the frontend release evidence is real.
   Targeted `up` uses `--no-build --pull never` and `--force-recreate` where
   required. `REHEARSAL_STRICT=false` is diagnostic only. It writes
