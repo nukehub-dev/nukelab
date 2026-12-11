@@ -6,6 +6,26 @@
 CHECK_ENV_ALL=false
 CHECK_ENV_CHANGED=false
 
+# Keys that operators may set even though they stay commented out in
+# .env.example. They are deployment controls, not template defaults.
+CHECK_ENV_SUPPORTED_OPTIONAL_KEYS=(
+    COMPOSE_OVERLAYS
+    NUKELAB_IMAGE_TAG
+    NUKELAB_VERSION
+    XFS_QUOTA_DEVICE_PATH
+)
+
+_check_env_is_supported_optional_key() {
+    local key="$1"
+    local optional_key
+    for optional_key in "${CHECK_ENV_SUPPORTED_OPTIONAL_KEYS[@]}"; do
+        if [ "$key" = "$optional_key" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 cmd_check_env() {
     local target_files=()
 
@@ -45,7 +65,8 @@ cmd_check_env() {
         done
 
         for key in "${!target_values[@]}"; do
-            if ! _assoc_has_key example_values "$key"; then
+            if ! _assoc_has_key example_values "$key" \
+                && ! _check_env_is_supported_optional_key "$key"; then
                 stale+=("$key")
             fi
         done
@@ -113,7 +134,12 @@ ${BOLD}Usage:${RESET} ./nukelabctl check-env [options]
 
 Compare .env / .env.development against the canonical .env.example template.
 Reports missing keys, stale keys, and (with --changed) keys whose values differ
-from the example defaults.
+from the example defaults. Only key names are printed; values are never shown,
+including with --changed.
+
+Supported optional keys may be set locally even though they are commented out
+in .env.example: COMPOSE_OVERLAYS, NUKELAB_IMAGE_TAG, NUKELAB_VERSION,
+XFS_QUOTA_DEVICE_PATH.
 
 ${BOLD}Options:${RESET}
   --all          Check both .env and .env.development if they exist

@@ -14,6 +14,87 @@ section.
 
 ## [Unreleased]
 
+### Added
+
+- Read-only `./nukelabctl doctor --pre-upgrade` verifies the requested release
+  image identity (tags or verified digests, baked backend version, consistent
+  backend/worker/Beat and frontend artifacts), rendered production settings,
+  schema compatibility, maintenance state, the effective proxy configuration,
+  and the full live-work/recovery drain guard before downtime.
+- An isolated forward/fallback upgrade rehearsal and an opt-in `Upgrade
+  Rehearsal` workflow exercise the strict shipped operator path with the
+  production Compose CLI version and upload image, revision, checkpoint and
+  timing evidence.
+- A hermetic shell regression suite under `scripts/tests/` runs in `selftest`
+  and the `Test Scripts` CI gate; shell linting is also a required CI job.
+
+### Changed
+
+- `./nukelabctl doctor --post-upgrade` retries transient ingress connection
+  failures, bounds the whole run with a deadline, detaches stdin from every
+  probe, verifies digest-pinned image identity, and can probe the backend
+  container locally when ingress is closed. Local mode verifies only the data
+  and application services (no Traefik, frontend or frontend image identity)
+  and reads the release version from the running backend process.
+  `--allow-maintenance` applies to the local probe only; public verification
+  requires a healthy `200` through ingress. Worker readiness requires a fresh
+  heartbeat whose container ID and exact start time match the currently running
+  Celery worker; historical rows never satisfy it.
+- `./nukelabctl doctor --pre-upgrade` binds frontend identity to the requested
+  release through the OCI `org.opencontainers.image.version` label. For
+  unlabeled images, the local expected-version tag must resolve to the same
+  image.
+- `./nukelabctl update` verifies pinned candidate images and effective Compose
+  rendering before reporting success. `db-migrate` keeps its snapshot contract
+  and detaches stdin for non-interactive probes.
+- The upgrade runbook keeps ingress closed through a verified checkpoint and
+  the local readiness gate, then clears maintenance through the private backend
+  path and re-verifies locally before starting the frontend and proxy. It
+  closes ingress after a public verification failure and rolls back the images
+  on a compatible live schema, preserving writes since the checkpoint. This
+  release shares Alembic revision `d42cf30ea917` with v2.4.0.
+- The upgrade rehearsal runs in strict mode by default and requires the shipped
+  preflight, migration and post-upgrade verifier; skips and direct-migration
+  fallbacks fail the release rehearsal. It stops and verifies ingress and
+  writers before the checkpoint, uses the shipped plain-SQL checkpoint verified by loading it into a
+  scratch database, uses `--pull never` for targeted startup, exercises busy and
+  drained preflight, cold maintenance, historical-heartbeat rejection, private
+  clear and public recovery, and records lifecycle state at each gate.
+- Application image publication in CI now depends on the shell lint and script
+  test jobs; a failing or cancelled shell gate leaves image pushes unreachable.
+  Published and rehearsal app images carry the OCI version label.
+
+### Fixed
+
+- The backend Docker healthcheck accepts HTTP 200 `healthy` and the expected
+  HTTP 503 `maintenance` response, so Celery worker and Beat can cold-start
+  while persisted maintenance is enabled. Shutdown, transport failures,
+  malformed bodies and unrelated 503s remain unhealthy.
+- The upgrade runbook clears persisted maintenance through a tested private
+  backend command plus a backend recreate, because each uvicorn worker caches
+  the flag and the admin UI/API only updates the worker that handled the
+  request.
+- A stale frontend tag or digest fails preflight. A conflicting OCI version
+  label fails even when an expected-version local tag points to that image.
+- A fresh historical Celery heartbeat row no longer satisfies readiness; the
+  verifier requires the current worker container ID and exact start time and
+  rejects a worker that changes during verification.
+- Ingress-stop and checkpoint failures now abort the rehearsal before any
+  candidate writer starts; stop errors are no longer ignored.
+- The interrupted-readiness rehearsal requires a terminated waiter and a
+  successful retry against live ingress.
+- Production Compose now passes `SESSION_SECRET` to `celery-worker` and
+  `celery-beat`, and gives Beat the same `APP_ENV`, `DEV_MODE`, and
+  `JWT_SECRET` semantics as the worker, so production settings validation no
+  longer requires a worker-only overlay.
+- `check-env` accepts the supported optional keys that `.env.example`
+  comments out (`COMPOSE_OVERLAYS`, `NUKELAB_IMAGE_TAG`, `NUKELAB_VERSION`,
+  `XFS_QUOTA_DEVICE_PATH`) while still reporting missing, unknown and retired
+  keys; messages list key names only.
+- `nukelabctl` resolves a usable home directory when `HOME` is unset, so
+  detached operator and service-managed launchers do not abort before running
+  the verifier.
+
 ## [2.4.0] - 2026-12-01
 
 ### Added

@@ -133,7 +133,7 @@ _manage_sh_complete() {
 		COMPREPLY=($(compgen -W "--all --changed ${global_flags[*]}" -- "$cur"))
 		;;
 	doctor)
-		COMPREPLY=($(compgen -W "--post-upgrade --expected-version ${global_flags[*]}" -- "$cur"))
+		COMPREPLY=($(compgen -W "--post-upgrade --pre-upgrade --allow-maintenance --expected-version ${global_flags[*]}" -- "$cur"))
 		;;
 	sync-env)
 		# First positional is the env file; after that only flags.

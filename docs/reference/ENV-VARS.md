@@ -28,6 +28,11 @@ Both `.env` and `.env.development` are gitignored. `.env.example` is the only en
 | `NUKELAB_IMAGE_TAG` | Exact registry image tag to deploy (`ghcr.io/nukehub-dev/nukelab-backend` / `-frontend`); defaults to the pinned `NUKELAB_VERSION` in pull mode, or `latest` in source-build mode |
 | `NUKELAB_PULL_DEPLOY` | Set automatically by `nukelabctl`: `true` when `NUKELAB_VERSION` or `NUKELAB_IMAGE_TAG` is pinned, otherwise `false` |
 
+`check-env` accepts `NUKELAB_VERSION`, `NUKELAB_IMAGE_TAG`, `COMPOSE_OVERLAYS`,
+and `XFS_QUOTA_DEVICE_PATH` as supported optional keys even though
+`.env.example` comments them out. It reports key names only and never prints
+values.
+
 ### Security
 
 | Variable | Description |
@@ -140,6 +145,7 @@ local-only.
 | `COMPOSE_OVERLAYS` | Space-separated extra compose files |
 | `VOLUME_STORAGE_PATH` | Host path for volume file operations |
 | `XFS_QUOTA_ENABLED` | Enable kernel-enforced XFS project quotas |
+| `XFS_QUOTA_DEVICE_PATH` | Read-only host block device for `xfs_quota` when quotas are enabled; commented out in `.env.example` but accepted by `check-env` |
 | `GPU_ENABLED` | Enable NVIDIA GPU passthrough for user servers (see `docs/operations/GPU-SETUP.md`) |
 | `GPU_CDI_DEVICE` | CDI device spec used on Podman when `GPU_DEVICES` is empty (default `nvidia.com/gpu=all`) |
 | `GPU_DEVICES` | Comma-separated CDI device pool for exclusive GPU assignment (e.g. `nvidia.com/gpu=0,nvidia.com/gpu=1`); empty = shared mode |

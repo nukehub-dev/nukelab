@@ -356,26 +356,12 @@ fencing behavior.
 migration chain must have exactly one Alembic head; branched or mixed heads are
 unsupported.
 
+Use the release-specific migration procedure and the deployment gates in the
+[production upgrade runbook](PRODUCTION-DEPLOYMENT.md#upgrade-runbook).
 Drain external traffic and stop the old API, Celery worker and Beat before
-running the migration. Mixed old/new runtime writers are unsupported: an old
-worker does not honor the new heartbeat, claim, mount-guard or cancellation
-contract. Do not start launch, backup or restore work against the old schema.
-
-```bash
-# Pin the target release first (or set NUKELAB_IMAGE_TAG)
-# NUKELAB_VERSION=2.3.0
-
-./nukelabctl stop
-./nukelabctl update
-./nukelabctl start backend
-./nukelabctl db-migrate
-./nukelabctl restart
-```
-
-`./nukelabctl stop` stops the platform stack; user server containers keep running
-unless you also pass `--include-servers`. Run `db-migrate` immediately after the
-backend starts: the recovery scanner refuses an incompatible journal schema, and
-a background task that cannot run leaves its durable row for the next tick.
+running the migration. An old worker does not honor the new heartbeat, claim,
+mount-guard or cancellation contract. Keep launch, backup and restore work
+drained until the candidate schema and application services pass verification.
 
 `./nukelabctl db-migrate` automatically writes
 `backups/pre-migrate-<version>-<current-revision>-<timestamp>.dump` before
@@ -391,9 +377,6 @@ does not log a transient `Worker journal schema is incompatible` critical. If
 the backend never becomes healthy, worker and Beat do not start at all; diagnose
 the backend or database startup instead of restarting the workers.
 
-This gate covers backend startup only. In the upgrade procedure above,
-`db-migrate` runs after the stack is started, so the worker can still see the
-pre-migration schema until that migration finishes and the stack is restarted.
 A worker that reports `Worker journal schema is incompatible` after the backend
 is healthy is reading a schema that does not match its image: check that
 `alembic heads` shows one current head and that the deployed image matches the
@@ -420,32 +403,15 @@ Use the pre-migration snapshot instead of an in-place downgrade.
 
 ### 11.2 Rollback
 
+With a compatible live schema, switch to verified previous images and keep the
+live database. Keep ingress closed until local verification passes. If the
+older release cannot use the live schema, choose a recovery point that accounts
+for writes since the snapshot before authorizing a database restore. Follow the
+[production rollback runbook](PRODUCTION-DEPLOYMENT.md#rollback-runbook).
+
 The startup schema guard (`DB_SCHEMA_GUARD=auto`) refuses an old backend image
-against a newer database in production and warns in other environments;
-`enforce` always refuses and `off` disables the guard. Roll back with a pinned
-image and the matching pre-migration snapshot, not by leaving mixed versions
-running. Stop Celery workers/Beat and drain requests before the restore so no
-writes race the database replacement; maintenance mode can keep user traffic away
-while you do this.
-
-```bash
-# Pin the previous release first
-# NUKELAB_VERSION=<previous-version>
-
-./nukelabctl update
-./nukelabctl restore --stamp <previous-revision> \
-  backups/pre-migrate-<snapshot-version>-<previous-revision>-<timestamp>.dump
-./nukelabctl restart
-```
-
-`restore` drops and recreates the database and asks for confirmation unless
-`--yes` is supplied. The version in the snapshot filename is the version that
-created the snapshot; `--stamp` must use the previous Alembic revision recorded in
-that filename. It needs Postgres and a backend container for the Alembic stamp.
-Keep the current (newer) backend container running through the restore; if the
-stack is stopped, start the newer release first, restore, then restart into the
-pinned image. Never start the previous image against the newer schema and expect
-the guard to repair it.
+against a newer database in production and warns in other environments.
+`enforce` always refuses and `off` disables the guard.
 
 ### 11.3 Investigating uncertain work
 

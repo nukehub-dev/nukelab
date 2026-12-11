@@ -20,10 +20,12 @@ source "$DIR/scripts/lib.sh"
 FRONTEND_PID_FILE="$DIR/.frontend.pid"
 
 # Dev and prod are isolated as separate Compose projects with their own state.
-PROD_PROJECT_NAME="nukelab"
-DEV_PROJECT_NAME="nukelab-dev"
-PROD_STATE_FILE="$DIR/.nukelab-state.sh"
-DEV_STATE_FILE="$DIR/.nukelab-state-dev.sh"
+# The override variables are for disposable CI/rehearsal stacks and detached
+# operator work; leave them unset for normal operation.
+PROD_PROJECT_NAME="${NUKELAB_PROJECT_OVERRIDE:-nukelab}"
+DEV_PROJECT_NAME="${NUKELAB_DEV_PROJECT_OVERRIDE:-nukelab-dev}"
+PROD_STATE_FILE="${NUKELAB_STATE_FILE_OVERRIDE:-$DIR/.nukelab-state.sh}"
+DEV_STATE_FILE="${NUKELAB_DEV_STATE_FILE_OVERRIDE:-$DIR/.nukelab-state-dev.sh}"
 
 COMPOSE_FILE="$DIR/compose.yml"
 DEV_COMPOSE_FILE="$DIR/.nukelab-dev-compose.yml"

@@ -96,7 +96,10 @@ This document records the original v2.0 implementation plan and current delivery
 
 - GitHub repository enforcement: `CI Gate`/`Security Gate` required checks, protected signed tags, and signed-commit enforcement are maintainer-owned settings
 - Podman parity: registry pulls, hardening and crash recovery are verified on Docker 29.9.2; Podman remains untested
-- Automated deployment health verification and traffic cutover: Future; `update` prepares images and instructs the operator to restart, and rollback is an operator procedure using a pinned image plus snapshot restore
+- The deployment verifier and isolated upgrade rehearsal are implemented.
+  Operators perform the cutover and rollback using the
+  [production runbook](../operations/PRODUCTION-DEPLOYMENT.md#upgrade-runbook).
+  Automated traffic switching is deferred.
 - 2.4.0 batch-job rollout: target-storage load measurements, private-volume recovery, full application cutover, and registry `preload_only` verification remain (tracked in [ROADMAP.md](ROADMAP.md))
 - Scheduled base-image digest refresh: the weekly review opens or updates a tracked issue, but updating digests remains a reviewed pull request
 
@@ -157,8 +160,7 @@ This document records the original v2.0 implementation plan and current delivery
 - Registry verification and portable-fingerprint matching are implemented.
   Operator registry credentials/allowlists and retention of local-only artifacts
   remain deployment responsibilities.
-- Automated deployment health verification and traffic cutover remain future
-  work; rollback is operator-run with a pinned image plus snapshot restore, and
-  tagged images, migration snapshots and the schema guard are in place.
+- Traffic cutover and rollback require an operator. The read-only verifier
+  checks local and public readiness during the documented procedure.
 
 Security findings live in [PENETRATION-TEST-FINDINGS.md](../security/PENETRATION-TEST-FINDINGS.md) and [PENETRATION-TEST-REMEDIATION.md](../security/PENETRATION-TEST-REMEDIATION.md).

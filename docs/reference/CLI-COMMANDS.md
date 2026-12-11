@@ -107,8 +107,10 @@ You can also set `COMPOSE_OVERLAYS` in `.env` to always include overlays.
 ./nukelabctl restore --yes --stamp <revision> backups/pre-migrate-<version>-<revision>-<timestamp>.dump
 ```
 
-Use `--stamp <revision>` for a pre-migration rollback so the restored schema is
-stamped with the previous release's Alembic revision instead of `head`.
+When restoring an approved pre-migration recovery point, set
+`--stamp <revision>` to the checkpoint's recorded Alembic revision.
+For a compatible live schema, follow the
+[image-only rollback runbook](../operations/PRODUCTION-DEPLOYMENT.md#rollback-runbook).
 
 ### Testing and verification
 
@@ -157,19 +159,42 @@ Production requires `init-user-auth-keys` before the backend starts.
 
 ```bash
 ./nukelabctl doctor          # Check host readiness (tolerates a stopped stack)
+./nukelabctl doctor --pre-upgrade
 ./nukelabctl doctor --post-upgrade
+./nukelabctl doctor --post-upgrade --allow-maintenance
 ./nukelabctl doctor --post-upgrade --expected-version 2.4.0
 ./nukelabctl version         # Show platform and engine versions
 ./nukelabctl install-completion
 ```
 
+`doctor --pre-upgrade` is the read-only pre-downtime check. It verifies the
+requested release’s image identity (pinned backend/worker/Beat with one image
+ID and matching baked `APP_VERSION`, and a frontend with a matching OCI
+version label or, for an unlabeled image, a matching expected-version local
+tag), the effective Compose settings
+render for every application service, the current schema revision is known to
+the candidate image, the effective proxy configuration parses with the selected
+proxy image, and no live or protected work (servers, launches, batch jobs,
+volume backups/restores/guards, or workload containers) would make a cutover
+unsafe. It exits `1` when an operator must drain or fix the candidate first.
+
 `doctor --post-upgrade` verifies a running deployment without changing it:
-required service containers, public API health and release version, running
-service image identity, database Alembic head compatibility, Celery worker
-heartbeat and Beat presence, unresolved recovery rows, and optional batch-job
-tables. It reports expected and observed values and exits `1` when a required
-check fails; warnings do not fail the run. `--expected-version` overrides the
-version resolved from `NUKELAB_VERSION`, `VERSION`, or `git describe`. Run
+required service containers, API health and release version, running service
+image identity, database Alembic head compatibility, current Celery worker
+incarnation heartbeat and Beat presence, unresolved recovery rows, and optional
+batch-job tables. Worker readiness requires the current container ID and exact
+start time; historical rows do not count. It reports expected and observed
+values and exits `1` when a required check fails; warnings do not fail the run. `--expected-version` overrides the
+version resolved from `NUKELAB_VERSION`, `VERSION`, or `git describe`.
+`--allow-maintenance` treats the documented `503 {"status":"maintenance"}`
+response as the expected state for the local probe so the remaining checks can
+run before ingress reopens; public verification still requires a healthy `200`
+through the proxy. Transient ingress connection failures are retried, every
+probe is bounded, and `DOCTOR_POST_UPGRADE_TIMEOUT_SECONDS` (default `300`)
+caps the whole run. `DOCTOR_API_PROBE=local` runs the health and
+release-version checks inside the backend container when ingress is closed and
+does not require Traefik or the frontend; `DOCTOR_API_BASE_URL` and
+`DOCTOR_CONTAINER_PREFIX` select an isolated stack. Run
 `./nukelabctl doctor --help` for the complete check list.
 
 ### Load testing

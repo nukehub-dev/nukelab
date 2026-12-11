@@ -19,6 +19,9 @@ _DOCTOR_REGISTRY_STATE="unknown"
 _DOCTOR_REGISTRY_JOURNAL_STATE="unknown"
 _DOCTOR_WORKER_STALE="20"
 _DOCTOR_LEGACY_DRAIN_CONFIRMED="false"
+# Default deployment container prefix. An isolated rehearsal stack can set
+# DOCTOR_CONTAINER_PREFIX to verify its own containers read-only.
+_DOCTOR_PROBE_DEADLINE_EPOCH=0
 
 _DOCTOR_SCHEMA_WORKER_HB=false
 _DOCTOR_SCHEMA_LAUNCH_COLUMNS=false
@@ -48,6 +51,40 @@ _doctor_timeout() {
     fi
 }
 
+# Container names default to the production `nukelab-` prefix. Isolated
+# rehearsal stacks set DOCTOR_CONTAINER_PREFIX so every lookup stays local.
+_doctor_container_name() {
+    printf '%s-%s\n' "${DOCTOR_CONTAINER_PREFIX:-nukelab}" "$1"
+}
+
+# Bounded container-state probe so a wedged daemon cannot hang doctor.
+_doctor_container_running() {
+    local name="$1" seconds
+    seconds=$(_doctor_probe_timeout 10)
+    [ "$seconds" -gt 0 ] || return 1
+    _doctor_timeout "$seconds" "$CONTAINER_ENGINE" ps \
+        --filter "name=^${name}$" --filter "status=running" \
+        --format '{{.Names}}' 2> /dev/null < /dev/null | grep -qx "$name"
+}
+
+# Cap a probe timeout by the remaining post-upgrade budget when one is active.
+# Returns 0 when the deadline has already passed; callers must not run the
+# probe in that case (GNU timeout treats 0 as "no timeout").
+_doctor_probe_timeout() {
+    local desired="$1"
+    if [ "${_DOCTOR_PROBE_DEADLINE_EPOCH:-0}" -gt 0 ]; then
+        local remaining=$((_DOCTOR_PROBE_DEADLINE_EPOCH - $(date +%s)))
+        if [ "$remaining" -le 0 ]; then
+            echo "0"
+            return 0
+        fi
+        if [ "$remaining" -lt "$desired" ]; then
+            desired="$remaining"
+        fi
+    fi
+    echo "$desired"
+}
+
 _doctor_is_positive_int() {
     [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -gt 0 ]
 }
@@ -64,13 +101,16 @@ _doctor_normalize_bool() {
 # check that the container is running first so a stopped stack stays quiet.
 _doctor_psql() {
     local sql="$1"
+    local seconds
+    seconds=$(_doctor_probe_timeout 15)
+    [ "$seconds" -gt 0 ] || return 1
     # COMPOSE may be a multi-word command ("docker compose"); the split is
     # intentional, matching the rest of the management scripts.
     # shellcheck disable=SC2086
-    _doctor_timeout 15 $COMPOSE "${COMPOSE_ARGS[@]}" exec -T postgres \
+    _doctor_timeout "$seconds" $COMPOSE "${COMPOSE_ARGS[@]}" exec -T postgres \
         psql -X -q -t -A -F '|' -v ON_ERROR_STOP=1 \
         -U "${DATABASE_USER:-nukelab}" -d "${DATABASE_NAME:-nukelab}" \
-        -c "$sql" 2> /dev/null
+        -c "$sql" 2> /dev/null < /dev/null
 }
 
 _doctor_db_unavailable_label() {
@@ -82,7 +122,7 @@ _doctor_db_unavailable_label() {
 }
 
 _doctor_load_schema() {
-    if ! _container_running nukelab-postgres; then
+    if ! _doctor_container_running "$(_doctor_container_name postgres)"; then
         _DOCTOR_DB_STATE="stopped"
         return 0
     fi
@@ -248,12 +288,12 @@ _doctor_check_volume_recovery() {
 
     # Mirror the helper's private-UID requirement using the backend container
     # view. This only reads directory metadata.
-    if _container_running nukelab-backend; then
+    if _doctor_container_running "$(_doctor_container_name backend)"; then
         local stat_line
         if stat_line=$(
             # shellcheck disable=SC2086
             $COMPOSE "${COMPOSE_ARGS[@]}" exec -T backend \
-                stat -c '%u %g %a' "$container_path" 2> /dev/null
+                stat -c '%u %g %a' "$container_path" 2> /dev/null < /dev/null
         ); then
             local uid gid mode
             read -r uid gid mode <<< "$stat_line"
@@ -271,7 +311,7 @@ _doctor_check_volume_recovery() {
         _doctor_info "Volume recovery storage was not checked inside backend (container is not running)"
     fi
 
-    if $CONTAINER_ENGINE image inspect "$helper" > /dev/null 2>&1; then
+    if $CONTAINER_ENGINE image inspect "$helper" > /dev/null 2>&1 < /dev/null; then
         _doctor_pass "Volume recovery helper image found locally: ${helper}"
         if [ "${APP_ENV:-development}" = "production" ] && [[ "$helper" != *"@sha256:"* ]]; then
             local last_component="${helper##*/}"
@@ -338,7 +378,7 @@ FROM worker_heartbeats"); then
             fi
 
             local workers_running=false
-            if _container_running nukelab-backend || _container_running nukelab-celery-worker; then
+            if _doctor_container_running "$(_doctor_container_name backend)" || _doctor_container_running "$(_doctor_container_name celery-worker)"; then
                 workers_running=true
             fi
             if [ "$hb_total" -gt 0 ] && [ "$hb_fresh" -eq 0 ]; then
@@ -510,17 +550,17 @@ _doctor_check_registry_credentials() {
     local -a unreadable=() mismatched=()
     local checked=0 service
     for service in "${services[@]}"; do
-        if _container_running "nukelab-${service}"; then
+        if _doctor_container_running "$(_doctor_container_name "$service")"; then
             checked=$((checked + 1))
             # shellcheck disable=SC2086
-            if ! $COMPOSE "${COMPOSE_ARGS[@]}" exec -T "$service" test -r "$_container_path" > /dev/null 2>&1; then
+            if ! $COMPOSE "${COMPOSE_ARGS[@]}" exec -T "$service" test -r "$_container_path" > /dev/null 2>&1 < /dev/null; then
                 unreadable+=("$service")
                 continue
             fi
             local mount_source
             # shellcheck disable=SC2086
-            mount_source=$($CONTAINER_ENGINE inspect "nukelab-${service}" \
-                --format '{{range .Mounts}}{{if eq .Destination "/run/registry-credentials/config.json"}}{{.Source}}{{end}}{{end}}' 2> /dev/null | tr -d '\n')
+            mount_source=$($CONTAINER_ENGINE inspect "$(_doctor_container_name "$service")" \
+                --format '{{range .Mounts}}{{if eq .Destination "/run/registry-credentials/config.json"}}{{.Source}}{{end}}{{end}}' 2> /dev/null < /dev/null | tr -d '\n')
             if [ -z "$mount_source" ] || [ "$(readlink -f "$mount_source" 2> /dev/null || echo "$mount_source")" != "$_configured_source" ]; then
                 # The running container was created with a different host
                 # source; a restart is required after changing the env file.

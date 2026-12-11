@@ -15,29 +15,59 @@ not as a failure.
 
 ${BOLD}Options:${RESET}
   --post-upgrade             Verify a running upgraded stack (read-only)
-  --expected-version <ver>   Release version required by --post-upgrade
+  --pre-upgrade              Run a read-only upgrade preflight (drain, images,
+                             settings, schema, maintenance, proxy)
+  --allow-maintenance        With --post-upgrade and DOCTOR_API_PROBE=local:
+                             accept an expected HTTP 503 maintenance state
+                             while ingress is closed. Public verification still
+                             requires a healthy HTTP 200 through the proxy.
+  --expected-version <ver>   Release version expected by --post-upgrade or
+                             --pre-upgrade
                              (default: resolved NUKELAB_VERSION/VERSION/git tag)
   --help, -h                 Show this help
 
 ${BOLD}Post-upgrade mode checks:${RESET}
-required service containers, public API health and release version, running
-service image identity, database schema head compatibility, Celery worker
-heartbeat and Beat presence, unresolved recovery rows, and optional batch-job
-tables. It never migrates, writes, restarts, pulls, or prints credentials.
+required service containers, API health and release version, running service
+image identity, database schema head compatibility, current Celery worker
+incarnation heartbeat and Beat presence, unresolved recovery rows, and optional
+batch-job tables. It never migrates, writes, restarts, pulls, or prints
+credentials.
+
+${BOLD}Pre-upgrade mode checks:${RESET}
+engine and Compose reachability, effective Compose rendering, requested-release
+image identity (pin, backend APP_VERSION, frontend expected-version label/tag),
+rendered production settings, current schema compatibility with the candidate
+backend image, maintenance state, the active/recovery drain guard, and the
+effective proxy configuration from the rendered mounts. It never writes,
+migrates, restarts, pulls, or changes the running stack, and never prints
+secret values.
 
 Exit status is 0 when all required checks pass and 1 when any required check
 fails. Warnings require review but do not fail the run.
+
+${BOLD}Environment:${RESET}
+  DOCTOR_API_BASE_URL                 Public API base URL (default
+                                      http://127.0.0.1:8080)
+  DOCTOR_API_PROBE                    public (default), local, or auto
+  DOCTOR_CONTAINER_PREFIX             Container name prefix (default nukelab)
+  DOCTOR_POST_UPGRADE_TIMEOUT_SECONDS Overall post-upgrade deadline (300)
+  DOCTOR_INGRESS_RETRIES              Connection-failure retries (5)
+  DOCTOR_INGRESS_RETRY_DELAY_SECONDS  Delay between retries (2)
 
 ${BOLD}Examples:${RESET}
   ./nukelabctl doctor
   ./nukelabctl doctor --verbose
   ./nukelabctl doctor --post-upgrade
+  ./nukelabctl doctor --post-upgrade --allow-maintenance
   ./nukelabctl doctor --post-upgrade --expected-version 2.4.0
+  ./nukelabctl doctor --pre-upgrade --expected-version 2.4.1
 EOF
 }
 
 # Defaults for doctor options.
 DOCTOR_POST_UPGRADE=false
+DOCTOR_PRE_UPGRADE=false
+DOCTOR_ALLOW_MAINTENANCE=false
 DOCTOR_EXPECTED_VERSION=""
 
 parse_doctor_args() {
@@ -45,6 +75,14 @@ parse_doctor_args() {
         case "${EXTRA_ARGS[0]}" in
             --post-upgrade)
                 DOCTOR_POST_UPGRADE=true
+                EXTRA_ARGS=("${EXTRA_ARGS[@]:1}")
+                ;;
+            --pre-upgrade)
+                DOCTOR_PRE_UPGRADE=true
+                EXTRA_ARGS=("${EXTRA_ARGS[@]:1}")
+                ;;
+            --allow-maintenance)
+                DOCTOR_ALLOW_MAINTENANCE=true
                 EXTRA_ARGS=("${EXTRA_ARGS[@]:1}")
                 ;;
             --expected-version)
@@ -74,8 +112,14 @@ parse_doctor_args() {
         esac
     done
 
-    if [ -n "$DOCTOR_EXPECTED_VERSION" ] && ! $DOCTOR_POST_UPGRADE; then
-        die "--expected-version requires --post-upgrade"
+    if $DOCTOR_POST_UPGRADE && $DOCTOR_PRE_UPGRADE; then
+        die "doctor --pre-upgrade and --post-upgrade are mutually exclusive"
+    fi
+    if $DOCTOR_ALLOW_MAINTENANCE && ! $DOCTOR_POST_UPGRADE; then
+        die "doctor --allow-maintenance is only valid with --post-upgrade"
+    fi
+    if [ -n "$DOCTOR_EXPECTED_VERSION" ] && ! $DOCTOR_POST_UPGRADE && ! $DOCTOR_PRE_UPGRADE; then
+        die "--expected-version requires --post-upgrade or --pre-upgrade"
     fi
     if [ -n "$DOCTOR_EXPECTED_VERSION" ] && [[ ! "$DOCTOR_EXPECTED_VERSION" =~ ^[A-Za-z0-9._+-]{1,64}$ ]]; then
         die "Invalid value for doctor --expected-version: ${DOCTOR_EXPECTED_VERSION}"
@@ -277,9 +321,17 @@ source "$(dirname "${BASH_SOURCE[0]}")/../doctor/preflight.sh"
 # shellcheck source=../doctor/post_upgrade.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../doctor/post_upgrade.sh"
 
+# Pre-upgrade verification is a separate read-only preflight.
+# shellcheck source=../doctor/pre_upgrade.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../doctor/pre_upgrade.sh"
+
 cmd_doctor() {
     if $DOCTOR_POST_UPGRADE; then
         _doctor_post_upgrade
+        return
+    fi
+    if $DOCTOR_PRE_UPGRADE; then
+        _doctor_pre_upgrade
         return
     fi
 

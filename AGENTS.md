@@ -113,6 +113,7 @@ checks:
 ./nukelabctl lint all       # ruff + eslint/prettier + shellcheck/shfmt + markdownlint/lychee
 ./nukelabctl test all       # frontend unit tests + backend pytest suite in a one-off container
 ./nukelabctl selftest       # nukelabctl sanity check + shellcheck + shfmt strict
+./scripts/tests/run.sh      # hermetic shell regressions (also run by selftest and CI)
 ```
 
 Notes:
@@ -145,9 +146,16 @@ Notes:
   from source. Unpinned deploys keep the source-build path.
 - Rollback safety: `./nukelabctl db-migrate` takes an automatic pre-migration
   snapshot, and the backend startup guard refuses to boot an old image on a
-  newer schema. To roll back, pin the previous release, run `./nukelabctl
-  update`, restore the `backups/pre-migrate-*` snapshot with `./nukelabctl
-  restore --stamp <previous-revision> <snapshot>`, and restart.
+  newer schema. For a compatible live schema, switch back to the previous
+  images while retaining live data. Choose and approve a recovery point
+  before a database restore. Follow the
+  [rollback runbook](docs/operations/PRODUCTION-DEPLOYMENT.md#rollback-runbook)
+  and require local readiness before opening ingress.
+- Before tagging, run the opt-in `Upgrade Rehearsal` workflow (or
+  `scripts/ci/upgrade-rehearsal.sh all` on an isolated host) against the
+  previous release and the candidate images. It exercises the shipped
+  forward/fallback path with the production Compose CLI version and uploads
+  evidence; a required failure blocks the release.
 - Cut a release with `scripts/bump-version.sh X.Y.Z` — it syncs `VERSION`,
   `frontend/package.json`, `frontend/package-lock.json`, and `CHANGELOG.md`
   (the backend version is dynamic via `APP_VERSION`;
@@ -185,6 +193,12 @@ High-level layout; see the Child NAD Index below for domain-specific details.
 
 - **Dev and prod share container names**; only one stack may run at a time.
   `_require_other_stack_stopped` enforces this.
+- **The backend healthcheck accepts HTTP 200 healthy and the expected HTTP 503
+  maintenance response**, but rejects shutdown, transport failures, malformed
+  bodies and unrelated 503s. This lets Celery worker/Beat start from stopped
+  containers while persisted maintenance is enabled. The public maintenance
+  response remains HTTP 503; use `DOCTOR_API_PROBE=local` and the private
+  clearing sequence in the upgrade runbook.
 - **Notification emails are sent by `celery-worker`, not the API container**
   (task `send_notification_channels` in `backend/app/tasks.py`). Any env-based
   config used by background tasks (e.g. `SMTP_*`) must be passed to
@@ -287,6 +301,9 @@ the Docker client directly; run it inside the backend test container with
 fixtures.
 
 ### CI/CD supply-chain checks
+
+The two entries in `.gitleaksignore` identify synthetic JWT fixtures in the
+isolated upgrade rehearsal's history. The scan still applies to other findings.
 
 The security command supports optional supply-chain checks:
 

@@ -7,7 +7,8 @@ builds, starts, waits on, and stops the disposable production stack that runs
 the browser suite; the same commands work on a local checkout.
 `seed-jobs-fixture.py` seeds the zero-cost and paid batch-job plans and the
 approved local-identity revision used by the job browser and drill lanes, and
-`jobs-drill.sh` runs the opt-in checkpoint interruption drill. The same
+`jobs-drill.sh` runs the opt-in checkpoint interruption drill. `upgrade-rehearsal.sh`
+runs the isolated forward/fallback production-upgrade rehearsal. The same
 commands work locally.
 
 ## Ownership
@@ -94,6 +95,36 @@ remain owned by `.github/workflows/` and their respective domains.
   is disabled. Local runs can omit `E2E_JOBS_REQUIRE_PAID` for a zero-cost-only
   stack. Keep it separate from the `@workspace` lane and exclude `@jobs-runtime`
   from the general browser job.
+- `upgrade-rehearsal.sh` takes exactly one subcommand: `prepare`, `forward`,
+  `fallback`, `verify`, `cleanup`, or `all`. It derives a project-scoped
+  Compose overlay that prefixes every container name, named volume, and network
+  and moves Traefik to high host ports; it refuses the production `nukelab` /
+  `nukelab-dev` projects. It resolves one Compose command (honoring a pre-set
+  `COMPOSE`) for harness and `nukelabctl` subprocesses and records its
+  executable/version. Strict mode is the default: the shipped
+  `doctor --pre-upgrade`, `db-migrate` and `doctor --post-upgrade` paths are
+  mandatory, and a skip, fallback or failure fails the run. The busy fixture
+  must fail preflight before drain; ingress is stopped first and every stop is
+  verified before writers; the checkpoint uses the shipped plain-SQL dump path and is verified by
+  loading it into a scratch database; test-only stop/checkpoint injections fail before a
+  candidate writer; the candidate starts cold with persisted maintenance and
+  ingress closed, the local verifier must pass with `--allow-maintenance`,
+  maintenance is cleared through the private `SettingService` path plus a
+  bounded backend restart, and public verification must then pass. The
+  historical-heartbeat injection proves a fresh old row cannot satisfy
+  readiness until the current worker registers. The frontend is started and
+  health-checked before Traefik opens. The interruption injection requires a
+  pending readiness waiter to exit on SIGTERM and a retry to pass against
+  live ingress. The same-schema fallback switches images while keeping the
+  live database and volumes, and verifies local readiness before reopening
+  ingress. Candidate images carry
+  `org.opencontainers.image.version` so the frontend release evidence is real.
+  Targeted `up` uses `--no-build --pull never` and `--force-recreate` where
+  required. `REHEARSAL_STRICT=false` is diagnostic only. It writes
+  `summary.env`, `summary.json`, logs and checkpoint hashes to the private work
+  directory; `cleanup` removes only rehearsal resources and preserves
+  evidence. It never pulls candidate images or touches production mounts,
+  queues, or networks.
 
 ## Work Guidance
 
@@ -114,10 +145,24 @@ remain owned by `.github/workflows/` and their respective domains.
 ## Verification
 
 ```bash
-bash -n scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh
-shellcheck -x scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh
-shfmt -d scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh
+bash -n scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh scripts/ci/upgrade-rehearsal.sh
+shellcheck -x scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh scripts/ci/upgrade-rehearsal.sh
+shfmt -d scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh scripts/ci/upgrade-rehearsal.sh
 python3 -m py_compile scripts/ci/seed-jobs-fixture.py
+./scripts/tests/test_rehearsal_contract.sh
+```
+
+`upgrade-rehearsal.sh` is exercised by the opt-in `Upgrade Rehearsal`
+workflow with Compose 2.26.1. Reproduce it locally on a disposable Docker host:
+
+```bash
+REHEARSAL_PROJECT=nukelab-rehearsal-local \
+REHEARSAL_WORK_DIR=/tmp/nukelab-rehearsal-local \
+REHEARSAL_PREVIOUS_BACKEND_IMAGE=ghcr.io/nukehub-dev/nukelab-backend:2.4.0 \
+REHEARSAL_PREVIOUS_FRONTEND_IMAGE=ghcr.io/nukehub-dev/nukelab-frontend:2.4.0 \
+REHEARSAL_CANDIDATE_BACKEND_IMAGE=nukelab-rehearsal-candidate-backend:2.4.1 \
+REHEARSAL_CANDIDATE_FRONTEND_IMAGE=nukelab-rehearsal-candidate-frontend:2.4.1 \
+  ./scripts/ci/upgrade-rehearsal.sh all
 ```
 
 The drill is opt-in: `.github/workflows/jobs-drill.yml` runs nightly and on

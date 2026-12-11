@@ -108,31 +108,22 @@ For point-in-time recovery (PITR), enable WAL archiving in `compose.yml`:
 `./nukelabctl restore` drops and recreates the database with `WITH (FORCE)`,
 restores the dump, and stamps the current image's Alembic head.
 
-Before restoring, stop workers/Beat or enable maintenance mode so no writes
-occur during the drop/recreate. Keep Postgres and the backend container running;
-`restore` uses the backend image for the Alembic stamp.
+Before replacing an existing database, choose a recovery point that accounts
+for writes made after the backup. Close ingress, persist maintenance, and stop
+Celery worker and Beat before restoring. Keep PostgreSQL and the backend
+container available for the restore. `restore` uses the backend image for the
+Alembic stamp, so it must recognize the revision being restored.
 
 ```bash
-# 1. Ensure the stack is running (Postgres and backend are required)
-./nukelabctl start
-
-# 2. Restore; the command asks for confirmation unless --yes is supplied
+# Restore the selected dump after the recovery and service checks above.
 ./nukelabctl restore backups/nukelab_backup_YYYYMMDD_HHMMSS.sql
-
-# 3. Restart so the backend reconnects cleanly
-./nukelabctl restart
-
-# 4. Verify
-./nukelabctl exec backend python scripts/db_profiler.py table-sizes
-./nukelabctl exec backend python scripts/db_profiler.py partitions --table activity_logs
-curl -s -H "Authorization: Bearer $ADMIN_TOKEN" \
-  http://localhost:8080/api/admin/health/monitoring \
-  | jq '.system.services.partitions'
 ```
 
-For a rollback to an older release, use `--stamp <previous-revision>` with the
-revision recorded in the pre-migration snapshot filename; see the rollback
-runbook in [PRODUCTION-DEPLOYMENT.md](PRODUCTION-DEPLOYMENT.md#rollback-runbook).
+Use `--stamp <previous-revision>` when restoring an approved pre-migration
+checkpoint, using the Alembic revision recorded with it. Verify local readiness
+before reopening ingress. For a rollback on a compatible live schema, retain
+live data and use the image-only
+[production rollback procedure](PRODUCTION-DEPLOYMENT.md#rollback-runbook).
 
 ### 2.2 Restore to a New Host (Migration)
 

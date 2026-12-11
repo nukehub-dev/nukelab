@@ -299,14 +299,45 @@ services:
             - redis
         # Celery worker/Beat wait for this check, so it must pass only after
         # the API has finished startup (schema creation and seeding).
+        #
+        # The root /health route reports healthy, maintenance and
+        # shutting_down. Accept a healthy 200 and the expected maintenance
+        # 503 so a cold start with persisted maintenance can admit the
+        # workers. Startup, shutdown, transport errors, malformed bodies and
+        # unrelated 503 responses keep the container unhealthy.
         healthcheck:
             test:
-                [
-                    "CMD",
-                    "python",
-                    "-c",
-                    "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)",
-                ]
+                - CMD
+                - python
+                - -c
+                - |
+                    import json
+                    import sys
+                    import urllib.error
+                    import urllib.request
+
+                    url = "http://127.0.0.1:8000/health"
+                    try:
+                        with urllib.request.urlopen(url, timeout=3) as response:
+                            code = response.status
+                            body = response.read()
+                    except urllib.error.HTTPError as exc:
+                        code = exc.code
+                        body = exc.read()
+                    except Exception:
+                        sys.exit(1)
+
+                    try:
+                        payload = json.loads(body)
+                    except (TypeError, ValueError):
+                        sys.exit(1)
+
+                    status = payload.get("status") if isinstance(payload, dict) else None
+                    if code == 200 and status == "healthy":
+                        sys.exit(0)
+                    if code == 503 and status == "maintenance":
+                        sys.exit(0)
+                    sys.exit(1)
             interval: 10s
             timeout: 5s
             retries: 18
@@ -474,6 +505,7 @@ services:
             - SERVER_AUTH_MAX_TOKENS_PER_MINUTE=${SERVER_AUTH_MAX_TOKENS_PER_MINUTE:-10}
             - SERVER_AUTH_AUDIT_LOG=${SERVER_AUTH_AUDIT_LOG:-true}
             - JWT_SECRET=${JWT_SECRET:-dev-jwt-secret}
+            - SESSION_SECRET=${SESSION_SECRET:-dev-session-secret-change-in-production}
             # User auth - asymmetric EdDSA (Ed25519) signing for access tokens
             - USER_AUTH_KEY_ALGORITHM=${USER_AUTH_KEY_ALGORITHM:-EdDSA}
             - USER_AUTH_SECRETS_DIR=${USER_AUTH_SECRETS_DIR:-/run/user-secrets}
@@ -630,6 +662,14 @@ services:
             - PGBOUNCER_ENABLED=${PGBOUNCER_ENABLED:-false}
             - DATABASE_PGBOUNCER_URL=${DATABASE_PGBOUNCER_URL:-}
             - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
+            # Production settings imported through app.worker. The user-auth
+            # path is validated at startup in production and must match the
+            # mounted secrets volume used by the backend and worker.
+            - APP_ENV=${APP_ENV:-development}
+            - DEV_MODE=${DEV_MODE:-true}
+            - JWT_SECRET=${JWT_SECRET:-dev-jwt-secret}
+            - SESSION_SECRET=${SESSION_SECRET:-dev-session-secret-change-in-production}
+            - USER_AUTH_SECRETS_DIR=${USER_AUTH_SECRETS_DIR:-/run/user-secrets}
             - SENTRY_DSN=${SENTRY_DSN:-}
             - SENTRY_RELEASE=${SENTRY_RELEASE:-}
             # OpenTelemetry distributed tracing

@@ -215,7 +215,16 @@ init_env() {
     [ -n "${NUKELAB_VERSION:-}" ] && _explicit_version=true
     [ -n "${NUKELAB_IMAGE_TAG:-}" ] && _explicit_image_tag=true
 
-    if $dev_mode && [ -f .env.development ]; then
+    # A caller-provided NUKELAB_ENV_FILE selects one explicit file. This is
+    # used by disposable CI/rehearsal stacks and detached operator launchers;
+    # normal commands leave it unset and follow the dev/prod selection below.
+    local _env_override="${NUKELAB_ENV_FILE:-}"
+    if [ -n "$_env_override" ]; then
+        [ -f "$_env_override" ] || die "NUKELAB_ENV_FILE does not exist: $_env_override"
+        log "Loading ${BOLD}${_env_override}${RESET}"
+        load_env_file "$_env_override"
+        export NUKELAB_ENV_FILE="$_env_override"
+    elif $dev_mode && [ -f .env.development ]; then
         # Dev mode: load the dev file first so dev values win over .env.
         log "Loading ${BOLD}.env.development${RESET} (dev overrides)"
         load_env_file .env.development
@@ -311,6 +320,14 @@ detect_engine() {
         info "Docker detected"
     else
         die "Neither podman nor docker found"
+    fi
+
+    # A pre-set COMPOSE wins over auto-detection. This is used by disposable
+    # stacks and compatibility rehearsals that must exercise a specific
+    # Compose CLI; it must be a working compose command for the detected engine.
+    if [ -n "${COMPOSE:-}" ]; then
+        info "Using Compose override: $COMPOSE"
+        return
     fi
 
     # Probe compose tooling for the selected engine only. podman-compose talks
@@ -924,6 +941,25 @@ preflight_checks() {
 # handlers would let SIGTERM fall through without exiting and lose the
 # Ctrl-C exit-130 semantics.
 
+# Non-interactive service managers and detached verifier launchers may unset
+# HOME. Docker reads its client config from HOME, and the lock lives below it,
+# so resolve a usable directory instead of failing under `set -u`.
+_nukelab_resolve_home() {
+    local candidate="${HOME:-}"
+    if [ -z "$candidate" ] && command -v getent > /dev/null 2>&1; then
+        candidate=$(getent passwd "$(id -u)" 2> /dev/null | cut -d: -f6 || true)
+    fi
+    if [ -z "$candidate" ] || [ ! -d "$candidate" ]; then
+        candidate="${TMPDIR:-/tmp}/nukelab-home-$(id -u)"
+    fi
+    printf '%s\n' "$candidate"
+}
+
+if [ -z "${HOME:-}" ]; then
+    HOME="$(_nukelab_resolve_home)"
+    export HOME
+fi
+
 LOCK_DIR="${XDG_RUNTIME_DIR:-$HOME/.local/share}/nukelab"
 LOCK_FILE="$LOCK_DIR/manage.lock"
 _LOCK_OWNER_PID=""
@@ -1118,19 +1154,23 @@ _stop_orphan_if_unmanaged() {
 }
 
 is_backend_container_running() {
-    # Check via compose first (respects selected overlays), but fall back to
-    # checking the container engine directly. This lets `nukelabctl test backend`
-    # work even when the stack was started with a slightly different set of
-    # overlays (e.g. dev mode) because the container name stays the same.
-    if $COMPOSE "${COMPOSE_ARGS[@]}" ps 2> /dev/null | grep -q 'Up .*nukelab-backend'; then
+    # Prefer compose service state so isolated projects (and custom container
+    # names) work without hardcoded names. `ps -q` only prints running
+    # containers for the selected service.
+    if $COMPOSE "${COMPOSE_ARGS[@]}" ps -q backend 2> /dev/null | grep -q .; then
         return 0
     fi
 
+    # Fall back to checking the container engine directly. This lets
+    # `nukelabctl test backend` work even when the stack was started with a
+    # slightly different set of overlays (e.g. dev mode) because the container
+    # name stays the same.
+    local _prefix="${NUKELAB_CONTAINER_PREFIX:-nukelab}"
     local _container_cmd="podman"
     if [ "$CONTAINER_ENGINE" = "docker" ]; then
         _container_cmd="docker"
     fi
-    $_container_cmd ps --filter "name=^nukelab-backend$" --filter "status=running" --format "{{.Names}}" 2> /dev/null | grep -qx "nukelab-backend"
+    $_container_cmd ps --filter "name=^${_prefix}-backend$" --filter "status=running" --format "{{.Names}}" 2> /dev/null | grep -qx "${_prefix}-backend"
 }
 
 _has_overlay() {
@@ -1252,10 +1292,11 @@ wait_for_backend() {
     # Always check the local Traefik-exposed backend, not APP_URL. APP_URL may
     # point to an external hostname (e.g., https://lab.nukehub.org) that isn't
     # reachable from the host running nukelabctl during initial startup.
-    local url="http://localhost:8080/api/health"
+    # Disposable stacks on non-default ports override NUKELAB_HEALTH_URL.
+    local url="${NUKELAB_HEALTH_URL:-http://localhost:8080/api/health}"
     local waited=0
     step "Waiting for backend..."
-    while ! curl -sf "$url" > /dev/null 2>&1; do
+    while ! curl -sf --max-time 5 "$url" > /dev/null 2>&1; do
         sleep 2
         waited=$((waited + 2))
         [ "$waited" -ge 60 ] && {
