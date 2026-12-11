@@ -7,10 +7,12 @@
 #
 # This mode never writes SQL, migrates, restarts, pulls, or changes the running
 # stack. Candidate identity is resolved from the rendered Compose project and
-# the inspected local image IDs. Alembic probes run against that local ID with
-# an explicit no-pull policy. The proxy probe is isolated, read-only and
-# networkless. Secret values, payloads, mounts and owner identifiers are never
-# printed.
+# the inspected local image IDs. Frontend release identity comes from the
+# requested release's OCI version label or expected-version local tag; a
+# configured pin, project alias, or arbitrary tag alone is not evidence.
+# Alembic probes run against that local ID with an explicit no-pull policy. The
+# proxy probe is isolated, read-only and networkless. Secret values, payloads,
+# mounts and owner identifiers are never printed.
 
 _DOCTOR_PRE_TOTAL_CHECKS=8
 _DOCTOR_PRE_CHECK_INDEX=0
@@ -144,18 +146,6 @@ _doctor_pre_ref_is_pinned() {
     [ "${last##*:}" != "latest" ]
 }
 
-# Print the tag from a tag-pinned reference; fail for digests and untagged
-# references.
-_doctor_pre_ref_tag() {
-    local ref="$1" last
-    if _doctor_pre_ref_is_digest "$ref"; then
-        return 1
-    fi
-    last="${ref##*/}"
-    [[ "$last" == *:* ]] || return 1
-    printf '%s\n' "${last##*:}"
-}
-
 # Print the repository portion of a reference (everything before a digest or
 # the final tag).
 _doctor_pre_ref_repository() {
@@ -195,34 +185,40 @@ _doctor_pre_image_app_version() {
     ' <<< "$envs"
 }
 
-# A frontend reference is tied to the configured release pin when its tag
-# equals that pin. A digest-pinned reference is tied when it resolves to the
-# same local image as the pin's local tag. The pin is the configured
-# NUKELAB_IMAGE_TAG (falling back to the effective frontend tag or the expected
-# release when the environment does not carry a release pin).
-_doctor_pre_frontend_matches_release() {
-    local image_id="$1" ref="$2" pin="$3" tag repo pinned_id
-    if tag=$(_doctor_pre_ref_tag "$ref"); then
-        [ "$tag" = "$pin" ]
-        return
+# Read the OCI release version label from a local image. Docker and Podman
+# expose it under Config.Labels; Podman also mirrors Labels at the top level.
+# A missing label is not an error; the caller falls back to tag evidence. The
+# leading "v" is normalized away so labels match bare-semver expected versions.
+_doctor_pre_image_release_label() {
+    local image_id="$1" label=""
+    label=$(_doctor_pre_timeout 15 "$CONTAINER_ENGINE" image inspect "$image_id" \
+        --format '{{index .Config.Labels "org.opencontainers.image.version"}}' 2> /dev/null < /dev/null) || label=""
+    if [ -z "$label" ] || [ "$label" = "<no value>" ]; then
+        label=$(_doctor_pre_timeout 15 "$CONTAINER_ENGINE" image inspect "$image_id" \
+            --format '{{index .Labels "org.opencontainers.image.version"}}' 2> /dev/null < /dev/null) || label=""
     fi
-    repo=$(_doctor_pre_ref_repository "$ref") || return 1
-    pinned_id=$(_doctor_pre_inspect_image "${repo}:${pin}") || return 1
-    [ "$pinned_id" = "$image_id" ]
+    case "$label" in
+        "" | "<no value>") return 1 ;;
+    esac
+    printf '%s\n' "${label#v}"
 }
 
-# Resolve the configured release pin used for the frontend identity check.
-_doctor_pre_release_pin() {
-    local pin="${NUKELAB_IMAGE_TAG:-}" frontend_ref="${1:-}" expected="${2:-}" tag
-    if [ -n "$pin" ] && [ "$pin" != "latest" ]; then
-        printf '%s\n' "$pin"
+# Print the local release evidence for a frontend image: `label` when the
+# image carries the expected OCI version label, or `tag` when the effective
+# repository's expected-version local tag resolves to the same image ID. A
+# configured NUKELAB_IMAGE_TAG, project-scoped alias, or arbitrary tag alone is
+# not release evidence.
+_doctor_pre_frontend_release_evidence() {
+    local image_id="$1" ref="$2" expected="$3" label repo expected_id
+    if label=$(_doctor_pre_image_release_label "$image_id") && [ "$label" = "$expected" ]; then
+        printf 'label\n'
         return 0
     fi
-    if tag=$(_doctor_pre_ref_tag "$frontend_ref") && [ "$tag" != "latest" ]; then
-        printf '%s\n' "$tag"
-        return 0
-    fi
-    printf '%s\n' "$expected"
+    repo=$(_doctor_pre_ref_repository "$ref") || return 1
+    [ -n "$repo" ] || return 1
+    expected_id=$(_doctor_pre_inspect_image "${repo}:${expected}") || return 1
+    [ "$expected_id" = "$image_id" ] || return 1
+    printf 'tag\n'
 }
 
 _doctor_pre_run_candidate() {
@@ -358,14 +354,12 @@ _doctor_pre_check_images() {
 
     local frontend_id="${ids[frontend]:-}"
     if [ -n "$frontend_id" ]; then
-        local pin
-        pin=$(_doctor_pre_release_pin "${refs[frontend]:-}" "$expected")
-        _doctor_info "Configured release pin: ${pin}"
-        if _doctor_pre_frontend_matches_release "$frontend_id" "${refs[frontend]:-}" "$pin"; then
-            _doctor_pass "Candidate frontend image is tied to the configured release pin: ${pin}"
+        local evidence
+        if evidence=$(_doctor_pre_frontend_release_evidence "$frontend_id" "${refs[frontend]:-}" "$expected"); then
+            _doctor_pass "Candidate frontend image matches the requested release: ${expected} (verified by local ${evidence})"
         else
             failed=true
-            _doctor_fail "Candidate frontend image is stale or not tied to the configured release pin: pin=${pin} for service: frontend; tag the verified frontend image with that pin, or provide a digest that resolves to the same local image"
+            _doctor_fail "Candidate frontend image does not match the requested release: expected=${expected} for service: frontend; provide a local frontend image tagged with the requested version or carrying the org.opencontainers.image.version=${expected} label"
         fi
     fi
 

@@ -81,6 +81,7 @@ REF_TRAEFIK="docker.io/library/traefik:v3.7.19"
 
 declare -A IMAGE_IDS=()
 declare -A IMAGE_APP_VERSIONS=()
+declare -A IMAGE_LABELS=()
 
 MAINTENANCE_STATE="false"
 QUEUED_LAUNCHES=0
@@ -144,6 +145,7 @@ reset_candidate_refs() {
 clear_image_maps() {
     IMAGE_IDS=()
     IMAGE_APP_VERSIONS=()
+    IMAGE_LABELS=()
 }
 
 emit_service() {
@@ -264,6 +266,9 @@ _test_image_inspect() {
     case "$format" in
         *Config.Env*)
             printf 'APP_VERSION=%s\n' "${IMAGE_APP_VERSIONS[$image_id]:-${RELEASE_VERSION}}"
+            ;;
+        *org.opencontainers.image.version*)
+            printf '%s\n' "${IMAGE_LABELS[$image_id]:-}"
             ;;
         *Id*)
             printf '%s\n' "$image_id"
@@ -721,27 +726,59 @@ assert_contains "$output" "images=fail"
 assert_contains "$output" "schema=pass"
 clear_image_maps
 
-# A stale frontend tag fails while the backend release is correct.
+# A stale frontend tag fails even when the configured pin names that same stale
+# tag. A configured pin or arbitrary tag alone is not release evidence.
+NUKELAB_IMAGE_TAG="2.4.0"
 REF_FRONTEND="ghcr.io/nukehub-dev/nukelab-frontend:2.4.0"
-output="$WORK/stale-frontend.out"
+: > "$ENGINE_LOG"
+output="$WORK/stale-frontend-stale-pin.out"
 if run_pre_upgrade "$output"; then
-    fail "a stale frontend tag must fail"
+    fail "a stale frontend tag with a stale configured pin must fail"
 fi
-assert_contains "$output" "Candidate frontend image is stale or not tied to the configured release pin: pin=2.4.1 for service: frontend"
+assert_contains "$output" "Candidate frontend image does not match the requested release: expected=2.4.1 for service: frontend"
+assert_not_contains "$output" "pin="
 assert_contains "$output" "images=fail"
+assert_no_pull
 reset_candidate_refs
 
-# A stale frontend digest override fails.
+# A stale digest backed by a stale project alias still fails: the digest and
+# alias agree, but neither carries requested-release evidence.
+NUKELAB_IMAGE_TAG="rehearsal-demo-previous"
 REF_FRONTEND="ghcr.io/nukehub-dev/nukelab-frontend@sha256:$(printf 'c%.0s' {1..64})"
 IMAGE_IDS["$REF_FRONTEND"]="sha256:frontend-stale"
-output="$WORK/stale-frontend-digest.out"
+IMAGE_IDS["ghcr.io/nukehub-dev/nukelab-frontend:rehearsal-demo-previous"]="sha256:frontend-stale"
+: > "$ENGINE_LOG"
+output="$WORK/stale-frontend-digest-stale-alias.out"
 if run_pre_upgrade "$output"; then
-    fail "a stale frontend digest override must fail"
+    fail "a stale frontend digest backed by a stale alias must fail"
 fi
-assert_contains "$output" "Candidate frontend image is stale or not tied to the configured release pin: pin=2.4.1 for service: frontend"
+assert_contains "$output" "Candidate frontend image does not match the requested release: expected=2.4.1 for service: frontend"
 assert_contains "$output" "images=fail"
+assert_no_pull
 clear_image_maps
 reset_candidate_refs
+
+# The requested release artifact itself is missing locally: fail without a pull.
+REF_FRONTEND="ghcr.io/nukehub-dev/nukelab-frontend:2.4.1"
+MISSING_IMAGE_REF="$REF_FRONTEND"
+: > "$ENGINE_LOG"
+output="$WORK/missing-requested-frontend.out"
+if run_pre_upgrade "$output"; then
+    fail "a missing requested frontend artifact must fail"
+fi
+assert_contains "$output" "Candidate image is missing locally for service: frontend"
+assert_contains "$output" "images=fail"
+assert_no_pull
+MISSING_IMAGE_REF=""
+NUKELAB_IMAGE_TAG="2.4.1"
+reset_candidate_refs
+
+# The effective expected-version tag is release evidence.
+REF_FRONTEND="ghcr.io/nukehub-dev/nukelab-frontend:2.4.1"
+output="$WORK/matching-frontend-tag.out"
+run_pre_upgrade "$output" || fail "the matching frontend release tag must pass"
+assert_contains "$output" "images=pass"
+assert_contains "$output" "Candidate frontend image matches the requested release: 2.4.1 (verified by local tag)"
 
 # A stale backend digest override fails through its baked version.
 REF_BACKEND="ghcr.io/nukehub-dev/nukelab-backend@sha256:$(printf 'd%.0s' {1..64})"
@@ -758,8 +795,9 @@ assert_contains "$output" "images=fail"
 clear_image_maps
 reset_candidate_refs
 
-# Digest-pinned backend and frontend references that resolve to the local
-# release artifacts pass, even when the digest image carries no tags.
+# Digest-pinned backend and frontend references that resolve to the release
+# artifacts pass. The digest image itself carries no tags; the local
+# expected-version tag proves the frontend release association.
 REF_BACKEND="ghcr.io/nukehub-dev/nukelab-backend@sha256:$(printf 'a%.0s' {1..64})"
 REF_WORKER="$REF_BACKEND"
 REF_BEAT="$REF_BACKEND"
@@ -773,51 +811,43 @@ output="$WORK/digest-pins.out"
 run_pre_upgrade "$output" || fail "equivalent digest pins must pass"
 assert_contains "$output" "images=pass"
 assert_contains "$output" "Candidate backend image baked release version matches the requested release: 2.4.1"
-assert_contains "$output" "Candidate frontend image is tied to the configured release pin: 2.4.1"
+assert_contains "$output" "Candidate frontend image matches the requested release: 2.4.1 (verified by local tag)"
 clear_image_maps
 reset_candidate_refs
 
-# The strict rehearsal retags candidate images with a project-scoped tag. The
-# frontend is built without APP_VERSION, so its identity comes from the
-# configured NUKELAB_IMAGE_TAG, not the expected version string.
+# The strict rehearsal retags candidate images with a project-scoped alias and
+# builds the candidate frontend with the expected OCI version label.
 NUKELAB_IMAGE_TAG="rehearsal-demo-candidate"
 REF_BACKEND="ghcr.io/nukehub-dev/nukelab-backend:rehearsal-demo-candidate"
 REF_WORKER="$REF_BACKEND"
 REF_BEAT="$REF_BACKEND"
 REF_FRONTEND="ghcr.io/nukehub-dev/nukelab-frontend:rehearsal-demo-candidate"
-output="$WORK/rehearsal-tag.out"
-run_pre_upgrade "$output" || fail "the real rehearsal project-scoped tag must pass"
+IMAGE_LABELS["sha256:${REF_FRONTEND}"]="2.4.1"
+output="$WORK/rehearsal-alias-label.out"
+run_pre_upgrade "$output" || fail "a rehearsal alias carrying the release label must pass"
 assert_contains "$output" "images=pass"
-assert_contains "$output" "Configured release pin: rehearsal-demo-candidate"
-assert_contains "$output" "Candidate frontend image is tied to the configured release pin: rehearsal-demo-candidate"
+assert_contains "$output" "Candidate frontend image matches the requested release: 2.4.1 (verified by local label)"
 
-# A frontend from a different configured pin is stale for this deployment.
-REF_FRONTEND="ghcr.io/nukehub-dev/nukelab-frontend:rehearsal-other-candidate"
-output="$WORK/different-frontend-pin.out"
-if run_pre_upgrade "$output"; then
-    fail "a frontend from a different configured pin must fail"
-fi
-assert_contains "$output" "Candidate frontend image is stale or not tied to the configured release pin: pin=rehearsal-demo-candidate for service: frontend"
-assert_contains "$output" "images=fail"
-
-# A frontend digest that resolves to the configured pin's local image passes.
-REF_FRONTEND="ghcr.io/nukehub-dev/nukelab-frontend@sha256:$(printf 'e%.0s' {1..64})"
+# A rehearsal alias whose image has the expected-version local tag also passes.
+REF_FRONTEND="ghcr.io/nukehub-dev/nukelab-frontend:rehearsal-tagged-candidate"
 IMAGE_IDS["$REF_FRONTEND"]="sha256:frontend-rehearsal"
-IMAGE_IDS["ghcr.io/nukehub-dev/nukelab-frontend:rehearsal-demo-candidate"]="sha256:frontend-rehearsal"
-output="$WORK/rehearsal-digest.out"
-run_pre_upgrade "$output" || fail "a digest tied to the configured pin must pass"
+IMAGE_IDS["ghcr.io/nukehub-dev/nukelab-frontend:2.4.1"]="sha256:frontend-rehearsal"
+output="$WORK/rehearsal-alias-tag.out"
+run_pre_upgrade "$output" || fail "a rehearsal alias tied to the expected-version tag must pass"
 assert_contains "$output" "images=pass"
-assert_contains "$output" "Candidate frontend image is tied to the configured release pin: rehearsal-demo-candidate"
+assert_contains "$output" "Candidate frontend image matches the requested release: 2.4.1 (verified by local tag)"
 
-# A frontend digest that cannot be tied to the configured pin fails with an
-# actionable message.
-IMAGE_IDS["$REF_FRONTEND"]="sha256:frontend-unverified"
-output="$WORK/unverified-frontend-digest.out"
+# A rehearsal alias without either form of release evidence fails; the
+# configured alias alone is not proof.
+REF_FRONTEND="ghcr.io/nukehub-dev/nukelab-frontend:rehearsal-other-candidate"
+: > "$ENGINE_LOG"
+output="$WORK/rehearsal-alias-unverified.out"
 if run_pre_upgrade "$output"; then
-    fail "an unverified frontend digest must fail"
+    fail "a rehearsal alias without release evidence must fail"
 fi
-assert_contains "$output" "Candidate frontend image is stale or not tied to the configured release pin: pin=rehearsal-demo-candidate for service: frontend"
-assert_contains "$output" "tag the verified frontend image with that pin"
+assert_contains "$output" "Candidate frontend image does not match the requested release: expected=2.4.1 for service: frontend"
+assert_contains "$output" "images=fail"
+assert_no_pull
 clear_image_maps
 reset_candidate_refs
 NUKELAB_IMAGE_TAG="2.4.1"
