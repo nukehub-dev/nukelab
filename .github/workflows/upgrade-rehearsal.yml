@@ -41,7 +41,6 @@ jobs:
       CONTAINER_ENGINE: docker
       COMPOSE: /usr/local/libexec/docker-compose-2.26.1
       REHEARSAL_PROJECT: nukelab-rehearsal-ci
-      REHEARSAL_WORK_DIR: ${{ runner.temp }}/upgrade-rehearsal
       REHEARSAL_PREVIOUS_VERSION: ${{ inputs.previous_version }}
       REHEARSAL_CANDIDATE_VERSION: ${{ inputs.candidate_version }}
       REHEARSAL_INJECT: ${{ inputs.inject }}
@@ -49,6 +48,9 @@ jobs:
       REHEARSAL_REQUIRE_SHARED_OVERRIDES: "true"
       REHEARSAL_REQUIRE_INJECTION_PASS: "true"
     steps:
+      - name: Set rehearsal work directory
+        run: printf 'REHEARSAL_WORK_DIR=%s/upgrade-rehearsal\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
       - name: Checkout
         uses: actions/checkout@v6
 

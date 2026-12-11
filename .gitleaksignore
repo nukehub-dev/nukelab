@@ -1,0 +1,4 @@
+# Synthetic JWT values used only by the isolated upgrade rehearsal and its
+# networkless worker settings test. Each fingerprint identifies one finding.
+182dd0c805d2284f96993b27c2337612c2dc5ed5:scripts/ci/upgrade-rehearsal.sh:generic-api-key:550
+182dd0c805d2284f96993b27c2337612c2dc5ed5:scripts/ci/upgrade-rehearsal.sh:generic-api-key:1811

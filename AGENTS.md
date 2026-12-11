@@ -302,6 +302,9 @@ fixtures.
 
 ### CI/CD supply-chain checks
 
+The two entries in `.gitleaksignore` identify synthetic JWT fixtures in the
+isolated upgrade rehearsal's history. The scan still applies to other findings.
+
 The security command supports optional supply-chain checks:
 
 - `./nukelabctl security --check-base-images` — fail if external Dockerfile
