@@ -226,9 +226,11 @@ REHEARSAL_CHECK_MAINTENANCE_BACKEND_HEALTH=pass
 REHEARSAL_CHECK_MAINTENANCE_CELERY_START=pass
 REHEARSAL_CHECK_MAINTENANCE_WORKER_HEARTBEAT=pass
 REHEARSAL_CHECK_MAINTENANCE_LOCAL_DOCTOR=pass
+REHEARSAL_CHECK_MAINTENANCE_LOCAL_DOCTOR_STRICT=pass
 REHEARSAL_CHECK_MAINTENANCE_PRIVATE_CLEAR=pass
 REHEARSAL_CHECK_MAINTENANCE_PUBLIC_CLOSED=pass
 REHEARSAL_CHECK_MAINTENANCE_PUBLIC_VERIFIED=pass
+REHEARSAL_CHECK_MAINTENANCE_FRONTEND_READY=pass
 REHEARSAL_CHECK_FORWARD_FIXTURE_WRITE=pass
 REHEARSAL_CHECK_PRE_UPGRADE=pass
 REHEARSAL_SETTINGS_PREVIOUS=pass
@@ -504,17 +506,20 @@ assert_contains "$COLD_SUMMARY" "REHEARSAL_CHECK_COLD_MAINTENANCE=pass" "cold ma
 assert_contains "$COLD_SUMMARY" "REHEARSAL_CHECK_MAINTENANCE_BACKEND_HEALTH=pass" "maintenance backend health check"
 assert_contains "$COLD_SUMMARY" "REHEARSAL_CHECK_MAINTENANCE_CELERY_START=pass" "maintenance Celery start check"
 assert_contains "$COLD_SUMMARY" "REHEARSAL_CHECK_MAINTENANCE_LOCAL_DOCTOR=pass" "maintenance local doctor check"
+assert_contains "$COLD_SUMMARY" "REHEARSAL_CHECK_MAINTENANCE_LOCAL_DOCTOR_STRICT=pass" "post-clear local doctor check"
 assert_contains "$COLD_SUMMARY" "REHEARSAL_CHECK_MAINTENANCE_PUBLIC_CLOSED=pass" "closed-ingress check"
 assert_contains "$COLD_SUMMARY" "REHEARSAL_CHECK_MAINTENANCE_PRIVATE_CLEAR=pass" "private clear check"
-assert_contains "$COLD_SUMMARY" "REHEARSAL_CHECK_MAINTENANCE_PUBLIC_VERIFIED=pass" "public recovery check"
+assert_contains "$COLD_SUMMARY" "REHEARSAL_CHECK_MAINTENANCE_PUBLIC_VERIFIED=pass
+REHEARSAL_CHECK_MAINTENANCE_FRONTEND_READY=pass" "public recovery check"
 [ -e "$COLD_CLEAR_MARKER" ] || fail "private maintenance clear was not invoked"
 assert_contains "$COLD_DOCTOR_LOG" "local doctor" "local doctor ran with ingress closed"
 assert_contains "$COLD_COMPOSE_LOG" "stop -t 20 backend celery-worker celery-beat" "candidate services stopped before cold start"
 assert_contains "$COLD_COMPOSE_LOG" "up -d --no-build --pull never backend celery-worker celery-beat" "candidate services started from stopped containers"
-assert_contains "$COLD_COMPOSE_LOG" "up -d --no-build --pull never frontend traefik" "ingress reopened after clearing maintenance"
+assert_contains "$COLD_COMPOSE_LOG" "up -d --no-build --pull never frontend" "frontend started before ingress"
+assert_contains "$COLD_COMPOSE_LOG" "up -d --no-build --pull never traefik" "ingress reopened after the frontend check"
 stop_line="$(grep -n 'stop -t 20 backend celery-worker celery-beat' "$COLD_COMPOSE_LOG" | cut -d: -f1)"
 start_line="$(grep -n 'up -d --no-build --pull never backend celery-worker celery-beat' "$COLD_COMPOSE_LOG" | cut -d: -f1)"
-ingress_line="$(grep -n 'up -d --no-build --pull never frontend traefik' "$COLD_COMPOSE_LOG" | cut -d: -f1)"
+ingress_line="$(grep -n 'up -d --no-build --pull never traefik' "$COLD_COMPOSE_LOG" | cut -d: -f1)"
 [ "$stop_line" -lt "$start_line" ] || fail "candidate services are not stopped before the cold start"
 [ "$start_line" -lt "$ingress_line" ] || fail "ingress is opened before the candidate cold start"
 pass "cold maintenance startup sequence order"
@@ -608,8 +613,10 @@ CHECKPOINT_SUMMARY="$TMP_ROOT/checkpoint-summary.env"
     DB_NAME=nukelab
     _compose() {
         case " $* " in
-            *" pg_dump "*) printf 'FAKE-CUSTOM-ARCHIVE\n' ;;
-            *" pg_restore --list "*) cat > /dev/null ;;
+            *" pg_dump "*) printf 'FAKE-SQL-DUMP\n' ;;
+            *" CREATE DATABASE "*) return 0 ;;
+            *" DROP DATABASE "*) return 0 ;;
+            *" -f - "*) cat > /dev/null ;;
             *) return 1 ;;
         esac
     }

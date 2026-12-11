@@ -1974,12 +1974,49 @@ _cold_start_maintenance() {
     _record_check maintenance_private_clear pass
     ok "Maintenance cleared through the private tested path"
 
-    if ! _compose up -d --no-build --pull never frontend traefik >> "$log" 2>&1; then
-        printf '[FAIL] frontend/traefik did not start after maintenance cleared\n' >> "$log"
+    local strict_doctor_log="$EVIDENCE_DIR/doctor-post-upgrade-maintenance-strict.log"
+    if _ctl_enabled; then
+        if _run_logged "$strict_doctor_log" _run_ctl_bounded_local "$REHEARSAL_PUBLIC_TIMEOUT_SECONDS" \
+            doctor --post-upgrade --expected-version "$REHEARSAL_CANDIDATE_VERSION"; then
+            _record_check maintenance_local_doctor_strict pass
+            ok "Local shipped verifier passed after maintenance cleared without --allow-maintenance"
+        else
+            _record_check maintenance_local_doctor_strict fail
+            printf '[FAIL] local verifier failed after maintenance cleared (lingering maintenance?)\n' >> "$log"
+            if _is_true "$REHEARSAL_STRICT"; then
+                return 1
+            fi
+            warn "Local verifier failed after maintenance cleared in diagnostic mode"
+        fi
+    else
+        _record_check maintenance_local_doctor_strict skipped
+        if _is_true "$REHEARSAL_STRICT"; then
+            printf '[FAIL] strict rehearsal requires the post-clear local verifier\n' >> "$log"
+            return 1
+        fi
+    fi
+
+    if ! _compose up -d --no-build --pull never frontend >> "$log" 2>&1; then
+        printf '[FAIL] frontend did not start after maintenance cleared\n' >> "$log"
         return 1
     fi
-    if ! _wait_running 180 "${PROJECT}-frontend" "${PROJECT}-traefik"; then
-        printf '[FAIL] frontend/traefik containers are not running\n' >> "$log"
+    if ! _wait_running 180 "${PROJECT}-frontend"; then
+        printf '[FAIL] frontend container is not running\n' >> "$log"
+        return 1
+    fi
+    if ! _wait_container_healthy 180 "${PROJECT}-frontend"; then
+        printf '[FAIL] frontend did not report healthy\n' >> "$log"
+        return 1
+    fi
+    _record_check maintenance_frontend_ready pass
+    ok "Candidate frontend is running and healthy before ingress opens"
+
+    if ! _compose up -d --no-build --pull never traefik >> "$log" 2>&1; then
+        printf '[FAIL] Traefik did not start after the frontend check\n' >> "$log"
+        return 1
+    fi
+    if ! _wait_running 180 "${PROJECT}-traefik"; then
+        printf '[FAIL] Traefik container is not running\n' >> "$log"
         return 1
     fi
     if ! _wait_public "$REHEARSAL_CANDIDATE_VERSION" "$REHEARSAL_PUBLIC_TIMEOUT_SECONDS"; then
@@ -2823,14 +2860,33 @@ _capture_checkpoint() {
         _record_check checkpoint fail
         die "Injected checkpoint failure before candidate writer"
     fi
-    _compose exec -T postgres pg_dump -Fc -U "$DB_USER" -d "$DB_NAME" --no-owner --no-privileges \
+    _compose exec -T postgres pg_dump -U "$DB_USER" -d "$DB_NAME" --no-owner --no-privileges \
         > "$path" || die "pg_dump checkpoint failed; refusing to start a candidate writer"
     [ -s "$path" ] || die "pg_dump checkpoint is empty; refusing to start a candidate writer"
-    if ! _compose exec -T postgres pg_restore --list < "$path" > /dev/null 2>&1; then
+
+    # The shipped nukelabctl restore path expects plain SQL. Prove the dump is
+    # readable by loading it into a throwaway database in the same isolated
+    # PostgreSQL container, then remove that database.
+    local verify_db="nukelab_checkpoint_verify_$$"
+    if ! _compose exec -T postgres psql -U "$DB_USER" -d postgres \
+        -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS ${verify_db}" > /dev/null 2>&1 \
+        || ! _compose exec -T postgres psql -U "$DB_USER" -d postgres \
+            -v ON_ERROR_STOP=1 -c "CREATE DATABASE ${verify_db}" > /dev/null 2>&1; then
+        rm -f "$path"
+        _record_check checkpoint_verified fail
+        die "Checkpoint verification database could not be created; refusing to start a candidate writer"
+    fi
+    if ! _compose exec -T postgres psql -U "$DB_USER" -d "$verify_db" \
+        -v ON_ERROR_STOP=1 -q -f - < "$path" > /dev/null 2>&1; then
+        _compose exec -T postgres psql -U "$DB_USER" -d postgres \
+            -c "DROP DATABASE IF EXISTS ${verify_db}" > /dev/null 2>&1 || true
         rm -f "$path"
         _record_check checkpoint_verified fail
         die "Checkpoint archive is not readable; refusing to start a candidate writer"
     fi
+    _compose exec -T postgres psql -U "$DB_USER" -d postgres \
+        -c "DROP DATABASE IF EXISTS ${verify_db}" > /dev/null 2>&1 || true
+
     local hash
     hash="$(sha256sum "$path" | awk '{ print $1 }')"
     _summary_set REHEARSAL_CHECKPOINT_FILE "$CHECKPOINT_FILE"
@@ -3298,10 +3354,11 @@ _verify_summary_files() {
                 maintenance_backend_health maintenance_celery_start
                 maintenance_worker_heartbeat maintenance_private_clear
                 maintenance_public_closed maintenance_public_verified
+                maintenance_frontend_ready
                 forward_fixture_write
             )
             if [ "$strict_value" = "true" ]; then
-                required_checks+=(pre_upgrade maintenance_local_doctor)
+                required_checks+=(pre_upgrade maintenance_local_doctor maintenance_local_doctor_strict)
                 if [ "$(_summary_get REHEARSAL_INJECT_HISTORICAL_HEARTBEAT || true)" = "true" ]; then
                     required_checks+=(historical_heartbeat_rejected historical_heartbeat_registered)
                 fi

@@ -53,8 +53,8 @@ section.
 - The upgrade rehearsal runs in strict mode by default and requires the shipped
   preflight, migration and post-upgrade verifier; skips and direct-migration
   fallbacks fail the release rehearsal. It stops and verifies ingress and
-  writers before the checkpoint, uses a custom-format checkpoint verified with
-  `pg_restore`, uses `--pull never` for targeted startup, exercises busy and
+  writers before the checkpoint, uses the shipped plain-SQL checkpoint verified by loading it into a
+  scratch database, uses `--pull never` for targeted startup, exercises busy and
   drained preflight, cold maintenance, historical-heartbeat rejection, private
   clear and public recovery, and records lifecycle state at each gate.
 - Application image publication in CI now depends on the shell lint and script
