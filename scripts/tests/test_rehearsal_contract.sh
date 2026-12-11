@@ -213,6 +213,8 @@ REHEARSAL_CHECK_FORWARD=pass
 REHEARSAL_CHECK_WORKER_HEARTBEAT=pass
 REHEARSAL_CHECK_PUBLIC_VERSION=pass
 REHEARSAL_CHECK_CHECKPOINT=pass
+REHEARSAL_CHECK_CHECKPOINT_VERIFIED=pass
+REHEARSAL_CHECK_INGRESS_STOP=pass
 REHEARSAL_CHECK_SCHEMA_HEAD=pass
 REHEARSAL_CHECK_SETTINGS_CONTRACT=pass
 REHEARSAL_CHECK_WORKER_SESSION_CONFIG=pass
@@ -508,11 +510,11 @@ assert_contains "$COLD_SUMMARY" "REHEARSAL_CHECK_MAINTENANCE_PUBLIC_VERIFIED=pas
 [ -e "$COLD_CLEAR_MARKER" ] || fail "private maintenance clear was not invoked"
 assert_contains "$COLD_DOCTOR_LOG" "local doctor" "local doctor ran with ingress closed"
 assert_contains "$COLD_COMPOSE_LOG" "stop -t 20 backend celery-worker celery-beat" "candidate services stopped before cold start"
-assert_contains "$COLD_COMPOSE_LOG" "up -d --no-build backend celery-worker celery-beat" "candidate services started from stopped containers"
-assert_contains "$COLD_COMPOSE_LOG" "up -d --no-build frontend traefik" "ingress reopened after clearing maintenance"
+assert_contains "$COLD_COMPOSE_LOG" "up -d --no-build --pull never backend celery-worker celery-beat" "candidate services started from stopped containers"
+assert_contains "$COLD_COMPOSE_LOG" "up -d --no-build --pull never frontend traefik" "ingress reopened after clearing maintenance"
 stop_line="$(grep -n 'stop -t 20 backend celery-worker celery-beat' "$COLD_COMPOSE_LOG" | cut -d: -f1)"
-start_line="$(grep -n 'up -d --no-build backend celery-worker celery-beat' "$COLD_COMPOSE_LOG" | cut -d: -f1)"
-ingress_line="$(grep -n 'up -d --no-build frontend traefik' "$COLD_COMPOSE_LOG" | cut -d: -f1)"
+start_line="$(grep -n 'up -d --no-build --pull never backend celery-worker celery-beat' "$COLD_COMPOSE_LOG" | cut -d: -f1)"
+ingress_line="$(grep -n 'up -d --no-build --pull never frontend traefik' "$COLD_COMPOSE_LOG" | cut -d: -f1)"
 [ "$stop_line" -lt "$start_line" ] || fail "candidate services are not stopped before the cold start"
 [ "$start_line" -lt "$ingress_line" ] || fail "ingress is opened before the candidate cold start"
 pass "cold maintenance startup sequence order"
@@ -544,6 +546,97 @@ if (
     fail "cold maintenance accepted public traffic with ingress closed"
 fi
 pass "cold maintenance rejects public traffic while ingress is closed"
+
+# ── Stop and checkpoint gates ──────────────────────────────────────────────
+
+STOP_SUMMARY="$TMP_ROOT/stop-summary.env"
+: > "$STOP_SUMMARY"
+(
+    SUMMARY_ENV="$STOP_SUMMARY"
+    EVIDENCE_DIR="$TMP_ROOT/stop-evidence"
+    mkdir -p "$EVIDENCE_DIR"
+    PROJECT="nukelab-rehearsal-contract"
+    _compose() { return 0; }
+    _container_running() { return 1; }
+    _stop_writers
+) || fail "a clean writer stop should pass"
+assert_contains "$STOP_SUMMARY" "REHEARSAL_CHECK_INGRESS_STOP=pass" "ingress stop recorded"
+assert_contains "$STOP_SUMMARY" "REHEARSAL_WRITERS_STOPPED_EPOCH=" "writer stop epoch recorded"
+assert_contains "$TMP_ROOT/stop-evidence/lifecycle-state.log" \
+    "writers_stopped backend=stopped" "writer lifecycle state recorded"
+
+STOP_FAIL_SUMMARY="$TMP_ROOT/stop-fail-summary.env"
+: > "$STOP_FAIL_SUMMARY"
+if (
+    SUMMARY_ENV="$STOP_FAIL_SUMMARY"
+    EVIDENCE_DIR="$TMP_ROOT/stop-fail-evidence"
+    mkdir -p "$EVIDENCE_DIR"
+    PROJECT="nukelab-rehearsal-contract"
+    REHEARSAL_INJECT_STOP_FAILURE=true
+    _compose() { return 0; }
+    _container_running() { return 1; }
+    _stop_writers
+); then
+    fail "injected ingress stop failure unexpectedly succeeded"
+fi
+assert_contains "$STOP_FAIL_SUMMARY" "REHEARSAL_CHECK_INGRESS_STOP=fail" "injected stop failure recorded"
+
+STOP_CMD_FAIL_SUMMARY="$TMP_ROOT/stop-cmd-fail-summary.env"
+: > "$STOP_CMD_FAIL_SUMMARY"
+if (
+    SUMMARY_ENV="$STOP_CMD_FAIL_SUMMARY"
+    EVIDENCE_DIR="$TMP_ROOT/stop-cmd-fail-evidence"
+    mkdir -p "$EVIDENCE_DIR"
+    PROJECT="nukelab-rehearsal-contract"
+    _compose() { return 1; }
+    _container_running() { return 1; }
+    _stop_writers
+); then
+    fail "a failing stop command unexpectedly succeeded"
+fi
+assert_contains "$STOP_CMD_FAIL_SUMMARY" "REHEARSAL_CHECK_INGRESS_STOP=fail" "stop command failure recorded"
+
+CHECKPOINT_SUMMARY="$TMP_ROOT/checkpoint-summary.env"
+: > "$CHECKPOINT_SUMMARY"
+(
+    SUMMARY_ENV="$CHECKPOINT_SUMMARY"
+    EVIDENCE_DIR="$TMP_ROOT/checkpoint-evidence"
+    mkdir -p "$EVIDENCE_DIR"
+    WORK_DIR="$TMP_ROOT/checkpoint-work"
+    mkdir -p "$WORK_DIR"
+    DB_USER=nukelab
+    DB_NAME=nukelab
+    _compose() {
+        case " $* " in
+            *" pg_dump "*) printf 'FAKE-CUSTOM-ARCHIVE\n' ;;
+            *" pg_restore --list "*) cat > /dev/null ;;
+            *) return 1 ;;
+        esac
+    }
+    _capture_checkpoint
+) || fail "a readable checkpoint should pass"
+assert_contains "$CHECKPOINT_SUMMARY" "REHEARSAL_CHECKPOINT_VERIFIED=pass" "checkpoint verification recorded"
+
+CHECKPOINT_FAIL_SUMMARY="$TMP_ROOT/checkpoint-fail-summary.env"
+: > "$CHECKPOINT_FAIL_SUMMARY"
+if (
+    SUMMARY_ENV="$CHECKPOINT_FAIL_SUMMARY"
+    EVIDENCE_DIR="$TMP_ROOT/checkpoint-fail-evidence"
+    mkdir -p "$EVIDENCE_DIR"
+    WORK_DIR="$TMP_ROOT/checkpoint-fail-work"
+    mkdir -p "$WORK_DIR"
+    REHEARSAL_INJECT_CHECKPOINT_FAILURE=true
+    _compose() { return 0; }
+    _capture_checkpoint
+); then
+    fail "injected checkpoint failure unexpectedly succeeded"
+fi
+assert_contains "$CHECKPOINT_FAIL_SUMMARY" "REHEARSAL_CHECK_CHECKPOINT=fail" "injected checkpoint failure recorded"
+if grep -Fq -- '--pull never' "$REHEARSAL"; then
+    pass "targeted Compose startup uses --pull never"
+else
+    fail "targeted Compose startup is missing --pull never"
+fi
 
 # ── Rendered overlay guard ─────────────────────────────────────────────────
 

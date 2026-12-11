@@ -77,9 +77,11 @@ jobs:
             "nukelab-rehearsal-previous-frontend:${REHEARSAL_PREVIOUS_VERSION}"
           docker build \
             --build-arg "APP_VERSION=${REHEARSAL_CANDIDATE_VERSION}" \
+            --label "org.opencontainers.image.version=${REHEARSAL_CANDIDATE_VERSION}" \
             -t "nukelab-rehearsal-candidate-backend:${REHEARSAL_CANDIDATE_VERSION}" \
             ./backend
           docker build \
+            --label "org.opencontainers.image.version=${REHEARSAL_CANDIDATE_VERSION}" \
             -t "nukelab-rehearsal-candidate-frontend:${REHEARSAL_CANDIDATE_VERSION}" \
             ./frontend
 

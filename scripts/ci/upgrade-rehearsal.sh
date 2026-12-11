@@ -49,6 +49,9 @@
 #   REHEARSAL_STRICT=true|false          Default: true (release requirement)
 #   REHEARSAL_CTL_MODE=auto|nukelabctl|compose
 #   REHEARSAL_FORCE_DB_MIGRATE_FAILURE   Test-only strict-failure injection
+#   REHEARSAL_INJECT_STOP_FAILURE=true  Test-only ingress-stop failure
+#   REHEARSAL_INJECT_CHECKPOINT_FAILURE=true
+#                                        Test-only checkpoint failure
 #   REHEARSAL_DB_MIGRATE_TIMEOUT_SECONDS Default: 600
 #   REHEARSAL_REQUIRE_INJECTION_PASS     Default: true
 #   REHEARSAL_REQUIRE_SHARED_OVERRIDES   Default: false
@@ -85,6 +88,8 @@ REHEARSAL_PGBOUNCER_PORT="${REHEARSAL_PGBOUNCER_PORT:-16432}"
 REHEARSAL_STRICT="${REHEARSAL_STRICT:-true}"
 REHEARSAL_CTL_MODE="${REHEARSAL_CTL_MODE:-auto}"
 REHEARSAL_FORCE_DB_MIGRATE_FAILURE="${REHEARSAL_FORCE_DB_MIGRATE_FAILURE:-false}"
+REHEARSAL_INJECT_STOP_FAILURE="${REHEARSAL_INJECT_STOP_FAILURE:-false}"
+REHEARSAL_INJECT_CHECKPOINT_FAILURE="${REHEARSAL_INJECT_CHECKPOINT_FAILURE:-false}"
 REHEARSAL_DB_MIGRATE_TIMEOUT_SECONDS="${REHEARSAL_DB_MIGRATE_TIMEOUT_SECONDS:-600}"
 REHEARSAL_REQUIRE_INJECTION_PASS="${REHEARSAL_REQUIRE_INJECTION_PASS:-true}"
 REHEARSAL_REQUIRE_SHARED_OVERRIDES="${REHEARSAL_REQUIRE_SHARED_OVERRIDES:-false}"
@@ -187,6 +192,8 @@ Controls:
   REHEARSAL_STRICT=true|false          Default: true; shipped paths are required
   REHEARSAL_CTL_MODE=auto|nukelabctl|compose
   REHEARSAL_FORCE_DB_MIGRATE_FAILURE   Test-only strict-migration failure path
+  REHEARSAL_INJECT_STOP_FAILURE        Test-only ingress-stop failure
+  REHEARSAL_INJECT_CHECKPOINT_FAILURE  Test-only checkpoint failure
   REHEARSAL_DB_MIGRATE_TIMEOUT_SECONDS Default: 600
   REHEARSAL_REQUIRE_INJECTION_PASS     Default: true
   REHEARSAL_REQUIRE_SHARED_OVERRIDES   Default: false
@@ -411,6 +418,8 @@ _init_summary() {
     _summary_set REHEARSAL_HTTPS_PORT "$REHEARSAL_HTTPS_PORT"
     _summary_set REHEARSAL_STRICT "$REHEARSAL_STRICT"
     _summary_set REHEARSAL_FORCE_DB_MIGRATE_FAILURE "$REHEARSAL_FORCE_DB_MIGRATE_FAILURE"
+    _summary_set REHEARSAL_INJECT_STOP_FAILURE "$REHEARSAL_INJECT_STOP_FAILURE"
+    _summary_set REHEARSAL_INJECT_CHECKPOINT_FAILURE "$REHEARSAL_INJECT_CHECKPOINT_FAILURE"
     _summary_set REHEARSAL_COMMIT "$(_git_value rev-parse HEAD)"
     _summary_set REHEARSAL_COMMIT_SHORT "$(_git_value rev-parse --short HEAD)"
     _summary_set REHEARSAL_COMPOSE_EXECUTABLE "${COMPOSE_CMD:-${COMPOSE:-}}"
@@ -1158,7 +1167,7 @@ _run_db_migrate() {
         # The documented path recreates only the backend from the candidate
         # image before db-migrate; do the same so the shipped command has a
         # running backend and the candidate Alembic scripts.
-        if ! _compose up -d --no-deps backend >> "$log" 2>&1 \
+        if ! _compose up -d --no-deps --no-build --pull never --force-recreate backend >> "$log" 2>&1 \
             || ! _wait_running 120 "${PROJECT}-backend"; then
             _summary_set REHEARSAL_DB_MIGRATE_MODE backend-start-failed
             printf '[FAIL] candidate backend did not start for db-migrate\n' >> "$log"
@@ -1407,10 +1416,10 @@ _stack_services() {
 }
 
 _start_infra() {
-    _compose up -d --no-build postgres redis
+    _compose up -d --no-build --pull never postgres redis
     _wait_for_postgres 120 || die "PostgreSQL did not become ready"
     if [ "$PGBOUNCER_ENABLED" = "true" ]; then
-        _compose up -d --no-build pgbouncer
+        _compose up -d --no-build --pull never pgbouncer
     fi
     ok "Infrastructure services started"
 }
@@ -1418,31 +1427,82 @@ _start_infra() {
 _start_stack() {
     local -a services
     read -ra services <<< "$(_stack_services)"
-    _compose up -d --no-build "${services[@]}"
+    _compose up -d --no-build --pull never "${services[@]}"
 }
 
 _recreate_app_services() {
-    _compose up -d --no-build --force-recreate \
+    _compose up -d --no-build --pull never --force-recreate \
         backend celery-worker celery-beat frontend
-    _compose up -d --no-build traefik
+    _compose up -d --no-build --pull never traefik
+}
+
+_record_lifecycle_state() {
+    local gate="$1"
+    shift
+    local log="$EVIDENCE_DIR/lifecycle-state.log"
+    local service state
+    for service in "$@"; do
+        state="stopped"
+        if _container_running "${PROJECT}-${service}"; then
+            state="running"
+        fi
+        printf '%s %s=%s\n' "$gate" "$service" "$state" >> "$log"
+    done
+}
+
+_assert_stopped() {
+    local gate="$1"
+    shift
+    local service
+    for service in "$@"; do
+        if _container_running "${PROJECT}-${service}"; then
+            _record_check "${gate}_${service}_stopped" fail
+            die "Refusing to continue: ${service} is still running at gate ${gate}"
+        fi
+    done
 }
 
 _stop_writers() {
     local first_stop=""
     local service
+    local stop_log="$EVIDENCE_DIR/lifecycle-stop.log"
+    : > "$stop_log"
+    : > "$EVIDENCE_DIR/lifecycle-state.log"
+
+    if _is_true "${REHEARSAL_INJECT_STOP_FAILURE:-false}"; then
+        _record_check ingress_stop fail
+        die "Injected ingress stop failure before candidate writer"
+    fi
+
+    # Close ingress first, then prove it is stopped before touching writers.
+    if ! _compose stop -t 10 traefik >> "$stop_log" 2>&1; then
+        _record_check ingress_stop fail
+        die "Failed to stop Traefik; ingress state is unknown"
+    fi
+    _assert_stopped ingress traefik
+    _record_check ingress_stop pass
+    _summary_set REHEARSAL_INGRESS_STOPPED_EPOCH "$(_now)"
+    _record_lifecycle_state ingress_stopped traefik
+
     for service in celery-worker celery-beat backend frontend; do
-        _compose stop -t 20 "$service" > /dev/null 2>&1 || true
+        if ! _compose stop -t 20 "$service" >> "$stop_log" 2>&1; then
+            _record_check "stop_${service}" fail
+            die "Failed to stop ${service}; refusing to start a candidate writer"
+        fi
         if [ -z "$first_stop" ]; then
             first_stop="$(_now)"
         fi
+        _record_check "stop_${service}" pass
     done
-    _compose stop -t 10 traefik > /dev/null 2>&1 || true
+    _assert_stopped writers celery-worker celery-beat backend frontend
     _summary_set REHEARSAL_FIRST_WRITER_STOP_EPOCH "$first_stop"
+    _summary_set REHEARSAL_WRITERS_STOPPED_EPOCH "$(_now)"
+    _record_lifecycle_state writers_stopped celery-worker celery-beat backend frontend traefik
     ok "Writers and ingress stopped (first writer stop: ${first_stop})"
 }
 
 _start_traefik() {
-    _compose up -d --no-build traefik > /dev/null
+    _compose up -d --no-build --pull never traefik > /dev/null
 }
 
 _container_running() {
@@ -1710,10 +1770,16 @@ _cold_start_maintenance() {
     _record_check maintenance_persisted "$(_summary_get REHEARSAL_CHECK_MAINTENANCE_PERSISTED || true)"
 
     say "Forward: cold-starting candidate services with persisted maintenance"
-    _compose stop -t 20 backend celery-worker celery-beat >> "$log" 2>&1 || true
-    _compose stop -t 10 traefik frontend >> "$log" 2>&1 || true
+    if ! _compose stop -t 20 backend celery-worker celery-beat >> "$log" 2>&1; then
+        printf '[FAIL] candidate writer stop failed before cold maintenance\n' >> "$log"
+        return 1
+    fi
+    if ! _compose stop -t 10 traefik frontend >> "$log" 2>&1; then
+        printf '[FAIL] ingress/frontend stop failed before cold maintenance\n' >> "$log"
+        return 1
+    fi
     _assert_ingress_stopped
-    if ! _compose up -d --no-build backend celery-worker celery-beat >> "$log" 2>&1; then
+    if ! _compose up -d --no-build --pull never backend celery-worker celery-beat >> "$log" 2>&1; then
         printf '[FAIL] candidate services did not start from stopped containers\n' >> "$log"
         return 1
     fi
@@ -1786,7 +1852,7 @@ _cold_start_maintenance() {
     _record_check maintenance_private_clear pass
     ok "Maintenance cleared through the private tested path"
 
-    if ! _compose up -d --no-build frontend traefik >> "$log" 2>&1; then
+    if ! _compose up -d --no-build --pull never frontend traefik >> "$log" 2>&1; then
         printf '[FAIL] frontend/traefik did not start after maintenance cleared\n' >> "$log"
         return 1
     fi
@@ -2631,15 +2697,26 @@ _capture_checkpoint() {
     stamp="$(date -u +%Y%m%dT%H%M%SZ)"
     CHECKPOINT_FILE="checkpoint-${stamp}.dump"
     local path="$WORK_DIR/$CHECKPOINT_FILE"
-    _compose exec -T postgres pg_dump -U "$DB_USER" -d "$DB_NAME" --no-owner --no-privileges \
-        > "$path" || die "pg_dump checkpoint failed"
-    [ -s "$path" ] || die "pg_dump checkpoint is empty"
+    if _is_true "${REHEARSAL_INJECT_CHECKPOINT_FAILURE:-false}"; then
+        _record_check checkpoint fail
+        die "Injected checkpoint failure before candidate writer"
+    fi
+    _compose exec -T postgres pg_dump -Fc -U "$DB_USER" -d "$DB_NAME" --no-owner --no-privileges \
+        > "$path" || die "pg_dump checkpoint failed; refusing to start a candidate writer"
+    [ -s "$path" ] || die "pg_dump checkpoint is empty; refusing to start a candidate writer"
+    if ! _compose exec -T postgres pg_restore --list < "$path" > /dev/null 2>&1; then
+        rm -f "$path"
+        _record_check checkpoint_verified fail
+        die "Checkpoint archive is not readable; refusing to start a candidate writer"
+    fi
     local hash
     hash="$(sha256sum "$path" | awk '{ print $1 }')"
     _summary_set REHEARSAL_CHECKPOINT_FILE "$CHECKPOINT_FILE"
     _summary_set REHEARSAL_CHECKPOINT_SHA256 "$hash"
+    _summary_set REHEARSAL_CHECKPOINT_VERIFIED pass
     _record_check checkpoint pass
-    ok "Checkpoint: ${CHECKPOINT_FILE} (sha256 ${hash})"
+    _record_check checkpoint_verified pass
+    ok "Checkpoint verified: ${CHECKPOINT_FILE} (sha256 ${hash})"
 }
 
 cmd_forward() {
@@ -3093,12 +3170,13 @@ _verify_summary_files() {
             local required_check
             local -a required_checks=(
                 prepare initial_schema forward worker_heartbeat public_version
-                checkpoint schema_head settings_contract worker_session_config
-                candidate_migration live_work_guard_block cold_maintenance
-                maintenance_persisted maintenance_backend_health
-                maintenance_celery_start maintenance_worker_heartbeat
-                maintenance_private_clear maintenance_public_closed
-                maintenance_public_verified forward_fixture_write
+                checkpoint checkpoint_verified schema_head settings_contract
+                worker_session_config candidate_migration live_work_guard_block
+                ingress_stop cold_maintenance maintenance_persisted
+                maintenance_backend_health maintenance_celery_start
+                maintenance_worker_heartbeat maintenance_private_clear
+                maintenance_public_closed maintenance_public_verified
+                forward_fixture_write
             )
             if [ "$strict_value" = "true" ]; then
                 required_checks+=(pre_upgrade maintenance_local_doctor)
