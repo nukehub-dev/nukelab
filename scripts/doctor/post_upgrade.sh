@@ -44,6 +44,53 @@ _doctor_post_short_image_id() {
     echo "${digest:0:12}"
 }
 
+_doctor_post_short_container_id() {
+    echo "${1:0:12}"
+}
+
+# Validate an engine-reported container ID in the heartbeat writer's recorded
+# representation. Docker's API (used by the writer) and CLI both report the
+# full 64-character lowercase hex ID; accept the optional CLI sha256: prefix
+# but normalize it away before comparing or interpolating into SQL.
+_doctor_post_worker_container_id() {
+    local id="${1#sha256:}"
+    [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s\n' "$id"
+}
+
+# Validate the exact State.StartedAt string recorded by the heartbeat writer.
+# Docker reports UTC RFC 3339 timestamps; a zero timestamp means the container
+# exists but has never started.
+_doctor_post_worker_started_at() {
+    [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$ ]] || return 1
+    case "$1" in
+        0001-01-01T00:00:00*) return 1 ;;
+    esac
+    printf '%s\n' "$1"
+}
+
+# Read the current worker's immutable engine identity without printing it.
+# Echoes "<full container id>|<State.StartedAt>" only for a running container;
+# incomplete identity, a stopped container, a failed inspect or a malformed
+# timestamp all return non-zero so readiness can fail closed.
+_doctor_post_worker_identity() {
+    local seconds raw id started running rest normalized_id normalized_started
+    seconds=$(_doctor_post_probe_timeout 10)
+    [ "$seconds" -gt 0 ] || return 1
+    if ! raw=$(_doctor_timeout "$seconds" "$CONTAINER_ENGINE" inspect \
+        "$(_doctor_container_name celery-worker)" \
+        --format '{{.Id}}|{{.State.StartedAt}}|{{.State.Running}}' \
+        2> /dev/null < /dev/null | tr -d '\r\n'); then
+        return 1
+    fi
+    IFS='|' read -r id started running rest <<< "$raw"
+    [ -z "${rest:-}" ] || return 1
+    [ "$running" = "true" ] || return 1
+    normalized_id=$(_doctor_post_worker_container_id "$id") || return 1
+    normalized_started=$(_doctor_post_worker_started_at "$started") || return 1
+    printf '%s|%s\n' "$normalized_id" "$normalized_started"
+}
+
 _doctor_post_image_tag() {
     local ref="$1"
     case "$ref" in
@@ -932,34 +979,69 @@ _doctor_post_check_worker() {
         return
     fi
 
+    # Bind readiness to this container incarnation, not to any recent row a
+    # former worker may have left behind. The writer records the full engine
+    # container ID and the exact State.StartedAt string; a restart keeps the
+    # ID but changes the start time.
+    local identity container_id container_started_at
+    if ! identity=$(_doctor_post_worker_identity); then
+        _DOCTOR_POST_WORKER_STATE="unavailable"
+        _doctor_fail "Celery worker container identity is unavailable; the running worker incarnation could not be confirmed (inspect failed, returned incomplete identity, or the worker is no longer running); check ./nukelabctl status"
+        return
+    fi
+    container_id="${identity%%|*}"
+    container_started_at="${identity#*|}"
+
     local stale="${_DOCTOR_WORKER_STALE:-20}"
+    if [[ ! "$stale" =~ ^[1-9][0-9]*$ ]]; then
+        stale=20
+    fi
     local row
     if ! row=$(_doctor_psql "
 SELECT
-    count(*) FILTER (WHERE state = 'running' AND single_process_container AND heartbeat_at >= (now() AT TIME ZONE 'UTC') - make_interval(secs => ${stale})),
+    count(*) FILTER (WHERE state = 'running' AND single_process_container AND schema_version = 'nukelab-journal/v1' AND heartbeat_at >= (now() AT TIME ZONE 'UTC') - make_interval(secs => ${stale}) AND container_id = '${container_id}' AND container_started_at = '${container_started_at}'),
     count(*) FILTER (WHERE state = 'running' AND single_process_container AND heartbeat_at < (now() AT TIME ZONE 'UTC') - make_interval(secs => ${stale})),
-    COALESCE(floor(EXTRACT(EPOCH FROM (now() AT TIME ZONE 'UTC') - max(heartbeat_at) FILTER (WHERE single_process_container))), -1)::bigint
+    count(*) FILTER (WHERE state = 'running' AND single_process_container AND heartbeat_at >= (now() AT TIME ZONE 'UTC') - make_interval(secs => ${stale}) AND (container_id IS DISTINCT FROM '${container_id}' OR container_started_at IS DISTINCT FROM '${container_started_at}')),
+    COALESCE(floor(EXTRACT(EPOCH FROM (now() AT TIME ZONE 'UTC') - max(heartbeat_at) FILTER (WHERE single_process_container AND container_id = '${container_id}' AND container_started_at = '${container_started_at}'))), -1)::bigint
 FROM worker_heartbeats"); then
         _DOCTOR_POST_WORKER_STATE="unavailable"
-        _doctor_fail "Celery worker heartbeat query failed; expected=fresh heartbeat within ${stale}s observed=unavailable"
+        _doctor_fail "Celery worker heartbeat query failed; expected=a fresh heartbeat from the current worker incarnation within ${stale}s observed=unavailable"
         return
     fi
 
-    local fresh=0 stale_count=0 age=-1
-    IFS='|' read -r fresh stale_count age <<< "$row"
+    # Re-inspect after the query so a worker replacement during verification
+    # cannot attribute a stale incarnation's row to the current container.
+    local reverified
+    if ! reverified=$(_doctor_post_worker_identity); then
+        _DOCTOR_POST_WORKER_STATE="changed"
+        _doctor_fail "Celery worker container changed or its identity became unavailable during heartbeat verification; re-run post-upgrade verification after the worker is stable"
+        return
+    fi
+    if [ "$reverified" != "$identity" ]; then
+        _DOCTOR_POST_WORKER_STATE="changed"
+        _doctor_fail "Celery worker container changed during heartbeat verification (container=$(_doctor_post_short_container_id "$container_id") -> $(_doctor_post_short_container_id "${reverified%%|*}")); readiness requires the current worker incarnation, re-run post-upgrade verification"
+        return
+    fi
+
+    local fresh=0 stale_count=0 other_fresh=0 age=-1
+    IFS='|' read -r fresh stale_count other_fresh age <<< "$row"
     fresh="${fresh:-0}"
     stale_count="${stale_count:-0}"
+    other_fresh="${other_fresh:-0}"
     age="${age:--1}"
 
     if [ "$fresh" -gt 0 ]; then
         _DOCTOR_POST_WORKER_STATE="pass"
-        _doctor_pass "Celery worker heartbeat is fresh (required before app readiness): fresh=${fresh} stale=${stale_count} last=$(_doctor_post_age_label "$age") (threshold=${stale}s)"
+        _doctor_pass "Celery worker heartbeat is fresh for the current worker incarnation (required before app readiness): container=$(_doctor_post_short_container_id "$container_id") age=$(_doctor_post_age_label "$age") threshold=${stale}s stale=${stale_count}"
+        if [ "$other_fresh" -gt 0 ]; then
+            _doctor_warn "${other_fresh} fresh Celery worker heartbeat row(s) belong to another container or an earlier start; they do not satisfy readiness"
+        fi
         if [ "$stale_count" -gt 0 ]; then
             _doctor_warn "${stale_count} stale Celery worker heartbeat row(s) remain; inspect only if they are unexpected"
         fi
     else
         _DOCTOR_POST_WORKER_STATE="stale"
-        _doctor_fail "No fresh Celery worker heartbeat: fresh=0 stale=${stale_count} last=$(_doctor_post_age_label "$age") (threshold=${stale}s); check ./nukelabctl logs celery-worker"
+        _doctor_fail "No fresh Celery worker heartbeat matches the running worker container and start time (required before app readiness): container=$(_doctor_post_short_container_id "$container_id") fresh=0 other_fresh=${other_fresh} stale=${stale_count} last=$(_doctor_post_age_label "$age") (threshold=${stale}s); check ./nukelabctl logs celery-worker"
     fi
 }
 

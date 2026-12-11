@@ -413,10 +413,18 @@ assert_contains "$output" "disable maintenance"
 assert_contains "$output" "api=maintenance"
 DOCTOR_ALLOW_MAINTENANCE=false
 
-# ─── Case 2e: a fresh worker heartbeat is required for app readiness ──────
+# ─── Case 2e: a heartbeat must match the running worker incarnation ───────
+
+WORKER_CONTAINER_ID="$(printf 'c%.0s' {1..64})"
+WORKER_STARTED_AT="2026-12-11T10:00:00.123456789Z"
+OTHER_CONTAINER_ID="$(printf 'd%.0s' {1..64})"
+OTHER_STARTED_AT="2026-12-11T09:00:00.000000001Z"
+WORKER_QUERY_FILE="$WORK/worker-query.sql"
 
 run_real_worker_check() {
-    local worker_row="$1" worker_running="$2" output="$3" state_file="$4"
+    local output="$1" state_file="$2" running="$3"
+    : > "$WORKER_QUERY_FILE"
+    : > "$WORK/inspect-counter"
     (
         # shellcheck source=../doctor/post_upgrade.sh
         source "$ROOT/scripts/doctor/post_upgrade.sh"
@@ -424,10 +432,28 @@ run_real_worker_check() {
             shift
             "$@"
         }
-        _doctor_container_running() { "$worker_running"; }
-        _doctor_psql() { printf '%s\n' "$worker_row"; }
+        _doctor_container_running() { "$running"; }
+        testengine() {
+            if [ "$1" = "inspect" ]; then
+                local index
+                index=$(cat "$WORK/inspect-counter")
+                index="${index:-0}"
+                case "$index" in
+                    0) printf '%s\n' "$INSPECT_FIRST" ;;
+                    *) printf '%s\n' "$INSPECT_SECOND" ;;
+                esac
+                printf '%s\n' $((index + 1)) > "$WORK/inspect-counter"
+                return 0
+            fi
+            return 1
+        }
+        _doctor_psql() {
+            printf '%s\n' "$WORKER_ROW"
+            printf '%s' "$1" > "$WORKER_QUERY_FILE"
+        }
         _DOCTOR_DB_STATE="reachable"
         _DOCTOR_SCHEMA_WORKER_HB=true
+        _DOCTOR_WORKER_STALE=20
         _DOCTOR_POST_WORKER_STATE="unknown"
         _DOCTOR_FAIL=0
         _doctor_post_check_worker
@@ -435,22 +461,105 @@ run_real_worker_check() {
     ) > "$output" 2>&1
 }
 
-output="$WORK/worker-fresh.out"
-state="$WORK/worker-fresh.state"
-run_real_worker_check "1|0|2" true "$output" "$state"
-[ "$(cat "$state")" = "pass" ] || fail "a fresh heartbeat must pass the worker gate"
+run_worker_case() {
+    local name="$1" expected_state="$2"
+    local state="$WORK/worker-${name}.state"
+    WORKER_OUTPUT="$WORK/worker-${name}.out"
+    run_real_worker_check "$WORKER_OUTPUT" "$state" "${WORKER_RUNNING:-true}"
+    [ "$(cat "$state")" = "$expected_state" ] || fail "${name}: expected worker state '${expected_state}', got '$(cat "$state")'"
+}
+
+# A fresh row from the current container ID and start time passes.
+WORKER_RUNNING=true
+INSPECT_FIRST="${WORKER_CONTAINER_ID}|${WORKER_STARTED_AT}|true"
+INSPECT_SECOND="$INSPECT_FIRST"
+WORKER_ROW="1|0|0|2"
+run_worker_case "fresh-matching" "pass"
+output="$WORKER_OUTPUT"
 assert_contains "$output" "required before app readiness"
+assert_contains "$output" "current worker incarnation"
+assert_contains "$output" "${WORKER_CONTAINER_ID:0:12}"
+assert_not_contains "$output" "$WORKER_CONTAINER_ID"
+assert_contains "$WORKER_QUERY_FILE" "container_id = '${WORKER_CONTAINER_ID}'"
+assert_contains "$WORKER_QUERY_FILE" "container_started_at = '${WORKER_STARTED_AT}'"
+assert_contains "$WORKER_QUERY_FILE" "schema_version = 'nukelab-journal/v1'"
+assert_contains "$WORKER_QUERY_FILE" "make_interval(secs => 20)"
 
-output="$WORK/worker-stale.out"
-state="$WORK/worker-stale.state"
-run_real_worker_check "0|1|300" true "$output" "$state"
-[ "$(cat "$state")" = "stale" ] || fail "a stale heartbeat must fail the worker gate"
-assert_contains "$output" "No fresh Celery worker heartbeat"
+# A fresh row for another container does not satisfy readiness.
+WORKER_ROW="0|0|1|-1"
+run_worker_case "fresh-other-container" "stale"
+output="$WORKER_OUTPUT"
+assert_contains "$output" "No fresh Celery worker heartbeat matches"
+assert_contains "$output" "other_fresh=1"
+assert_contains "$WORKER_QUERY_FILE" "container_id = '${WORKER_CONTAINER_ID}'"
 
-output="$WORK/worker-missing.out"
-state="$WORK/worker-missing.state"
-run_real_worker_check "0|0|0" false "$output" "$state"
-[ "$(cat "$state")" = "missing" ] || fail "a stopped worker container must fail the worker gate"
+# A prior start of the same container ID does not satisfy readiness.
+WORKER_ROW="0|1|0|300"
+run_worker_case "prior-start" "stale"
+output="$WORKER_OUTPUT"
+assert_contains "$output" "No fresh Celery worker heartbeat matches"
+assert_contains "$output" "last=300s"
+assert_contains "$WORKER_QUERY_FILE" "container_started_at = '${WORKER_STARTED_AT}'"
+assert_not_contains "$WORKER_QUERY_FILE" "$OTHER_STARTED_AT"
+
+# Missing container identity fails closed.
+INSPECT_FIRST=""
+INSPECT_SECOND=""
+WORKER_ROW="1|0|0|2"
+run_worker_case "identity-missing" "unavailable"
+output="$WORKER_OUTPUT"
+assert_contains "$output" "identity is unavailable"
+
+# A running container that has not registered yet fails.
+INSPECT_FIRST="${WORKER_CONTAINER_ID}|${WORKER_STARTED_AT}|true"
+INSPECT_SECOND="$INSPECT_FIRST"
+WORKER_ROW="0|0|0|-1"
+run_worker_case "unregistered" "stale"
+output="$WORKER_OUTPUT"
+assert_contains "$output" "No fresh Celery worker heartbeat matches"
+assert_contains "$output" "fresh=0"
+
+# A worker that is replaced during verification fails even when the scoped
+# query found a fresh row for the original identity.
+WORKER_ROW="1|0|0|2"
+INSPECT_SECOND="${OTHER_CONTAINER_ID}|${OTHER_STARTED_AT}|true"
+run_worker_case "changed-during-verify" "changed"
+output="$WORKER_OUTPUT"
+assert_contains "$output" "changed during heartbeat verification"
+assert_not_contains "$output" "$WORKER_CONTAINER_ID"
+assert_not_contains "$output" "$OTHER_CONTAINER_ID"
+
+# A restart that keeps the container ID but changes the start time also fails.
+INSPECT_SECOND="${WORKER_CONTAINER_ID}|${OTHER_STARTED_AT}|true"
+run_worker_case "restarted-during-verify" "changed"
+output="$WORKER_OUTPUT"
+assert_contains "$output" "changed during heartbeat verification"
+
+# A stopped worker fails before the heartbeat query.
+WORKER_RUNNING=false
+INSPECT_FIRST="${WORKER_CONTAINER_ID}|${WORKER_STARTED_AT}|true"
+INSPECT_SECOND="$INSPECT_FIRST"
+WORKER_ROW="0|0|0|-1"
+run_worker_case "stopped" "missing"
+output="$WORKER_OUTPUT"
+assert_contains "$output" "not running"
+
+# An inspect that reports a stopped container fails closed as unavailable.
+WORKER_RUNNING=true
+INSPECT_FIRST="${WORKER_CONTAINER_ID}|${WORKER_STARTED_AT}|false"
+INSPECT_SECOND="$INSPECT_FIRST"
+run_worker_case "stopped-at-inspect" "unavailable"
+output="$WORKER_OUTPUT"
+assert_contains "$output" "identity is unavailable"
+
+# A stale current row fails while staying actionable.
+INSPECT_FIRST="${WORKER_CONTAINER_ID}|${WORKER_STARTED_AT}|true"
+INSPECT_SECOND="$INSPECT_FIRST"
+WORKER_ROW="0|1|0|300"
+run_worker_case "stale-current" "stale"
+output="$WORKER_OUTPUT"
+assert_contains "$output" "No fresh Celery worker heartbeat matches"
+assert_contains "$output" "last=300s"
 
 # ─── Case 3: transient ingress failure retries then succeeds ───────────────
 
