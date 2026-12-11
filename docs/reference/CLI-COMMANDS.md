@@ -166,19 +166,22 @@ Production requires `init-user-auth-keys` before the backend starts.
 ```
 
 `doctor --pre-upgrade` is the read-only pre-downtime check. It verifies the
-candidate images are present locally, the effective Compose settings render for
-every application service, the current schema revision is known to the
-candidate image, the proxy configuration parses with the selected proxy image,
-and no live work (active servers, queued launches, active batch jobs, or
-unresolved recovery rows) would make a cutover unsafe. It exits `1` when an
-operator must drain or fix the candidate first.
+requested release’s image identity (pinned backend/worker/Beat with one image
+ID and matching baked `APP_VERSION`, and a frontend carrying the expected
+release label or an expected-version local tag), the effective Compose settings
+render for every application service, the current schema revision is known to
+the candidate image, the effective proxy configuration parses with the selected
+proxy image, and no live or protected work (servers, launches, batch jobs,
+volume backups/restores/guards, or workload containers) would make a cutover
+unsafe. It exits `1` when an operator must drain or fix the candidate first.
 
 `doctor --post-upgrade` verifies a running deployment without changing it:
-required service containers, public API health and release version, running
-service image identity, database Alembic head compatibility, Celery worker
-heartbeat and Beat presence, unresolved recovery rows, and optional batch-job
-tables. It reports expected and observed values and exits `1` when a required
-check fails; warnings do not fail the run. `--expected-version` overrides the
+required service containers, API health and release version, running service
+image identity, database Alembic head compatibility, current Celery worker
+incarnation heartbeat and Beat presence, unresolved recovery rows, and optional
+batch-job tables. Worker readiness requires the current container ID and exact
+start time; historical rows do not count. It reports expected and observed
+values and exits `1` when a required check fails; warnings do not fail the run. `--expected-version` overrides the
 version resolved from `NUKELAB_VERSION`, `VERSION`, or `git describe`.
 `--allow-maintenance` treats the documented `503 {"status":"maintenance"}`
 response as the expected state for the local probe so the remaining checks can

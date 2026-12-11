@@ -37,17 +37,29 @@ section.
   and application services (no Traefik, frontend or frontend image identity)
   and reads the release version from the running backend process.
   `--allow-maintenance` applies to the local probe only; public verification
-  requires a healthy `200` through ingress.
+  requires a healthy `200` through ingress. Worker readiness requires a fresh
+  heartbeat whose container ID and exact start time match the currently running
+  Celery worker; historical rows never satisfy it.
+- `./nukelabctl doctor --pre-upgrade` binds frontend identity to the requested
+  release through the OCI `org.opencontainers.image.version` label or a local
+  expected-version tag resolving to the same image; a configured pin or
+  arbitrary alias alone is not release evidence.
 - `./nukelabctl update` verifies pinned candidate images and effective Compose
   rendering before reporting success. `db-migrate` keeps its snapshot contract
   and detaches stdin for non-interactive probes.
+- The upgrade runbook keeps ingress closed through a verified checkpoint and
+  the local readiness gate, then clears maintenance through the private backend
+  path and re-verifies locally before starting the frontend and proxy.
 - The upgrade rehearsal runs in strict mode by default and requires the shipped
   preflight, migration and post-upgrade verifier; skips and direct-migration
-  fallbacks fail the release rehearsal. It exercises busy-fixture preflight,
-  cold candidate startup with persisted maintenance and ingress closed, the
-  private maintenance clear, and public recovery.
+  fallbacks fail the release rehearsal. It stops and verifies ingress and
+  writers before the checkpoint, uses a custom-format checkpoint verified with
+  `pg_restore`, uses `--pull never` for targeted startup, exercises busy and
+  drained preflight, cold maintenance, historical-heartbeat rejection, private
+  clear and public recovery, and records lifecycle state at each gate.
 - Application image publication in CI now depends on the shell lint and script
   test jobs; a failing or cancelled shell gate leaves image pushes unreachable.
+  Published and rehearsal app images carry the OCI version label.
 
 ### Fixed
 
@@ -59,6 +71,14 @@ section.
   backend command plus a backend recreate, because each uvicorn worker caches
   the flag and the admin UI/API only updates the worker that handled the
   request.
+- A stale frontend tag or digest no longer passes preflight because the
+  configured pin is also stale; the frontend must prove the requested release
+  through its OCI version label or an expected-version local tag.
+- A fresh historical Celery heartbeat row no longer satisfies readiness; the
+  verifier requires the current worker container ID and exact start time and
+  rejects a worker that changes during verification.
+- Ingress-stop and checkpoint failures now abort the rehearsal before any
+  candidate writer starts; stop errors are no longer ignored.
 - Production Compose now passes `SESSION_SECRET` to `celery-worker` and
   `celery-beat`, and gives Beat the same `APP_ENV`, `DEV_MODE`, and
   `JWT_SECRET` semantics as the worker, so production settings validation no
