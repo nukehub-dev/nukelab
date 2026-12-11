@@ -14,6 +14,8 @@ section.
 
 ## [Unreleased]
 
+## [2.4.1] - 2026-12-12
+
 ### Added
 
 - Read-only `./nukelabctl doctor --pre-upgrade` verifies the requested release
