@@ -105,7 +105,6 @@ REHEARSAL_PUBLIC_TIMEOUT_SECONDS="${REHEARSAL_PUBLIC_TIMEOUT_SECONDS:-300}"
 REHEARSAL_WORKER_TIMEOUT_SECONDS="${REHEARSAL_WORKER_TIMEOUT_SECONDS:-120}"
 REHEARSAL_PROBE_RETRIES="${REHEARSAL_PROBE_RETRIES:-5}"
 REHEARSAL_PROBE_DELAY_SECONDS="${REHEARSAL_PROBE_DELAY_SECONDS:-2}"
-REHEARSAL_INTERRUPT_AFTER_SECONDS="${REHEARSAL_INTERRUPT_AFTER_SECONDS:-2}"
 
 CMD=""
 MUTATING=false
@@ -1450,12 +1449,6 @@ _start_stack() {
     _compose up -d --no-build --pull never "${services[@]}"
 }
 
-_recreate_app_services() {
-    _compose up -d --no-build --pull never --force-recreate \
-        backend celery-worker celery-beat frontend
-    _compose up -d --no-build --pull never traefik
-}
-
 _record_lifecycle_state() {
     local gate="$1"
     shift
@@ -1612,10 +1605,11 @@ _probe_health_version() {
 _wait_public() {
     local expected="$1"
     local timeout="${2:-$REHEARSAL_PUBLIC_TIMEOUT_SECONDS}"
+    local probe="${3:-_probe_health_version}"
     local deadline=$((SECONDS + timeout))
     local last=""
     while [ "$SECONDS" -lt "$deadline" ]; do
-        if last="$(_probe_health_version "$expected" false)"; then
+        if last="$("$probe" "$expected" false)"; then
             _summary_set REHEARSAL_FIRST_VERIFIED_EPOCH "$(_now)"
             ok "Public response verified for ${expected}: ${last}"
             return 0
@@ -1717,7 +1711,7 @@ _wait_backend_healthy() {
 # ─── Cold maintenance startup and private clearing ─────────────────────────
 
 _persist_maintenance() {
-    local log="$EVIDENCE_DIR/maintenance-persist.log"
+    local log="${1:-$EVIDENCE_DIR/maintenance-persist.log}"
     _psql_scalar "INSERT INTO system_settings (key, value, updated_at) VALUES ('maintenance_mode', 'true', (now() AT TIME ZONE 'UTC')) ON CONFLICT (key) DO UPDATE SET value = 'true', updated_at = (now() AT TIME ZONE 'UTC')" \
         > /dev/null
     local value
@@ -1732,7 +1726,7 @@ _persist_maintenance() {
 }
 
 _clear_maintenance_private() {
-    local log="$EVIDENCE_DIR/maintenance-clear.log"
+    local log="${1:-$EVIDENCE_DIR/maintenance-clear.log}"
     local python_code
     python_code="$(
         cat << 'PY'
@@ -2605,29 +2599,46 @@ _inject_failed_startup() {
 
 _inject_interrupted() {
     _has_injection interrupted || return 0
-    say "Injection: interrupted (kill the readiness waiter, then retry)"
+    say "Injection: interrupted (terminate a waiting readiness check, then retry)"
     local log="$EVIDENCE_DIR/injection-interrupted.log"
-    local pid rc=0
+    local probe_attempted pid rc=0 terminated=fail deadline
+    probe_attempted=$(mktemp "$EVIDENCE_DIR/interrupted-probe.XXXXXX")
     (
-        _wait_public "$REHEARSAL_CANDIDATE_VERSION" "$REHEARSAL_PUBLIC_TIMEOUT_SECONDS"
+        # Keep this waiter pending until it receives TERM, even if the live
+        # ingress is already healthy. The retry below uses the real HTTP probe.
+        _unready_probe() {
+            printf 'pending\n' > "$probe_attempted"
+            return 1
+        }
+        REHEARSAL_PROBE_DELAY_SECONDS=1
+        _wait_public "$REHEARSAL_CANDIDATE_VERSION" 10 _unready_probe
     ) > "$log" 2>&1 &
     pid=$!
-    sleep "$REHEARSAL_INTERRUPT_AFTER_SECONDS"
-    if kill -0 "$pid" 2> /dev/null; then
+    deadline=$((SECONDS + 5))
+    while [ ! -s "$probe_attempted" ] && [ "$SECONDS" -lt "$deadline" ] && kill -0 "$pid" 2> /dev/null; do
+        sleep 0.1
+    done
+    if [ -s "$probe_attempted" ] && kill -TERM "$pid" 2> /dev/null; then
+        wait "$pid" 2> /dev/null || rc=$?
+        if [ "$rc" -eq 143 ]; then
+            terminated=pass
+        fi
+    else
         kill -TERM "$pid" 2> /dev/null || true
         wait "$pid" 2> /dev/null || rc=$?
-        _record_injection interrupted BOUNDED pass
-        ok "Interrupted readiness waiter exited nonzero after termination (rc=${rc:-0})"
-    else
-        wait "$pid" 2> /dev/null || rc=$?
-        _record_injection interrupted BOUNDED pass
-        _record_injection interrupted SKIPPED completed-too-fast
-        warn "Readiness waiter completed before interruption; recorded as bounded"
     fi
-    # A repeated forward-phase command must still complete.
+    rm -f "$probe_attempted"
+    _record_injection interrupted BOUNDED "$terminated"
+    _record_injection interrupted EXIT_STATUS "$rc"
+    if [ "$terminated" = "pass" ]; then
+        ok "Terminated pending readiness waiter (exit ${rc})"
+    else
+        warn "Did not terminate a pending readiness waiter (exit ${rc})"
+    fi
+
     if _wait_public "$REHEARSAL_CANDIDATE_VERSION" "$REHEARSAL_PUBLIC_TIMEOUT_SECONDS" >> "$log" 2>&1; then
         _record_injection interrupted RECOVERED pass
-        _record_injection interrupted VERIFIER pass
+        _record_injection interrupted VERIFIER "$terminated"
         ok "Readiness waiter retry succeeded"
     else
         _record_injection interrupted RECOVERED fail
@@ -3100,7 +3111,11 @@ cmd_fallback() {
     migrated="$(_summary_get REHEARSAL_FORWARD_REVISION_OBSERVED)"
     [ "$migrated" = "$REHEARSAL_EXPECTED_HEAD" ] \
         || die "Refusing fallback: schema is not at the expected head (${migrated:-unknown})"
-    _summary_set REHEARSAL_FALLBACK_SCHEMA_REVISION "$(_db_revision)"
+    local live_revision
+    live_revision="$(_db_revision)"
+    [ "$live_revision" = "$REHEARSAL_EXPECTED_HEAD" ] \
+        || die "Refusing fallback: the live schema changed (${live_revision:-unknown})"
+    _summary_set REHEARSAL_FALLBACK_SCHEMA_REVISION "$live_revision"
 
     _resolve_previous_images
     _write_images_overlay previous
@@ -3109,27 +3124,48 @@ cmd_fallback() {
     _verify_rendered_overlay
     _require_worker_session_secret
 
-    local service
-    for service in celery-worker celery-beat backend frontend; do
-        _compose stop -t 20 "$service" > /dev/null 2>&1 || true
-    done
-    _recreate_app_services
+    _compose stop -t 10 traefik
+    _assert_stopped fallback_ingress traefik
+    _persist_maintenance "$EVIDENCE_DIR/fallback-maintenance-persist.log" \
+        || die "Could not persist maintenance before fallback"
+    _compose stop -t 20 frontend celery-beat celery-worker backend
+    _assert_stopped fallback_writers frontend celery-beat celery-worker backend
+    _compose up -d --wait --wait-timeout 180 --no-deps --no-build --pull never --force-recreate backend
+    _wait_backend_maintenance 60 || die "Previous backend did not report maintenance"
+    _compose up -d --no-deps --no-build --pull never --force-recreate celery-worker celery-beat
     _wait_running 180 \
-        "${PROJECT}-backend" "${PROJECT}-celery-worker" "${PROJECT}-celery-beat" \
-        "${PROJECT}-frontend" "${PROJECT}-traefik" \
-        || die "Previous images did not start"
-    _wait_public "$REHEARSAL_PREVIOUS_VERSION" "$REHEARSAL_PUBLIC_TIMEOUT_SECONDS" \
-        || die "Previous images did not answer public health/version checks"
-    _record_check fallback_public_version pass
+        "${PROJECT}-celery-worker" "${PROJECT}-celery-beat" || die "Previous Celery services did not start"
     _wait_worker_heartbeat "$REHEARSAL_WORKER_TIMEOUT_SECONDS" \
         || die "Previous worker did not record a fresh heartbeat"
     _record_check fallback_worker_heartbeat pass
-
-    if _run_doctor "$REHEARSAL_PREVIOUS_VERSION" fallback false; then
+    if _ctl_enabled; then
+        _run_logged "$EVIDENCE_DIR/doctor-fallback-maintenance.log" \
+            _run_ctl_bounded_local "$REHEARSAL_PUBLIC_TIMEOUT_SECONDS" \
+            doctor --post-upgrade --allow-maintenance --expected-version "$REHEARSAL_PREVIOUS_VERSION" \
+            || die "Fallback local verification failed in maintenance"
+    fi
+    _clear_maintenance_private "$EVIDENCE_DIR/fallback-maintenance-clear.log" \
+        || die "Previous backend did not clear maintenance"
+    _assert_ingress_stopped
+    if _ctl_enabled; then
+        _run_logged "$EVIDENCE_DIR/doctor-fallback-local.log" \
+            _run_ctl_bounded_local "$REHEARSAL_PUBLIC_TIMEOUT_SECONDS" \
+            doctor --post-upgrade --expected-version "$REHEARSAL_PREVIOUS_VERSION" \
+            || die "Fallback local verification failed after maintenance cleared"
+        _record_check fallback_local_verification pass
+    fi
+    _compose up -d --no-deps --no-build --pull never --force-recreate frontend
+    _wait_container_healthy 180 "${PROJECT}-frontend" || die "Previous frontend did not report healthy"
+    if _start_traefik \
+        && _wait_public "$REHEARSAL_PREVIOUS_VERSION" "$REHEARSAL_PUBLIC_TIMEOUT_SECONDS" \
+        && _run_doctor "$REHEARSAL_PREVIOUS_VERSION" fallback false; then
+        _record_check fallback_public_version pass
         _record_check fallback pass
     else
         _record_check fallback fail
-        die "Fallback verification failed"
+        _compose stop -t 10 traefik || die "Fallback failed and Traefik could not be stopped"
+        _assert_stopped fallback_failed traefik
+        die "Fallback verification failed with ingress closed"
     fi
 
     if _verify_fixture_file; then
@@ -3461,6 +3497,10 @@ _verify_summary_files() {
             printf '[PASS] injection %s recovered\n' "$injection"
         else
             printf '[FAIL] injection %s recovered: %s\n' "$injection" "${recovered:-missing}"
+            failures=$((failures + 1))
+        fi
+        if [ "$injection" = "interrupted" ] && [ "$(_summary_get REHEARSAL_INJECTION_INTERRUPTED_EXIT_STATUS || true)" != "143" ]; then
+            printf '[FAIL] interruption did not record termination by SIGTERM\n'
             failures=$((failures + 1))
         fi
         if _is_true "$REHEARSAL_REQUIRE_INJECTION_PASS"; then

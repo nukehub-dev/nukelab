@@ -645,6 +645,32 @@ else
     fail "targeted Compose startup is missing --pull never"
 fi
 
+INTERRUPTED_SUMMARY="$TMP_ROOT/interrupted-summary.env"
+: > "$INTERRUPTED_SUMMARY"
+(
+    SUMMARY_ENV="$INTERRUPTED_SUMMARY"
+    EVIDENCE_DIR="$TMP_ROOT/interrupted-evidence"
+    mkdir -p "$EVIDENCE_DIR"
+    REHEARSAL_INJECT=interrupted
+    _probe_health_version() { printf 'pass %s\n' "$1"; }
+    _inject_interrupted
+) || fail "the interrupted waiter and retry should complete"
+assert_contains "$INTERRUPTED_SUMMARY" "REHEARSAL_INJECTION_INTERRUPTED_EXIT_STATUS=143" "waiter was terminated"
+assert_contains "$INTERRUPTED_SUMMARY" "REHEARSAL_INJECTION_INTERRUPTED_VERIFIER=pass" "termination and retry verified"
+
+UNINTERRUPTED_SUMMARY="$TMP_ROOT/uninterrupted-summary.env"
+: > "$UNINTERRUPTED_SUMMARY"
+(
+    SUMMARY_ENV="$UNINTERRUPTED_SUMMARY"
+    EVIDENCE_DIR="$TMP_ROOT/uninterrupted-evidence"
+    mkdir -p "$EVIDENCE_DIR"
+    REHEARSAL_INJECT=interrupted
+    _wait_public() { return 0; }
+    _inject_interrupted
+)
+assert_contains "$UNINTERRUPTED_SUMMARY" "REHEARSAL_INJECTION_INTERRUPTED_BOUNDED=fail" "a completed waiter cannot satisfy interruption"
+assert_contains "$UNINTERRUPTED_SUMMARY" "REHEARSAL_INJECTION_INTERRUPTED_VERIFIER=fail" "retry alone does not prove interruption"
+
 # ── Rendered overlay guard ─────────────────────────────────────────────────
 
 cat > "$TMP_ROOT/rendered-safe.json" << EOF

@@ -113,7 +113,11 @@ remain owned by `.github/workflows/` and their respective domains.
   bounded backend restart, and public verification must then pass. The
   historical-heartbeat injection proves a fresh old row cannot satisfy
   readiness until the current worker registers. The frontend is started and
-  health-checked before Traefik opens. Candidate images carry
+  health-checked before Traefik opens. The interruption injection requires a
+  pending readiness waiter to exit on SIGTERM and a retry to pass against
+  live ingress. The same-schema fallback switches images while keeping the
+  live database and volumes, and verifies local readiness before reopening
+  ingress. Candidate images carry
   `org.opencontainers.image.version` so the frontend release evidence is real.
   Targeted `up` uses `--no-build --pull never` and `--force-recreate` where
   required. `REHEARSAL_STRICT=false` is diagnostic only. It writes

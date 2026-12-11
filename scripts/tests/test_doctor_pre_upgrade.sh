@@ -780,6 +780,19 @@ run_pre_upgrade "$output" || fail "the matching frontend release tag must pass"
 assert_contains "$output" "images=pass"
 assert_contains "$output" "Candidate frontend image matches the requested release: 2.4.1 (verified by local tag)"
 
+# A locally retagged image still carries release evidence for the old release.
+IMAGE_LABELS["sha256:${REF_FRONTEND}"]="2.4.0"
+: > "$ENGINE_LOG"
+output="$WORK/frontend-conflicting-label.out"
+if run_pre_upgrade "$output"; then
+    fail "an expected-version tag must not overrule a conflicting OCI label"
+fi
+assert_contains "$output" "Candidate frontend image does not match the requested release: expected=2.4.1 for service: frontend"
+assert_contains "$output" "images=fail"
+assert_no_pull
+clear_image_maps
+reset_candidate_refs
+
 # A stale backend digest override fails through its baked version.
 REF_BACKEND="ghcr.io/nukehub-dev/nukelab-backend@sha256:$(printf 'd%.0s' {1..64})"
 REF_WORKER="$REF_BACKEND"
@@ -812,6 +825,14 @@ run_pre_upgrade "$output" || fail "equivalent digest pins must pass"
 assert_contains "$output" "images=pass"
 assert_contains "$output" "Candidate backend image baked release version matches the requested release: 2.4.1"
 assert_contains "$output" "Candidate frontend image matches the requested release: 2.4.1 (verified by local tag)"
+IMAGE_LABELS["sha256:frontend-release"]="2.4.0"
+: > "$ENGINE_LOG"
+output="$WORK/digest-frontend-conflicting-label.out"
+if run_pre_upgrade "$output"; then
+    fail "a digest matching the local release tag must not overrule a conflicting OCI label"
+fi
+assert_contains "$output" "images=fail"
+assert_no_pull
 clear_image_maps
 reset_candidate_refs
 

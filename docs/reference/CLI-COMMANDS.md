@@ -107,8 +107,10 @@ You can also set `COMPOSE_OVERLAYS` in `.env` to always include overlays.
 ./nukelabctl restore --yes --stamp <revision> backups/pre-migrate-<version>-<revision>-<timestamp>.dump
 ```
 
-Use `--stamp <revision>` for a pre-migration rollback so the restored schema is
-stamped with the previous release's Alembic revision instead of `head`.
+When restoring an approved pre-migration recovery point, set
+`--stamp <revision>` to the checkpoint's recorded Alembic revision.
+For a compatible live schema, follow the
+[image-only rollback runbook](../operations/PRODUCTION-DEPLOYMENT.md#rollback-runbook).
 
 ### Testing and verification
 
@@ -167,8 +169,9 @@ Production requires `init-user-auth-keys` before the backend starts.
 
 `doctor --pre-upgrade` is the read-only pre-downtime check. It verifies the
 requested release’s image identity (pinned backend/worker/Beat with one image
-ID and matching baked `APP_VERSION`, and a frontend carrying the expected
-release label or an expected-version local tag), the effective Compose settings
+ID and matching baked `APP_VERSION`, and a frontend with a matching OCI
+version label or, for an unlabeled image, a matching expected-version local
+tag), the effective Compose settings
 render for every application service, the current schema revision is known to
 the candidate image, the effective proxy configuration parses with the selected
 proxy image, and no live or protected work (servers, launches, batch jobs,

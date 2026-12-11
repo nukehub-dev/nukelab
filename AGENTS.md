@@ -146,9 +146,11 @@ Notes:
   from source. Unpinned deploys keep the source-build path.
 - Rollback safety: `./nukelabctl db-migrate` takes an automatic pre-migration
   snapshot, and the backend startup guard refuses to boot an old image on a
-  newer schema. To roll back, pin the previous release, run `./nukelabctl
-  update`, restore the `backups/pre-migrate-*` snapshot with `./nukelabctl
-  restore --stamp <previous-revision> <snapshot>`, and restart.
+  newer schema. For a compatible live schema, switch back to the previous
+  images while retaining live data. Choose and approve a recovery point
+  before a database restore. Follow the
+  [rollback runbook](docs/operations/PRODUCTION-DEPLOYMENT.md#rollback-runbook)
+  and require local readiness before opening ingress.
 - Before tagging, run the opt-in `Upgrade Rehearsal` workflow (or
   `scripts/ci/upgrade-rehearsal.sh all` on an isolated host) against the
   previous release and the candidate images. It exercises the shipped

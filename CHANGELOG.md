@@ -41,15 +41,18 @@ section.
   heartbeat whose container ID and exact start time match the currently running
   Celery worker; historical rows never satisfy it.
 - `./nukelabctl doctor --pre-upgrade` binds frontend identity to the requested
-  release through the OCI `org.opencontainers.image.version` label or a local
-  expected-version tag resolving to the same image; a configured pin or
-  arbitrary alias alone is not release evidence.
+  release through the OCI `org.opencontainers.image.version` label. For
+  unlabeled images, the local expected-version tag must resolve to the same
+  image.
 - `./nukelabctl update` verifies pinned candidate images and effective Compose
   rendering before reporting success. `db-migrate` keeps its snapshot contract
   and detaches stdin for non-interactive probes.
 - The upgrade runbook keeps ingress closed through a verified checkpoint and
   the local readiness gate, then clears maintenance through the private backend
-  path and re-verifies locally before starting the frontend and proxy.
+  path and re-verifies locally before starting the frontend and proxy. It
+  closes ingress after a public verification failure and rolls back the images
+  on a compatible live schema, preserving writes since the checkpoint. This
+  release shares Alembic revision `d42cf30ea917` with v2.4.0.
 - The upgrade rehearsal runs in strict mode by default and requires the shipped
   preflight, migration and post-upgrade verifier; skips and direct-migration
   fallbacks fail the release rehearsal. It stops and verifies ingress and
@@ -71,14 +74,15 @@ section.
   backend command plus a backend recreate, because each uvicorn worker caches
   the flag and the admin UI/API only updates the worker that handled the
   request.
-- A stale frontend tag or digest no longer passes preflight because the
-  configured pin is also stale; the frontend must prove the requested release
-  through its OCI version label or an expected-version local tag.
+- A stale frontend tag or digest fails preflight. A conflicting OCI version
+  label fails even when an expected-version local tag points to that image.
 - A fresh historical Celery heartbeat row no longer satisfies readiness; the
   verifier requires the current worker container ID and exact start time and
   rejects a worker that changes during verification.
 - Ingress-stop and checkpoint failures now abort the rehearsal before any
   candidate writer starts; stop errors are no longer ignored.
+- The interrupted-readiness rehearsal requires a terminated waiter and a
+  successful retry against live ingress.
 - Production Compose now passes `SESSION_SECRET` to `celery-worker` and
   `celery-beat`, and gives Beat the same `APP_ENV`, `DEV_MODE`, and
   `JWT_SECRET` semantics as the worker, so production settings validation no

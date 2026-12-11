@@ -8,8 +8,8 @@
 # This mode never writes SQL, migrates, restarts, pulls, or changes the running
 # stack. Candidate identity is resolved from the rendered Compose project and
 # the inspected local image IDs. Frontend release identity comes from the
-# requested release's OCI version label or expected-version local tag; a
-# configured pin, project alias, or arbitrary tag alone is not evidence.
+# requested release's OCI version label, with expected-version local tag
+# fallback for unlabeled images.
 # Alembic probes run against that local ID with an explicit no-pull policy. The
 # proxy probe is isolated, read-only and networkless. Secret values, payloads,
 # mounts and owner identifiers are never printed.
@@ -204,13 +204,12 @@ _doctor_pre_image_release_label() {
 }
 
 # Print the local release evidence for a frontend image: `label` when the
-# image carries the expected OCI version label, or `tag` when the effective
-# repository's expected-version local tag resolves to the same image ID. A
-# configured NUKELAB_IMAGE_TAG, project-scoped alias, or arbitrary tag alone is
-# not release evidence.
+# image carries the expected OCI version label, or `tag` when an unlabeled
+# image matches the effective repository's expected-version local tag.
 _doctor_pre_frontend_release_evidence() {
     local image_id="$1" ref="$2" expected="$3" label repo expected_id
-    if label=$(_doctor_pre_image_release_label "$image_id") && [ "$label" = "$expected" ]; then
+    if label=$(_doctor_pre_image_release_label "$image_id"); then
+        [ "$label" = "$expected" ] || return 1
         printf 'label\n'
         return 0
     fi
@@ -359,7 +358,7 @@ _doctor_pre_check_images() {
             _doctor_pass "Candidate frontend image matches the requested release: ${expected} (verified by local ${evidence})"
         else
             failed=true
-            _doctor_fail "Candidate frontend image does not match the requested release: expected=${expected} for service: frontend; provide a local frontend image tagged with the requested version or carrying the org.opencontainers.image.version=${expected} label"
+            _doctor_fail "Candidate frontend image does not match the requested release: expected=${expected} for service: frontend; provide an image with the matching OCI version label, or an unlabeled image with a matching local release tag"
         fi
     fi
 

@@ -209,4 +209,58 @@ assert_contains "$output" "./nukelabctl restore ${WORK}/backups/pre-migrate-2.4.
 assert_contains "$COMPOSE_LOG" "exec -T -e DATABASE_URL="
 assert_contains "$COMPOSE_LOG" "alembic upgrade head"
 
+# Execute the guarded ingress example with errexit and stubbed dependencies.
+RUNBOOK="$ROOT/docs/operations/PRODUCTION-DEPLOYMENT.md"
+mkdir "$WORK/ingress"
+awk '
+    /^   close_ingress\(\) \{/ { guard = 1 }
+    guard && /^   ```$/ { exit }
+    guard { sub(/^   /, ""); print }
+' "$RUNBOOK" > "$WORK/ingress/guard.sh"
+assert_contains "$WORK/ingress/guard.sh" 'open_and_verify_ingress "$TARGET_RELEASE"'
+cat > "$WORK/ingress/nukelabctl" << 'BASH'
+#!/bin/bash
+printf 'verify\n' >> ingress.log
+[ "${*: -1}" = '9.7.3' ] || exit 99
+exit "$VERIFY_STATUS"
+BASH
+chmod +x "$WORK/ingress/nukelabctl"
+cat > "$WORK/ingress/run.sh" << 'BASH'
+set -euo pipefail
+COMPOSE=(--project-name rehearsal)
+NUKELAB_COMPOSE_BASE="docker compose --project-name rehearsal"
+TARGET_RELEASE=9.7.3
+timeout() { shift; "$@"; }
+docker() {
+    case " $* " in
+        *" up "*) printf 'open\n' >> ingress.log; return "$START_STATUS" ;;
+        *" stop "*) printf 'stop\n' >> ingress.log ;;
+        *" ps "*) printf 'confirm\n' >> ingress.log; [ "$EXPECT_RUNNING" = false ] || echo traefik ;;
+        *) return 99 ;;
+    esac
+}
+source ./guard.sh
+printf 'continue\n' >> ingress.log
+BASH
+
+(
+    cd "$WORK/ingress"
+
+    if START_STATUS=0 VERIFY_STATUS=1 EXPECT_RUNNING=false bash run.sh > run.log 2>&1; then
+        fail "public verification failure must stop the cutover"
+    fi
+    [ "$(cat ingress.log)" = $'open\nverify\nstop\nconfirm' ] || fail "verification failure must close and confirm ingress before exiting"
+
+    : > ingress.log
+    if START_STATUS=1 VERIFY_STATUS=0 EXPECT_RUNNING=true bash run.sh > run.log 2>&1; then
+        fail "Traefik startup failure must stop the cutover"
+    fi
+    [ "$(cat ingress.log)" = $'open\nstop\nconfirm' ] || fail "startup failure must attempt to close and confirm ingress"
+    assert_contains run.log "Could not confirm ingress is closed"
+
+    : > ingress.log
+    START_STATUS=0 VERIFY_STATUS=0 EXPECT_RUNNING=false bash run.sh > run.log 2>&1
+    [ "$(cat ingress.log)" = $'open\nverify\ncontinue' ] || fail "healthy cutover must preserve ingress"
+)
+
 echo "test_upgrade_commands.sh: all assertions passed"
