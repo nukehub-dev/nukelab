@@ -214,13 +214,13 @@ function RecoveryHistory({
                   </DialogTitle>
                   <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/20 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider text-emerald-400">
                     <ShieldCheck className="h-3 w-3" />
-                    Private offline recovery
+                    Offline recovery
                   </span>
                 </div>
                 <DialogDescription className="max-w-2xl leading-relaxed">
-                  Verified recovery points for private volumes. Backups never stop workloads
-                  automatically, and every restore creates a new private volume while leaving the
-                  original unchanged.
+                  Verified recovery points for private and workspace-shared volumes. Backups never
+                  stop workloads automatically, and every restore creates a new private volume owned
+                  by you while leaving the original unchanged.
                 </DialogDescription>
               </div>
             </div>
@@ -343,7 +343,7 @@ function RecoveryHistory({
                     className="flex items-center gap-2 rounded-lg border border-border/50 bg-background/40 px-3 py-2 text-xs text-muted-foreground"
                   >
                     <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
-                    Checking private/offline eligibility…
+                    Checking offline eligibility…
                   </div>
                 ) : eligibility.isError ? (
                   <div
@@ -495,8 +495,8 @@ function RecoveryHistory({
                       title="No backups yet"
                       description={
                         volumeId
-                          ? 'Request a backup above once this private volume is offline.'
-                          : 'Backups appear here after you request one from a private volume. Deleted-source recovery points stay reachable in this history.'
+                          ? 'Request a backup above once this volume is offline and you have write access.'
+                          : 'Backups appear here after you request one from an eligible volume. Deleted-source recovery points stay reachable in this history.'
                       }
                     />
                   )}
@@ -519,6 +519,13 @@ function RecoveryHistory({
                           {backup.description ? (
                             <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
                               {backup.description}
+                            </p>
+                          ) : null}
+                          {backup.source_workspace_id ||
+                          backup.source_visibility === 'workspace' ? (
+                            <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                              Captured from a shared volume. Restoring creates your own new private
+                              volume; it is never re-shared.
                             </p>
                           ) : null}
                         </div>

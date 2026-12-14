@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2023-2026 NukeHub Developers
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Owner-only offline recovery metadata and durable asynchronous requests."""
+"""Creator-owned offline recovery metadata and durable asynchronous requests."""
 
 import logging
 from typing import Annotated

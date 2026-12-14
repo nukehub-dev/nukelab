@@ -52,6 +52,12 @@ section.
   ready snapshot to a new server from freshly restored volumes through the
   approved recreation flow. Deleting a snapshot does not delete its volume
   backups, which follow normal backup retention.
+- Shared-but-offline volume backups: a workspace-shared volume can now be
+  backed up while detached/offline by its owner or any member with effective
+  read-write access (read-only members are rejected). Backups are owned by
+  their creator and record the source visibility/workspace; restores still
+  create a new private volume owned by the requester and are never
+  re-shared. Live capture of attached volumes is unchanged (still refused).
 - Log downloads: `GET /servers/{id}/logs/download` and
   `GET /jobs/{id}/logs/download` stream bounded plain-text attachments with
   the same ownership/scope rules as the JSON log endpoints; the server and

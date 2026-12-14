@@ -46,8 +46,10 @@ const messages: Record<string, string> = {
   volume_busy:
     'This volume is in use. Stop its workloads or wait for the active operation to finish.',
   backup_in_progress: 'A backup operation is already in progress. Refresh its status.',
-  private_volume_required: 'Only private volumes without workspace associations can be backed up.',
-  volume_not_private: 'Only private volumes without workspace associations can be backed up.',
+  private_volume_required:
+    'Only private volumes, or workspace-shared volumes you can write to, can be backed up.',
+  volume_not_private:
+    'Only private volumes, or workspace-shared volumes you can write to, can be backed up.',
   permission_revoked: 'You no longer have permission to perform this operation.',
   quota_exceeded: 'Your volume or backup storage quota would be exceeded.',
   artifact_missing: 'This backup’s archive is unavailable.',

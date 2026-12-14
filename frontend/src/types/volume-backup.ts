@@ -28,6 +28,9 @@ export interface VolumeBackup {
   id: string
   source_volume_id: string | null
   source_display_name: string
+  // Source context recorded at capture; absent/null on legacy rows.
+  source_visibility?: string | null
+  source_workspace_id?: string | null
   status: BackupStatus
   reason_code: string | null
   message: string

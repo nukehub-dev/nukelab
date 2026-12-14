@@ -202,3 +202,42 @@ async def test_broker_failure_preserves_committed_pending_intent(
     assert pending.status == "pending"
     assert (await db_session.get(VolumeOperation, (pending.id, vid))).state == "reserved"
     assert "/" not in result.json()["message"]
+
+
+@pytest.mark.asyncio
+async def test_shared_volume_backup_for_read_write_member_and_not_read_only(
+    client, test_user, db_session, recovery, transport
+):
+    from app.api.auth import create_access_token
+    from tests.services.test_volume_backup_service import extra_user, shared_source
+
+    member = await extra_user(db_session, "apirw")
+    readonly = await extra_user(db_session, "apiro")
+    # Capture identity fields now: later API calls expire ORM attributes.
+    member_id, member_name, member_role = member.id, member.username, member.role
+    ro_id, ro_name, ro_role = readonly.id, readonly.username, readonly.role
+    from app.models.shared_workspace import WorkspaceMember
+
+    vid, workspace_id = await shared_source(db_session, test_user.id, member_id=member_id)
+    db_session.add(WorkspaceMember(workspace_id=workspace_id, user_id=ro_id, role="read_only"))
+    await db_session.commit()
+    rw_headers = auth(create_access_token(data={"sub": member_name, "role": member_role}))
+    eligible = await client.get(f"/api/volumes/{vid}/backup-eligibility", headers=rw_headers)
+    assert eligible.status_code == 200, eligible.text
+    assert eligible.json()["eligible"] is True
+    assert "shared" in eligible.json()["message"]
+    created = await client.post(f"/api/volumes/{vid}/backups", headers=rw_headers, json={})
+    assert created.status_code == 202, created.text
+    assert created.json()["source_workspace_id"] == str(workspace_id)
+    assert created.json()["source_visibility"] == "private"
+    row = await db_session.get(VolumeBackup, UUID(created.json()["id"]))
+    assert row.user_id == member_id
+
+    ro_headers = auth(create_access_token(data={"sub": ro_name, "role": ro_role}))
+    ro_eligible = await client.get(f"/api/volumes/{vid}/backup-eligibility", headers=ro_headers)
+    assert ro_eligible.status_code == 200, ro_eligible.text
+    assert ro_eligible.json()["eligible"] is False
+    assert ro_eligible.json()["reason_code"] == "permission_revoked"
+    denied = await client.post(f"/api/volumes/{vid}/backups", headers=ro_headers, json={})
+    assert denied.status_code == 403
+    assert denied.json()["detail"]["code"] == "permission_revoked"
