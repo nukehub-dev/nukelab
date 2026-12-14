@@ -24,7 +24,11 @@ class ServerSchedule(Base):
     is_active = Column(Boolean, default=True)
     last_run_at = Column(DateTime, nullable=True)
     next_run_at = Column(DateTime, nullable=True)
-    run_count = Column(Integer, default=0)
+    run_count = Column(Integer, nullable=False, default=0, server_default="0")
+    missed_count = Column(Integer, nullable=False, default=0, server_default="0")
+    consecutive_failures = Column(Integer, nullable=False, default=0, server_default="0")
+    last_error = Column(String(500), nullable=True)
+    last_outcome = Column(String(20), nullable=True)
     created_at = Column(DateTime, default=utc_now)
 
     def to_dict(self):
@@ -38,6 +42,11 @@ class ServerSchedule(Base):
             "is_active": self.is_active,
             "last_run_at": self.last_run_at.isoformat() if self.last_run_at else None,
             "next_run_at": self.next_run_at.isoformat() if self.next_run_at else None,
-            "run_count": self.run_count,
+            "run_count": self.run_count or 0,
+            "missed_count": self.missed_count or 0,
+            "consecutive_failures": self.consecutive_failures or 0,
+            "last_error": self.last_error,
+            "error_message": self.last_error,
+            "last_outcome": self.last_outcome,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }

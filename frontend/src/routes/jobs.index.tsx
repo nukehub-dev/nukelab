@@ -17,6 +17,7 @@ import {
   JobsTable,
 } from '../components/jobs/job-list'
 import { NewJobDialog } from '../components/jobs/new-job-dialog'
+import { JobSchedulesPanel } from '../components/jobs/job-schedules-panel'
 import {
   canCloneJob,
   jobCloneBlockReason,
@@ -344,6 +345,8 @@ function JobsPage() {
               />
             </>
           )}
+
+          <JobSchedulesPanel capabilities={capabilities.data} canSubmit={canSubmit} />
 
           <NewJobDialog
             key={`${ownerId ?? 'signed-out'}:${newJobSession}`}

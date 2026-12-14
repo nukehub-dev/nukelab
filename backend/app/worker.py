@@ -49,6 +49,8 @@ _JOURNAL_RELATIONS: dict[str, frozenset[str]] = {
             "fencing_token",
             "prepare_requested_at",
             "prepared_at",
+            "scheduled_for",
+            "activated_at",
         }
     ),
 }

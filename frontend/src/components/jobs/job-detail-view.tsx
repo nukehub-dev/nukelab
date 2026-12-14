@@ -465,6 +465,12 @@ function TimelineSection({ job }: { job: JobDetail }) {
         <DetailField label="Updated">
           {job.updated_at ? formatDate(job.updated_at) : 'Not recorded'}
         </DetailField>
+        {job.scheduled_for && (
+          <DetailField label="Scheduled start">{formatDate(job.scheduled_for)}</DetailField>
+        )}
+        {job.activated_at && (
+          <DetailField label="Activated">{formatDate(job.activated_at)}</DetailField>
+        )}
         <DetailField label="Queue expires">
           {job.queue_expires_at ? formatDate(job.queue_expires_at) : 'No queue deadline'}
         </DetailField>

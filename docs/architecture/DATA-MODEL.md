@@ -268,6 +268,8 @@ proved.
 noninteractive command. Fields include `user_id`, `name`,
 `idempotency_key_hash`, `request_fingerprint`, `revision_id`, `plan_id`,
 `volume_id`, literal `argv`, `max_runtime_seconds`, `state`, `reason_code`,
+`scheduled_for`/`activated_at` (dormant scheduled submissions: no queue deadline
+or paid hold until admission activates the row),
 queue/create/start/deadline/stop timestamps, immutable revision/plan/volume
 snapshots, reservation fields (`reservation_active`, reserved CPU/memory/disk,
 `volume_operation_id`, `volume_fencing_token`), observed runtime identity,
@@ -286,6 +288,17 @@ are capped by `BATCH_JOBS_LOG_TAIL_BYTES` and hidden by the API after
 `expires_at`; the bounded `purge_batch_job_logs` task removes expired payload
 rows and leaves the terminal result and log metadata intact. See
 [BATCH-JOBS.md](BATCH-JOBS.md) for the lifecycle and admission contract.
+
+`job_schedules` stores one owner's recurring submission: cron expression and
+IANA `timezone`, frozen `revision_id`/`plan_id`/`volume_id`/`argv`/
+`max_runtime_seconds`/`name`, and the shared timing fields (`last_run_at`,
+`next_run_at` as naive UTC, `run_count`, `missed_count`,
+`consecutive_failures`, `last_error`, `last_outcome`). `schedule_run_history`
+records each evaluated occurrence for both server and job schedules
+(`schedule_kind`, kind-specific schedule FK cascading on schedule deletion,
+`outcome` fired/skipped/failed, bounded reason/detail, occurrence and
+evaluation instants, missed count, and the created batch job id when a job
+firing produced one), capped at the newest 100 rows per schedule.
 
 ### VolumeBackup and VolumeRestore
 
@@ -314,7 +327,9 @@ history.
 - Alembic revisions form exactly one head. Migration tests assert the single
   head, and mixed or branched heads are unsupported for deployment. The batch
   job additions extend the chain through `d42cf30ea917`, including plan
-  availability flags and separate batch preparation checkpoints.
+  availability flags and separate batch preparation checkpoints; scheduled
+  submission and schedule history land in `c7e5a9b2d814` on top of account
+  tokens (`b8c4a2f19d03`).
 
 `credit_holds` stores one authorization per paid batch job: owner/job references,
 held amount, state (`held`/`settled`/`released`), captured charge, unpaid

@@ -62,7 +62,10 @@ from app.models.refresh_token import RefreshToken
 from app.models.plan_access import UserPlanAccess, WorkspacePlanAccess
 from app.models.system_setting import SystemSetting
 from app.models.daily_server_metric import DailyServerMetric
+from app.models.job_schedule import JobSchedule
 from app.models.login_event import LoginEvent
+from app.models.schedule_run_history import ScheduleRunHistory
+from app.models.server_schedule import ServerSchedule
 
 target_metadata = Base.metadata
 

@@ -122,6 +122,8 @@ _REASON_MESSAGES = {
     "quota_exceeded": "The job exceeds the account resource quota.",
     "artifact_missing": "The approved environment artifact is unavailable.",
     "queue_expired": "The queued job expired. Submit a new job.",
+    "scheduled": "Scheduled for a future time.",
+    "scheduled_for_in_past": "The scheduled time must be in the future.",
     "storage_limits_unenforced": "Writable storage limits are not kernel-enforced on this host.",
     "insufficient_credits": "The account does not have enough credits.",
     "billing_unavailable": "Job credit authorization is unavailable. Submit a new job.",
@@ -219,8 +221,9 @@ def _canonical_request_payload(
     volume_id: uuid.UUID,
     argv: list[str],
     max_runtime_seconds: int,
+    scheduled_for: datetime | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "name": name,
         "revision_id": str(revision_id),
         "plan_id": str(plan_id),
@@ -228,6 +231,21 @@ def _canonical_request_payload(
         "argv": list(argv),
         "max_runtime_seconds": max_runtime_seconds,
     }
+    # Immediate submissions keep the historical fingerprint byte-for-byte, so
+    # replays of pre-scheduling rows still match. Scheduled submissions
+    # distinguish their activation instant.
+    if scheduled_for is not None:
+        payload["scheduled_for"] = scheduled_for.isoformat()
+    return payload
+
+
+def _normalize_scheduled_for(value: datetime | None) -> datetime | None:
+    """Naive datetimes are UTC by contract; aware ones convert to UTC naive."""
+    if value is None:
+        return None
+    if value.tzinfo is not None:
+        return value.astimezone(UTC).replace(tzinfo=None)
+    return value
 
 
 def _request_fingerprint(payload: dict[str, Any]) -> str:
@@ -405,6 +423,7 @@ class BatchJobService:
         name = self._validate_name(request.name)
         argv = self._validate_argv(request.argv)
         max_runtime_seconds = self._validate_runtime(request.max_runtime_seconds)
+        scheduled_for = _normalize_scheduled_for(request.scheduled_for)
         fingerprint = _request_fingerprint(
             _canonical_request_payload(
                 name=name,
@@ -413,13 +432,20 @@ class BatchJobService:
                 volume_id=request.volume_id,
                 argv=argv,
                 max_runtime_seconds=max_runtime_seconds,
+                scheduled_for=scheduled_for,
             )
         )
         key_hash = _idempotency_key_hash(key)
 
         existing = await self._find_by_idempotency(user.id, key_hash)
         if existing is not None:
+            # A replay of an already-accepted scheduled submission stays a
+            # replay even if its activation instant has since passed.
             return await self._replay(existing, fingerprint)
+
+        now = utc_now()
+        self._validate_scheduled_for(scheduled_for, now)
+        dormant = scheduled_for is not None
 
         if settings.batch_jobs_require_storage_enforcement:
             storage = StorageCapabilityService.probe()
@@ -449,9 +475,18 @@ class BatchJobService:
             argv=argv,
             max_runtime_seconds=max_runtime_seconds,
             state="queued",
-            reason_code="waiting_capacity",
+            # Dormant scheduled jobs carry no queue deadline and no credit
+            # hold until admission activates them at scheduled_for. Admission
+            # revalidates every frozen choice (and creates the paid hold)
+            # then, so a stale plan/revision or an empty balance fails the
+            # job truthfully at activation instead of at submission.
+            reason_code="scheduled" if dormant else "waiting_capacity",
             state_changed_at=now,
-            queue_expires_at=now + timedelta(seconds=settings.batch_jobs_queue_ttl_seconds),
+            scheduled_for=scheduled_for,
+            activated_at=None,
+            queue_expires_at=(
+                None if dormant else now + timedelta(seconds=settings.batch_jobs_queue_ttl_seconds)
+            ),
             revision_snapshot=_revision_snapshot(revision, template),
             plan_snapshot=_plan_snapshot(plan),
             volume_snapshot=_volume_snapshot(volume),
@@ -461,7 +496,7 @@ class BatchJobService:
             charged_credits=0,
             authorized_credits=authorized_credits,
             billing_rate_per_hour=rate_per_hour,
-            billing_state=HELD if billing_mode == "paid" else "none",
+            billing_state=HELD if billing_mode == "paid" and not dormant else "none",
             log_state="pending",
             log_truncated=False,
             log_size_bytes=0,
@@ -485,7 +520,7 @@ class BatchJobService:
         self.db.add(job)
         try:
             await self.db.flush()
-            if billing_mode == "paid":
+            if billing_mode == "paid" and not dormant:
                 try:
                     # Lock order stays admission -> user -> hold; the hold and
                     # job commit together, so a refused submission leaves neither.
@@ -543,6 +578,13 @@ class BatchJobService:
         if total_bytes > settings.batch_jobs_max_input_bytes:
             raise JobError("argv_too_large", 422, field="argv")
         return list(value)
+
+    def _validate_scheduled_for(self, value: datetime | None, now: datetime) -> datetime | None:
+        if value is None:
+            return None
+        if value <= now:
+            raise JobError("scheduled_for_in_past", 422, field="scheduled_for")
+        return value
 
     def _validate_runtime(self, value: int | None) -> int:
         if value is None:
@@ -727,7 +769,9 @@ class BatchJobService:
             job.reservation_active = False
             job.updated_at = now
             released = await CreditHoldService.release(self.db, job.id)
-            if released or job.billing_state == HELD or job.billing_mode == "paid":
+            # A dormant scheduled paid job never held credits, so cancelling
+            # it keeps billing_state "none" instead of claiming a release.
+            if released or job.billing_state == HELD:
                 job.billing_state = RELEASED
                 job.charged_credits = 0
             outcome = CANCEL_CANCELLED
@@ -867,6 +911,7 @@ class BatchJobService:
                 if overrides.max_runtime_seconds is not None
                 else source.max_runtime_seconds
             ),
+            scheduled_for=overrides.scheduled_for,
         )
         key = idempotency_key or f"clone-{uuid.uuid4()}"
         return await self.submit(user, key, submit_request)
@@ -956,6 +1001,7 @@ def _summary(job: BatchJob) -> BatchJobSummary:
         reason_code=job.reason_code,
         environment_name=environment_name,
         created_at=job.created_at,
+        scheduled_for=getattr(job, "scheduled_for", None),
         started_at=job.started_at,
         finished_at=job.finished_at,
         can_cancel=job.state in _CANCELLABLE_STATES,
@@ -1051,6 +1097,8 @@ def _detail(
         reason_message=_REASON_MESSAGES.get(job.reason_code or ""),
         created_at=job.created_at,
         updated_at=job.updated_at,
+        scheduled_for=getattr(job, "scheduled_for", None),
+        activated_at=getattr(job, "activated_at", None),
         queue_expires_at=job.queue_expires_at,
         started_at=job.started_at,
         finished_at=job.finished_at,

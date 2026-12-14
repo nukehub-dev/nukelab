@@ -351,3 +351,55 @@ class TestSchedulesAPIExtended:
             json={"action": "stop"},
         )
         assert response.status_code in [404, 403]
+
+    @pytest.mark.asyncio
+    async def test_schedule_run_history_endpoint(self, client, user_token, test_user, db_session):
+        """Run history lists fired/skipped/failed outcomes for an owned schedule."""
+        from datetime import UTC, datetime
+
+        from app.models.server_schedule import ServerSchedule
+        from app.services.schedule_history_service import record_schedule_run
+
+        server = Server(name="sched-hist-srv", user_id=test_user.id, status="stopped")
+        db_session.add(server)
+        await db_session.commit()
+        await db_session.refresh(server)
+        schedule = ServerSchedule(
+            server_id=server.id,
+            user_id=test_user.id,
+            action="start",
+            cron_expression="0 9 * * *",
+            timezone="UTC",
+            next_run_at=datetime.now(UTC).replace(tzinfo=None),
+            is_active=True,
+        )
+        db_session.add(schedule)
+        await db_session.commit()
+        await db_session.refresh(schedule)
+        await record_schedule_run(
+            db_session,
+            schedule_kind="server",
+            schedule_id=schedule.id,
+            user_id=test_user.id,
+            outcome="skipped",
+            reason_code="misfire",
+            occurrence_at=datetime.now(UTC).replace(tzinfo=None),
+            missed_count=2,
+        )
+
+        response = await client.get(
+            f"/api/schedules/servers/{server.id}/schedules/{schedule.id}/runs",
+            headers={"Authorization": f"Bearer {user_token}"},
+        )
+        assert response.status_code == 200
+        runs = response.json()["runs"]
+        assert len(runs) == 1
+        assert runs[0]["outcome"] == "skipped"
+        assert runs[0]["reason_code"] == "misfire"
+        assert runs[0]["missed_count"] == 2
+
+        missing = await client.get(
+            f"/api/schedules/servers/{server.id}/schedules/00000000-0000-0000-0000-000000000000/runs",
+            headers={"Authorization": f"Bearer {user_token}"},
+        )
+        assert missing.status_code == 404

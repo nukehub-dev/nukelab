@@ -22,6 +22,18 @@ section.
   fits the current pool; otherwise the UI reports the estimate as unknown with
   the blocking reason. Optional aging promotion (`QUEUE_AGING_*`, off by
   default) can promote long-waiting entries at dispatch time.
+- Scheduled batch submission: jobs can be submitted with a future start time
+  and stay dormant (no queue deadline, no credit hold) until admission
+  activates them and rechecks revision, plan, volume, cohort, and paid-plan
+  policy. Recurring job schedules submit a frozen job payload on a cron
+  cadence from the scheduler beat, with per-occurrence idempotency so retries
+  cannot double-fire.
+- Schedule-engine fixes: server and job schedules now compute next runs in
+  their named timezone (DST-aware, stored as naive UTC), skip occurrences
+  missed beyond a grace window with a counted `missed_count`, back off
+  exponentially after failures instead of refiring every scheduler tick, and
+  record bounded per-run fired/skipped/failed history.
+
 - Password recovery and email verification: enumeration-safe reset requests
   with hashed, single-use, expiring tokens delivered by the celery worker;
   reset confirmation revokes existing sessions; admins can issue a reset for

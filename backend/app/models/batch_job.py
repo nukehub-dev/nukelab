@@ -53,6 +53,12 @@ class BatchJob(Base):
             postgresql_where=sql_text("state = 'queued'"),
         ),
         Index(
+            "ix_batch_jobs_scheduled_due",
+            "scheduled_for",
+            "id",
+            postgresql_where=sql_text("state = 'queued' AND scheduled_for IS NOT NULL"),
+        ),
+        Index(
             "ix_batch_jobs_active_recovery",
             "state",
             "heartbeat_at",
@@ -99,7 +105,11 @@ class BatchJob(Base):
     reason_code = Column(String(64), nullable=True)
     state_changed_at = Column(DateTime, nullable=False, default=utc_now)
 
-    # Queue and execution checkpoints. Naive UTC.
+    # Queue and execution checkpoints. Naive UTC. A dormant scheduled job
+    # (scheduled_for set, activated_at null) has no queue deadline until
+    # admission activates it at or after scheduled_for.
+    scheduled_for = Column(DateTime, nullable=True)
+    activated_at = Column(DateTime, nullable=True)
     queue_expires_at = Column(DateTime, nullable=True)
     reserved_at = Column(DateTime, nullable=True)
     prepare_requested_at = Column(DateTime, nullable=True)

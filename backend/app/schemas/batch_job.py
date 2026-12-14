@@ -95,6 +95,7 @@ class BatchJobCloneRequest(BaseModel):
     name: str | None = None
     argv: list[str] | None = None
     max_runtime_seconds: int | None = None
+    scheduled_for: datetime | None = None
 
 
 class BatchJobSubmitRequest(BaseModel):
@@ -104,6 +105,79 @@ class BatchJobSubmitRequest(BaseModel):
     volume_id: UUID
     argv: list[str]
     max_runtime_seconds: int | None = None
+    # Naive values are read as UTC (the storage contract); aware values are
+    # converted to UTC. A future value creates a dormant queued job that
+    # activates at that instant.
+    scheduled_for: datetime | None = None
+
+
+class JobScheduleCreateRequest(BaseModel):
+    name: str
+    cron_expression: str
+    timezone: str = "UTC"
+    is_active: bool = True
+    revision_id: UUID
+    plan_id: UUID
+    volume_id: UUID
+    argv: list[str]
+    max_runtime_seconds: int | None = None
+
+
+class JobScheduleUpdateRequest(BaseModel):
+    name: str | None = None
+    cron_expression: str | None = None
+    timezone: str | None = None
+    is_active: bool | None = None
+    revision_id: UUID | None = None
+    plan_id: UUID | None = None
+    volume_id: UUID | None = None
+    argv: list[str] | None = None
+    max_runtime_seconds: int | None = None
+
+
+class JobScheduleDetail(BaseModel):
+    id: UUID
+    user_id: UUID
+    name: str
+    cron_expression: str
+    timezone: str | None = None
+    is_active: bool
+    revision_id: UUID | None = None
+    plan_id: UUID | None = None
+    volume_id: UUID | None = None
+    argv: list[str]
+    max_runtime_seconds: int
+    last_run_at: datetime | None = None
+    next_run_at: datetime | None = None
+    run_count: int = 0
+    missed_count: int = 0
+    consecutive_failures: int = 0
+    last_error: str | None = None
+    last_outcome: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class JobScheduleListResponse(BaseModel):
+    items: list[JobScheduleDetail]
+
+
+class ScheduleRunHistoryItem(BaseModel):
+    id: UUID
+    schedule_kind: str
+    schedule_id: UUID
+    outcome: str
+    reason_code: str | None = None
+    detail: str | None = None
+    occurrence_at: datetime | None = None
+    evaluated_at: datetime | None = None
+    missed_count: int = 0
+    result_id: UUID | None = None
+    created_at: datetime | None = None
+
+
+class ScheduleRunHistoryResponse(BaseModel):
+    items: list[ScheduleRunHistoryItem]
 
 
 class JobEnvironmentSummary(BaseModel):
@@ -167,6 +241,7 @@ class BatchJobSummary(BaseModel):
     reason_code: str | None = None
     environment_name: str
     created_at: datetime
+    scheduled_for: datetime | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None
     can_cancel: bool
@@ -185,6 +260,8 @@ class BatchJobDetail(BaseModel):
     reason_message: str | None = None
     created_at: datetime
     updated_at: datetime
+    scheduled_for: datetime | None = None
+    activated_at: datetime | None = None
     queue_expires_at: datetime | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None

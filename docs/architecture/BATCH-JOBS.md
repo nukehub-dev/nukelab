@@ -147,17 +147,48 @@ lock, so concurrent paid or zero-cost submissions cannot both claim the last
 slot; a same-key replay is rechecked before a queue-full rejection.
 
 Billing is frozen from the plan snapshot at submission. A zero-cost plan creates
-no hold. A paid plan creates one `credit_holds` row for
+no hold. An immediate paid plan creates one `credit_holds` row for
 `ceil(rate × max_runtime_seconds / 3600)` credits (minimum 1) in the same
 transaction as the job, after taking the shared admission lock and locking the
 user row. Insufficient spendable balance returns 402 `insufficient_credits` and
 creates neither row. The capabilities response reports `billing_mode=paid` only
 when the paid flag is on and always reports `secrets_enabled=false`.
 
+## Delayed and recurring submission
+
+A future `scheduled_for` creates a dormant `queued` job instead of an
+immediately dispatchable one: naive values are read as UTC, aware values are
+converted to UTC, and a past instant is rejected with 422
+`scheduled_for_in_past`. The request fingerprint includes the instant only for
+scheduled submissions, so immediate fingerprints are unchanged. A dormant job
+has no queue deadline and — for paid plans — no credit hold
+(`billing_state=none` with the amount frozen in `authorized_credits`); dispatch
+selection and admission skip it without expiring it. The first locked admission
+attempt at or after `scheduled_for` activates it: `activated_at` and
+`queue_expires_at` are stamped together, the paid hold is created there under
+the admission → user → hold lock order, and every other current-policy recheck
+below applies as usual. An unfunded balance or a paid flag turned off in the
+meantime fails the job at activation with the corresponding billing reason.
+
+`job_schedules` stores an owner-scoped recurring submission (cron, timezone,
+frozen revision/plan/volume/argv/max-runtime/name) behind
+`GET/POST /jobs/schedules`, `GET/PUT/DELETE /jobs/schedules/{id}`, and
+`GET /jobs/schedules/{id}/runs`, using the same JWT/RBAC and
+`jobs:read`/`jobs:submit` scope split as the rest of the jobs surface. The
+`evaluate_schedules` beat fires due occurrences through the normal submit path
+with a deterministic per-occurrence idempotency key (SHA-256 of schedule id
+and occurrence instant), so a retried evaluation replays the created job
+instead of double-firing. Shared schedule outcomes live in
+`schedule_run_history` (newest 100 per schedule): timezone-aware occurrence
+computation stored as naive UTC, misfires older than the 300-second grace
+skipped with a missed count, and exponential failure backoff instead of
+refiring on every scheduler tick.
+
 ## Admission
 
 Dispatch selects queued jobs through a durable rotating cursor under the shared
-admission lock. Selection is advisory; admission re-reads the row.
+admission lock. Selection is advisory; admission re-reads the row. Dormant
+scheduled jobs whose instant has not arrived are excluded from selection.
 Expired jobs release their holds before image or storage checks. If the deadline
 passes during preflight, expiry takes precedence over its failure or deferral.
 
