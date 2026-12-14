@@ -99,6 +99,7 @@ async def create_environment(
         color=data.get("color"),
         category=data.get("category"),
         is_public=data.get("is_public", True),
+        is_starter=data.get("is_starter", False),
         created_by=str(current_user.id),
     )
     return {"success": True, "data": env.to_dict(), "message": "Environment created"}

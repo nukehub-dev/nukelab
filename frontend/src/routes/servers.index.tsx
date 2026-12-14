@@ -36,6 +36,7 @@ import { DataTable } from '../components/data/data-table'
 import { EmptyState } from '../components/feedback/empty-state'
 import { StatusBadge } from '../components/data/status-badge'
 import { useServers, useServerActions, useBulkServerActions } from '../hooks/use-servers'
+import { saveOnboardingPatch } from '../hooks/use-onboarding'
 import { useReasonDialog } from '../hooks/use-reason-dialog'
 import { useEnvironments } from '../hooks/use-environments'
 import { usePlans } from '../hooks/use-plans'
@@ -1012,6 +1013,14 @@ function ServersPage() {
           createServer.mutate(data, {
             onSuccess: (result) => {
               if (useAuthStore.getState().user?.id !== user?.id) return
+              // Durable onboarding progress: plan/environment/volume were
+              // chosen in the dialog; launch counts once a server (not just
+              // a queue acceptance) exists. Best-effort, never blocks deploy.
+              const accepted = isQueuedServer(result)
+              void saveOnboardingPatch({
+                quick_start_accepted: true,
+                checklist: { plan: true, environment: true, volume: true, launch: !accepted },
+              }).catch(() => {})
               setDialogOpen(false)
               if (isQueuedServer(result)) {
                 void navigate({ search: { tab: 'queue', request: result.queue_id } })

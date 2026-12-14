@@ -18,8 +18,23 @@ from app.models.user import User
 from app.services.analytics_service import AnalyticsService
 
 router = APIRouter()
+admin_router = APIRouter()
 
 MAX_DATE_RANGE_DAYS = 365
+
+
+@admin_router.get("/analytics/activation")
+async def get_activation_report(
+    current_user: User = Depends(get_current_user),
+    _=Depends(require_permissions(Permission.ANALYTICS_READ)),
+    db: AsyncSession = Depends(get_db),
+):
+    """First-run activation funnel. Admin only (ADMIN_ACCESS + analytics:read)."""
+    checker = PermissionChecker(current_user)
+    checker.require(Permission.ADMIN_ACCESS)
+
+    service = AnalyticsService(db)
+    return await service.get_activation_report()
 
 
 def _parse_date_params(

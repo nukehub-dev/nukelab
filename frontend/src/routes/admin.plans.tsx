@@ -156,6 +156,7 @@ function PlansPage() {
     visible_to_roles: ['user'] as string[],
     allow_servers: true,
     allow_batch_jobs: false,
+    is_starter: false,
     priority: 0,
   })
 
@@ -184,6 +185,7 @@ function PlansPage() {
       visible_to_roles: ['user'],
       allow_servers: true,
       allow_batch_jobs: false,
+      is_starter: false,
       priority: 0,
     })
     setDialogOpen(true)
@@ -206,6 +208,7 @@ function PlansPage() {
       is_public: plan.is_public,
       visible_to_roles: plan.visible_to_roles || ['user'],
       allow_servers: plan.allow_servers ?? true,
+      is_starter: plan.is_starter ?? false,
       allow_batch_jobs: (plan.allow_batch_jobs ?? true) && plan.gpu_limit === 0,
       priority: plan.priority,
     })
@@ -255,6 +258,7 @@ function PlansPage() {
           visible_to_roles: formData.visible_to_roles,
           allow_servers: formData.allow_servers,
           allow_batch_jobs: formData.allow_batch_jobs,
+          is_starter: formData.is_starter,
           priority: formData.priority,
         },
       })
@@ -275,6 +279,7 @@ function PlansPage() {
         visible_to_roles: formData.visible_to_roles,
         allow_servers: formData.allow_servers,
         allow_batch_jobs: formData.allow_batch_jobs,
+        is_starter: formData.is_starter,
         priority: formData.priority,
       })
     }
@@ -900,12 +905,20 @@ function PlansPage() {
                     />
                     <span className="text-sm">Batch jobs</span>
                   </label>
+                  <label className="flex items-center gap-3 cursor-pointer group">
+                    <Checkbox
+                      checked={formData.is_starter}
+                      onChange={(checked) => setFormData({ ...formData, is_starter: checked })}
+                    />
+                    <span className="text-sm">Starter plan — preselected for new users</span>
+                  </label>
                 </div>
                 <p className="text-xs text-muted-foreground">
                   Enable Batch jobs to offer this plan in the job form. Batch jobs require a
                   CPU-only plan; job-only plans are hidden from server deployment. Queued jobs using
                   this plan fail admission if Batch jobs is disabled. The same hourly cost is used
-                  for both.
+                  for both. Mark one server plan as the starter so first-run guidance preselects it
+                  for new users.
                 </p>
               </div>
 

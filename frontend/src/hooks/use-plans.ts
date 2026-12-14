@@ -58,6 +58,7 @@ interface CreatePlanData {
   visible_to_roles?: string[]
   allow_servers?: boolean
   allow_batch_jobs?: boolean
+  is_starter?: boolean
   priority?: number
 }
 
@@ -76,6 +77,7 @@ interface UpdatePlanData {
   visible_to_roles?: string[]
   allow_servers?: boolean
   allow_batch_jobs?: boolean
+  is_starter?: boolean
   priority?: number
   is_active?: boolean
 }

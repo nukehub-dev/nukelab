@@ -44,6 +44,9 @@ class ServerPlan(Base):
     # Restrictions
     is_public = Column(Boolean, default=False)
     visible_to_roles = Column(JSON, default=list)
+    # Recommended first-run starting plan (exactly one eligible starter wins
+    # during default resolution; see onboarding_service).
+    is_starter = Column(Boolean, default=False, nullable=False)
 
     # Status
     is_active = Column(Boolean, default=True)
@@ -83,6 +86,7 @@ class ServerPlan(Base):
             "allow_batch_jobs": self.allow_batch_jobs,
             "is_public": self.is_public,
             "visible_to_roles": self.visible_to_roles or [],
+            "is_starter": bool(self.is_starter),
             "is_active": self.is_active,
             "priority": self.priority,
             "created_at": self.created_at.isoformat() if self.created_at else None,

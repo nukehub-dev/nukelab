@@ -940,6 +940,120 @@ class AnalyticsService:
             for env_id, name, server_count in environments
         ]
 
+    async def get_activation_report(self) -> dict[str, Any]:
+        """First-run activation funnel computed from existing data only.
+
+        Definitions (documented in the response ``definitions`` field):
+
+        - *started*: the user owns at least one server with
+          ``started_at`` set (a launch that reached provisioning).
+        - *opened*: the user was issued at least one server access token
+          (``server_access_tokens`` row), i.e. they opened a server.
+        - *time to first server*: seconds from user ``created_at`` to the
+          earliest ``started_at`` of their servers; the median is taken
+          over started users only.
+        - Cohorts group users by registration month (``YYYY-MM``).
+        """
+        import statistics
+
+        from app.models.server_access_token import ServerAccessToken
+
+        users_result = await self.db.execute(
+            select(User.id, User.created_at).order_by(User.created_at, User.id)
+        )
+        user_rows = users_result.all()
+
+        servers_result = await self.db.execute(
+            select(Server.user_id, func.min(Server.started_at), func.min(Server.created_at))
+            .where(Server.user_id.isnot(None))
+            .group_by(Server.user_id)
+        )
+        first_server_by_user: dict[str, str | None] = {}
+        server_created_by_user: dict[str, Any] = {}
+        for user_id, first_started_at, first_created_at in servers_result.all():
+            first_server_by_user[str(user_id)] = first_started_at
+            server_created_by_user[str(user_id)] = first_created_at
+
+        tokens_result = await self.db.execute(select(ServerAccessToken.user_id).distinct())
+        opened_user_ids = {str(row[0]) for row in tokens_result.all()}
+
+        def _pct(part: int, total: int) -> float:
+            return round((part / total) * 100, 1) if total else 0.0
+
+        started_seconds: list[float] = []
+        started_count = 0
+        opened_count = 0
+        cohorts: dict[str, dict[str, Any]] = {}
+
+        for user_id, created_at in user_rows:
+            uid = str(user_id)
+            started_at = first_server_by_user.get(uid)
+            is_started = started_at is not None
+            is_opened = uid in opened_user_ids
+            delta_seconds: float | None = None
+            if is_started and created_at is not None:
+                delta = (started_at - created_at).total_seconds()
+                delta_seconds = max(delta, 0.0)
+                started_seconds.append(delta_seconds)
+            if is_started:
+                started_count += 1
+            if is_opened:
+                opened_count += 1
+
+            month = created_at.strftime("%Y-%m") if created_at is not None else "unknown"
+            cohort = cohorts.setdefault(
+                month,
+                {
+                    "cohort_month": month,
+                    "registered_users": 0,
+                    "started_users": 0,
+                    "opened_users": 0,
+                    "_seconds": [],
+                },
+            )
+            cohort["registered_users"] += 1
+            if is_started:
+                cohort["started_users"] += 1
+            if is_opened:
+                cohort["opened_users"] += 1
+            if delta_seconds is not None:
+                cohort["_seconds"].append(delta_seconds)
+
+        total_users = len(user_rows)
+        median_seconds = float(statistics.median(started_seconds)) if started_seconds else None
+
+        cohort_rows = []
+        for month in sorted(cohorts):
+            cohort = cohorts[month]
+            registered = cohort["registered_users"]
+            seconds = cohort.pop("_seconds")
+            cohort_rows.append(
+                {
+                    **cohort,
+                    "started_percent": _pct(cohort["started_users"], registered),
+                    "opened_percent": _pct(cohort["opened_users"], registered),
+                    "median_time_to_first_server_seconds": (
+                        float(statistics.median(seconds)) if seconds else None
+                    ),
+                }
+            )
+
+        return {
+            "total_users": total_users,
+            "users_with_first_server_started": started_count,
+            "percent_with_first_server_started": _pct(started_count, total_users),
+            "users_who_opened_a_server": opened_count,
+            "percent_who_opened_a_server": _pct(opened_count, total_users),
+            "median_time_to_first_server_seconds": median_seconds,
+            "cohorts": cohort_rows,
+            "definitions": {
+                "started": "user owns at least one server with started_at set",
+                "opened": "user was issued at least one server access token",
+                "time_to_first_server": "seconds from registration to earliest server started_at; median over started users",
+                "cohort": "users grouped by registration month (YYYY-MM, UTC)",
+            },
+        }
+
     async def get_plan_usage(self) -> list[dict[str, Any]]:
         """Get usage by plan"""
         from app.models.server_plan import ServerPlan

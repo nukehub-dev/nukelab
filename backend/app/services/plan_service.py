@@ -50,6 +50,7 @@ class PlanService:
             "allow_servers": plan.allow_servers,
             "allow_batch_jobs": plan.allow_batch_jobs,
             "is_public": plan.is_public,
+            "is_starter": plan.is_starter,
             "visible_to_roles": list(plan.visible_to_roles or []),
             "is_active": plan.is_active,
             "priority": plan.priority,
@@ -235,6 +236,7 @@ class PlanService:
         visible_to_roles: list[str] | None = None,
         allow_servers: bool = True,
         allow_batch_jobs: bool = False,
+        is_starter: bool = False,
         priority: int = 0,
         actor_id: str | None = None,
         reason: str | None = None,
@@ -270,6 +272,7 @@ class PlanService:
             visible_to_roles=visible_to_roles or [],
             allow_servers=allow_servers,
             allow_batch_jobs=allow_batch_jobs,
+            is_starter=is_starter,
             priority=priority,
         )
 

@@ -54,6 +54,7 @@ interface CreateEnvironmentData {
   icon?: string
   color?: string
   is_public?: boolean
+  is_starter?: boolean
 }
 
 interface UpdateEnvironmentData {
@@ -66,6 +67,7 @@ interface UpdateEnvironmentData {
   icon?: string
   color?: string
   is_public?: boolean
+  is_starter?: boolean
 }
 
 export function useEnvironmentActions() {

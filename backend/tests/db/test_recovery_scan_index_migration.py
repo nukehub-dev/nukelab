@@ -17,7 +17,8 @@ BATCH_REVISION = "b7d4e1c9a2f5"
 ADMISSION_REVISION = "e2c7a9f4d6b1"
 DECLARED_OUTPUTS_REVISION = "c3f9a8d2e517"
 WEBHOOK_REVISION = "e7b4c9a2d301"
-HEAD_REVISION = "d4e8f1a2b603"
+SECRETS_REVISION = "d4e8f1a2b603"
+HEAD_REVISION = "9f4c2a7b8e31"
 INDEX_EXPECTATIONS = {
     "server_launch_operations": (
         "ix_server_launch_operations_recovery_scan",
@@ -69,7 +70,8 @@ def test_recovery_scan_indexes_upgrade_downgrade_and_reupgrade(migration_databas
     assert script.get_revision(ADMISSION_REVISION).down_revision == BATCH_REVISION
     assert script.get_revision(DECLARED_OUTPUTS_REVISION).down_revision == "c7e5a9b2d814"
     assert script.get_revision(WEBHOOK_REVISION).down_revision == DECLARED_OUTPUTS_REVISION
-    assert script.get_revision(HEAD_REVISION).down_revision == WEBHOOK_REVISION
+    assert script.get_revision(SECRETS_REVISION).down_revision == WEBHOOK_REVISION
+    assert script.get_revision(HEAD_REVISION).down_revision == SECRETS_REVISION
     assert script.get_revision("c7e5a9b2d814").down_revision == "b8c4a2f19d03"
     assert script.get_revision("b8c4a2f19d03").down_revision == "d42cf30ea917"
     assert script.get_revision("d42cf30ea917").down_revision == "a3b8c1d4e5f6"

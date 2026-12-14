@@ -103,6 +103,7 @@ export interface Environment {
   category?: string
   is_active: boolean
   is_public: boolean
+  is_starter?: boolean
   created_at: string
   updated_at?: string
   created_by?: string
@@ -127,6 +128,7 @@ export interface Plan {
   visible_to_roles: string[]
   allow_servers?: boolean
   allow_batch_jobs?: boolean
+  is_starter?: boolean
   is_active: boolean
   priority: number
   created_at: string
@@ -273,6 +275,21 @@ export interface PublicProfile {
   created_at?: string
 }
 
+export interface OnboardingChecklist {
+  plan: boolean
+  environment: boolean
+  volume: boolean
+  launch: boolean
+  open: boolean
+}
+
+export interface OnboardingState {
+  seen_at: string | null
+  dismissed_at: string | null
+  checklist: OnboardingChecklist
+  quick_start_accepted: boolean
+}
+
 export interface UserPreferences {
   theme?: string
   accent_color?: string | null
@@ -293,6 +310,7 @@ export interface UserPreferences {
   max_server_runtime_enabled?: boolean
   max_server_runtime?: number
   stop_on_logout?: boolean
+  onboarding?: OnboardingState
 }
 
 export interface ApiError {

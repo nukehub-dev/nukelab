@@ -165,6 +165,7 @@ async def create_plan(
         visible_to_roles=data.get("visible_to_roles"),
         allow_servers=data.get("allow_servers", True),
         allow_batch_jobs=data.get("allow_batch_jobs", False),
+        is_starter=data.get("is_starter", False),
         priority=data.get("priority", 0),
         actor_id=str(current_user.id),
         reason=reason,

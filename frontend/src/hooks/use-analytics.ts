@@ -188,6 +188,38 @@ export interface RequestMetricsData {
   filters: Record<string, unknown>
 }
 
+export interface ActivationCohort {
+  cohort_month: string
+  registered_users: number
+  started_users: number
+  opened_users: number
+  started_percent: number
+  opened_percent: number
+  median_time_to_first_server_seconds: number | null
+}
+
+export interface ActivationReport {
+  total_users: number
+  users_with_first_server_started: number
+  percent_with_first_server_started: number
+  users_who_opened_a_server: number
+  percent_who_opened_a_server: number
+  median_time_to_first_server_seconds: number | null
+  cohorts: ActivationCohort[]
+  definitions: Record<string, string>
+}
+
+export function useActivationReport() {
+  return useQuery({
+    queryKey: ['analytics', 'activation'],
+    queryFn: async () => {
+      const response = await api.get<ActivationReport>('/admin/analytics/activation')
+      return response
+    },
+    staleTime: 60000,
+  })
+}
+
 export function useUserUsage(userId: string, params: DateRangeParams = {}) {
   const qs = buildQueryString(params)
   return useQuery({
