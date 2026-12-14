@@ -148,7 +148,9 @@ def test_fresh_upgrade_downgrade_and_reupgrade(migration_database):
     command.downgrade(config, ADMISSION_REVISION)
     after_billing = asyncio.run(tables(name))
     assert "credit_holds" not in after_billing
-    assert NEW_TABLES - {"credit_holds"} <= after_billing
+    # server_snapshots is created by a migration above ADMISSION_REVISION,
+    # so the downgrade to admission removes it along with credit_holds.
+    assert NEW_TABLES - {"credit_holds", "server_snapshots"} <= after_billing
     # The next downgrade removes only the admission reservation columns.
     command.downgrade(config, BATCH_REVISION)
     after_admission = asyncio.run(tables(name))
@@ -164,6 +166,7 @@ def test_fresh_upgrade_downgrade_and_reupgrade(migration_database):
             "batch_jobs",
             "batch_job_logs",
             "credit_holds",
+            "server_snapshots",
         }
         <= after_batch
     )
@@ -178,6 +181,7 @@ def test_fresh_upgrade_downgrade_and_reupgrade(migration_database):
         "batch_jobs",
         "batch_job_logs",
         "credit_holds",
+        "server_snapshots",
     } <= asyncio.run(tables(name))
     command.upgrade(config, "head")
     command.downgrade(config, PREVIOUS_REVISION)
