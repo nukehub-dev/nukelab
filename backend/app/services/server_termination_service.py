@@ -180,7 +180,10 @@ class ServerTerminationService:
         if not isinstance(state, dict) or type(state.get("Running")) is not bool:
             raise LaunchError("runtime_unverified", 503)
         try:
-            if state["Running"]:
+            # A paused container reports Running=True with Paused=True; stop
+            # it like any running predecessor (direct stop from paused
+            # releases reservations exactly like stop from running).
+            if state["Running"] or state.get("Paused"):
                 try:
                     await self.driver.stop_container(container_id)
                 except ContainerDriverError as exc:
@@ -252,6 +255,10 @@ class ServerTerminationService:
                 or server.container_id != operation.container_id
             ):
                 raise LaunchError("launch_in_progress", 409)
+            # Fold any open pause first so stop reconciliation excludes the
+            # paused interval from billed runtime.
+            if server.paused_at is not None:
+                server.fold_pause(utc_now())
             server.status = "stopped"
             server.container_id = None
             if operation.previous_status != "stopped":

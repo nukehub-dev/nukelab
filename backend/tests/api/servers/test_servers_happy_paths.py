@@ -86,7 +86,12 @@ class TestServerGetEndpoints:
     async def test_get_server_container_sync_paused(
         self, client, user_token, test_user, db_session
     ):
-        """Paused containers retain memory and must keep their resource reservation."""
+        """Externally paused containers map to the first-class paused status.
+
+        Paused servers retain their resource reservation (quota/pool/GPU
+        count them as active) while hourly billing freezes, so the observer
+        records ``paused`` instead of tolerating the state as unknown.
+        """
         server = Server(
             name="sync-paused", user_id=test_user.id, status="running", container_id="cid-paused"
         )
@@ -100,7 +105,7 @@ class TestServerGetEndpoints:
             )
         assert response.status_code == 200
         data = response.json()
-        assert data["status"] == "running"
+        assert data["status"] == "paused"
 
     @pytest.mark.asyncio
     async def test_get_server_container_sync_exited(

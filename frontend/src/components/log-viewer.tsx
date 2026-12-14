@@ -30,6 +30,12 @@ interface LogViewerProps {
   tail?: number
   isLoading?: boolean
   onPauseChange?: (paused: boolean) => void
+  /**
+   * When provided, the download button delegates to this handler (typically
+   * the bounded server download endpoint) instead of exporting the loaded
+   * in-page tail as a blob.
+   */
+  onDownload?: () => void | Promise<void>
 }
 
 interface LogEntry {
@@ -102,6 +108,7 @@ export function LogViewer({
   tail: _tail = 100,
   isLoading,
   onPauseChange,
+  onDownload,
 }: LogViewerProps) {
   const [searchQuery, setSearchQuery] = useState('')
   const [levelFilter, setLevelFilter] = useState<LogEntry['level'] | 'all'>('all')
@@ -157,6 +164,10 @@ export function LogViewer({
   }
 
   const downloadLogs = () => {
+    if (onDownload) {
+      void onDownload()
+      return
+    }
     const text = filtered.map((e) => e.raw).join('\n')
     const blob = new Blob([text], { type: 'text/plain' })
     const url = URL.createObjectURL(blob)

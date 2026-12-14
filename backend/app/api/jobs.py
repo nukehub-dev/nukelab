@@ -351,3 +351,39 @@ async def job_logs(
         return await BatchJobService(db).logs(current_user, job_id)
     except JobError as exc:
         raise _http_error(exc) from exc
+
+
+@router.get("/{job_id}/logs/download", dependencies=[read_scope])
+async def job_logs_download(
+    job_id: uuid.UUID,
+    current_user: read_user,
+    db: db_session,
+    tail: Annotated[int, Query(ge=1, le=100000)] | None = None,
+):
+    """Download the job's retained log payload as a plain-text attachment.
+
+    Owner/scope rules match the JSON logs endpoint exactly. The retained
+    payload is already size- and time-bounded by the job runtime; ``tail``
+    additionally limits the download to the last N lines. Jobs whose logs
+    are pending, unavailable or expired have no downloadable text (404
+    ``logs_unavailable``) — the JSON endpoint remains the state surface.
+    """
+    try:
+        result = await BatchJobService(db).logs(current_user, job_id)
+    except JobError as exc:
+        raise _http_error(exc) from exc
+    if result.text is None or result.state not in ("available", "truncated"):
+        raise HTTPException(status_code=404, detail={"code": "logs_unavailable"})
+    text = result.text
+    if tail is not None:
+        lines = text.splitlines()
+        if len(lines) > tail:
+            text = "\n".join(lines[-tail:])
+    return Response(
+        content=text,
+        media_type="text/plain; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="job-{job_id}-logs.txt"',
+            "Cache-Control": "private, no-store",
+        },
+    )

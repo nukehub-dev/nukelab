@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.batch_job import ACTIVE_JOB_STATES, BatchJob
 from app.models.resource_quota import ResourceQuota
-from app.models.server import Server
+from app.models.server import RESERVED_SERVER_STATES, Server
 from app.models.server_plan import ServerPlan
 from app.models.volume import Volume
 
@@ -191,10 +191,11 @@ class QuotaService:
 
         quota = await self.get_or_create_user_quota(user_id, commit=commit)
 
-        # Get all active servers for user
+        # Get all active servers for user. Paused servers count as active
+        # usage: pausing freezes compute billing but retains the reservation.
         conditions = [
             Server.user_id == uuid.UUID(user_id),
-            Server.status.in_(["running", "starting", "stopping"]),
+            Server.status.in_(RESERVED_SERVER_STATES),
         ]
         if exclude_server_id:
             conditions.append(Server.id != uuid.UUID(exclude_server_id))
@@ -331,7 +332,7 @@ class QuotaService:
         plan_conditions = [
             Server.user_id == uuid.UUID(user_id),
             Server.plan_id == uuid.UUID(plan_id),
-            Server.status.in_(["running", "starting", "stopping"]),
+            Server.status.in_(RESERVED_SERVER_STATES),
         ]
         if exclude_server_id:
             plan_conditions.append(Server.id != uuid.UUID(exclude_server_id))

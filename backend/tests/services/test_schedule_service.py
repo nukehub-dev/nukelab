@@ -387,6 +387,11 @@ class TestScheduleServiceExecute:
             ("start", "stopped", "running"),
             ("stop", "running", "stopped"),
             ("restart", "running", "running"),
+            # Paused semantics: start resumes, stop releases, restart
+            # unpauses then restarts.
+            ("start", "paused", "running"),
+            ("stop", "paused", "stopped"),
+            ("restart", "paused", "running"),
         ],
     )
     async def test_actions_use_guarded_boundary_and_close_driver(

@@ -29,7 +29,7 @@ export interface ServerVolumeMount {
 export interface Server {
   id: string
   name: string
-  status: 'running' | 'stopped' | 'pending' | 'error'
+  status: 'running' | 'paused' | 'stopped' | 'pending' | 'error'
   external_url?: string
   user_id?: string
   username?: string

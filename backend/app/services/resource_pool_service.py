@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.core.time_utils import utc_now
 from app.models.batch_job import ACTIVE_JOB_STATES, BatchJob
-from app.models.server import Server
+from app.models.server import RESERVED_SERVER_STATES, Server
 from app.models.server_plan import ServerPlan
 from app.models.server_queue import ServerQueue
 
@@ -120,9 +120,13 @@ class ResourcePoolService:
         }
 
     async def _get_allocated_resources(self) -> dict[str, float]:
-        """Get resources allocated by running servers"""
+        """Get resources allocated by reserved servers.
+
+        Paused servers still reserve host CPU/memory/disk: pausing freezes
+        billing, not the reservation, so they must keep counting here.
+        """
         result = await self.db.execute(
-            select(Server).where(Server.status.in_(["running", "starting", "stopping"]))
+            select(Server).where(Server.status.in_(RESERVED_SERVER_STATES))
         )
         servers = result.scalars().all()
 
@@ -307,7 +311,7 @@ class ResourcePoolService:
           rotates which batch is scanned first; within a wave, dispatch is
           first-fit in priority order, which is what is simulated here.
         * The starting pool is what ``get_available_resources`` reports now
-          (running/starting/stopping servers and reserved batch jobs already
+          (running/starting/stopping/paused servers and reserved batch jobs already
           subtracted), plus free exclusive-GPU devices when a GPU pool is
           configured. Legacy shared-GPU mode (no pool, GPU enabled) imposes
           no exclusive GPU constraint.

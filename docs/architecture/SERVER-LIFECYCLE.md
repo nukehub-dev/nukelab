@@ -47,6 +47,7 @@ executor termination evidence; elapsed time alone never authorizes takeover.
 | `starting` | Launch/replacement reserved; uncertainty may require reconciliation |
 | `running` | Runtime identity and readiness verified |
 | `stopping` | Termination reserved; resources remain protected until verified |
+| `paused` | Container frozen in place; billing frozen, reservations retained |
 | `stopped` | Termination verified or an existing stopped server retained |
 | `error` | Failed server state outside an active protected operation |
 
@@ -96,6 +97,36 @@ version and active operation under admission before applying a status change.
 They cannot convert an active `starting`/`stopping` reservation into a released state.
 Paused runtimes keep their compute/memory reservation because pausing does not
 release their host memory.
+
+### Pause/resume
+
+`server_pause_service.py` freezes and thaws the container through fenced
+`pause`/`unpause` journal operations, verifying runtime identity before and
+after the transition. The billing contract is asymmetric by design: a paused
+server accrues **no** hourly compute credits (the periodic billing task bills
+only `running` servers, and final stop reconciliation subtracts the
+accumulated `paused_seconds`), while every resource reservation — user quota,
+host pool accounting, exclusive GPU devices and volume mounts — is retained
+for the whole pause. Idle and max-runtime clocks freeze with the server:
+`last_activity` and `expires_at` shift forward by the paused interval on
+resume, and health checks, idle shutdown and auto-stop enforcement all skip
+paused servers. Schedules map `start` to resume-in-place, `stop` to
+stop-and-release, and `restart` to unpause-then-restart. An externally paused
+container is observed as the first-class `paused` status rather than being
+tolerated as unknown.
+
+### Composed snapshots
+
+A server snapshot (`server_snapshots`) bundles the server's verified launch
+provenance with one completed offline volume backup per mounted volume. The
+source server must be stopped or paused and its plan must allow snapshots;
+creation preflights every volume before reserving any backup, and the row
+remains `pending` until every backup reaches a terminal state. Restore
+reserves a new destination volume per backup, waits for each restore to
+complete, and recreates through the approved provenance flow with explicit
+restored-volume bindings and a fresh GPU allocation — the normal launch
+policy checks apply unchanged. Deleting a snapshot removes only the snapshot
+row; its volume backups follow the ordinary backup retention lifecycle.
 
 ## Runtime and toolchain identity
 

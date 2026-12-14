@@ -192,6 +192,10 @@ class VolumeBackupService:
                 select(Server.id)
                 .where(
                     or_(Server.volume_id == volume.id, Server.id.in_(mounted)),
+                    # "paused" is intentionally absent: a paused server's
+                    # processes are frozen, so an offline capture is safe
+                    # (the recovery runtime also skips paused containers,
+                    # and resume is refused while a backup guard is active).
                     Server.status.in_(["running", "healthy", "starting", "stopping"]),
                 )
                 .limit(1)

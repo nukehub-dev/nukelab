@@ -614,7 +614,13 @@ def evaluate_alert_rules(self):
 
 @celery_app.task(bind=True)
 def process_nuke_billing(self):
-    """Bill running servers; depletion stops use verified durable termination."""
+    """Bill running servers; depletion stops use verified durable termination.
+
+    Paused servers are deliberately excluded (both by this query and the
+    per-server status recheck below): pausing freezes hourly compute billing
+    while the server retains its resource reservations. Final stop
+    reconciliation subtracts the accumulated paused interval as well.
+    """
 
     async def bill():
         from sqlalchemy import select
@@ -1523,7 +1529,15 @@ def update_prometheus_business_metrics(self):
         set_nuke_balance_total(int(nuke_total))
 
         # Reset all known status gauges, then set current values
-        known_statuses = {"pending", "starting", "running", "stopping", "stopped", "error"}
+        known_statuses = {
+            "pending",
+            "starting",
+            "running",
+            "stopping",
+            "stopped",
+            "paused",
+            "error",
+        }
         for status in known_statuses:
             set_servers_total(status, server_counts.get(status, 0))
 
@@ -1737,6 +1751,25 @@ def process_volume_recovery(self, kind: str, operation_id: str):
             if operation is None:
                 raise ValueError("Invalid recovery operation")
             result = await operation(identifier)
+            if kind == "backup" and result.status in (
+                "completed",
+                "failed",
+                "recovery_required",
+            ):
+                # Composed server snapshots waiting on this backup advance
+                # from their backups' terminal states (best-effort; reads
+                # also refresh, so a missed hook never strands a snapshot).
+                try:
+                    from app.services.server_snapshot_service import (
+                        finalize_snapshots_for_backup,
+                    )
+
+                    await finalize_snapshots_for_backup(
+                        resources.db, identifier, backup_service=service
+                    )
+                except Exception:
+                    await resources.db.rollback()
+                    logger.exception("Snapshot finalization deferred for backup %s", identifier)
             if (
                 result.status in ("completed", "failed", "recovery_required")
                 and result.status != before_status

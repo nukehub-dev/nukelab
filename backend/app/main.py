@@ -42,6 +42,7 @@ from app.api import (
     search,
     server_provenance,
     server_queue,
+    server_snapshots,
     servers,
     system,
     tokens,
@@ -307,6 +308,7 @@ app.add_middleware(TracingEnrichmentMiddleware)
 app.include_router(auth.router, prefix="/auth", tags=["auth"])
 app.include_router(users.router, prefix="/users", tags=["users"])
 app.include_router(server_provenance.router, prefix="/servers", tags=["server-provenance"])
+app.include_router(server_snapshots.router, prefix="/servers", tags=["server-snapshots"])
 app.include_router(servers.router, prefix="/servers", tags=["servers"])
 app.include_router(server_queue.router, prefix="/server-queue", tags=["server-queue"])
 app.include_router(jobs.router, prefix="/jobs", tags=["jobs"])

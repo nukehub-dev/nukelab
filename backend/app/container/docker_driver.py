@@ -1323,6 +1323,32 @@ class DockerDriver(ContainerDriver):
         except aiodocker.DockerError as e:
             raise _map_error(e) from e
 
+    async def _pause_or_unpause(self, container_id: str, *, pause: bool) -> None:
+        """POST the Docker/Podman pause/unpause endpoint for one container.
+
+        aiodocker's DockerContainer has no stable pause helper across the
+        versions we pin, so call the REST endpoint directly (Podman's compat
+        API implements both verbs). A 204 empty body is the success signal.
+        """
+        verb = "pause" if pause else "unpause"
+        try:
+            container = await self.client.containers.get(container_id)
+            helper = getattr(container, verb, None)
+            if callable(helper):
+                await helper()
+                return
+            await self.client._query_json(f"containers/{container_id}/{verb}", method="POST")
+        except aiodocker.DockerError as e:
+            raise _map_error(e) from e
+
+    async def pause_container(self, container_id: str):
+        """Freeze a container's processes. Raises ContainerDriverError on failure."""
+        await self._pause_or_unpause(container_id, pause=True)
+
+    async def unpause_container(self, container_id: str):
+        """Resume a paused container. Raises ContainerDriverError on failure."""
+        await self._pause_or_unpause(container_id, pause=False)
+
     async def delete_container(self, container_id: str, force: bool = True):
         """Delete a container. Raises ContainerDriverError on failure."""
         try:
@@ -1339,13 +1365,18 @@ class DockerDriver(ContainerDriver):
             raise _map_error(e) from e
 
     async def get_container_status(self, container_id: str) -> str:
-        """Return "running", "paused", or "stopped" for a container."""
+        """Return "running", "paused", or "stopped" for a container.
+
+        A paused container reports Running=True *and* Paused=True (with
+        Status="paused"), so Paused must be checked before Running or an
+        externally paused container reads as plain running.
+        """
         info = await self.get_container_info(container_id)
         state = info.get("State", {})
-        if state.get("Running"):
-            return "running"
-        elif state.get("Paused"):
+        if state.get("Paused") or state.get("Status") == "paused":
             return "paused"
+        elif state.get("Running"):
+            return "running"
         else:
             return "stopped"
 

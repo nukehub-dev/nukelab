@@ -203,7 +203,7 @@ async def update_volume(
             .join(Server, ServerVolume.server_id == Server.id)
             .where(
                 ServerVolume.volume_id == volume.id,
-                Server.status.in_(["running", "healthy"]),
+                Server.status.in_(["running", "healthy", "paused"]),
             )
         )
         active_mounts = mount_result.scalar() or 0

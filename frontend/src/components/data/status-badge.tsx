@@ -3,11 +3,20 @@
 
 import { cn } from '../../lib/utils'
 import { motion } from 'framer-motion'
-import { CheckCircle2, Square, Loader2, AlertCircle, AlertTriangle, Info } from 'lucide-react'
+import {
+  CheckCircle2,
+  Square,
+  Loader2,
+  AlertCircle,
+  AlertTriangle,
+  Info,
+  Pause,
+} from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 
 type StatusType =
   | 'running'
+  | 'paused'
   | 'stopped'
   | 'pending'
   | 'error'
@@ -41,6 +50,13 @@ const statusConfig: Record<
     textColor: 'text-emerald-400',
     borderColor: 'border-emerald-500/20',
     defaultLabel: 'Running',
+  },
+  paused: {
+    icon: Pause,
+    bgColor: 'bg-amber-500/10',
+    textColor: 'text-amber-400',
+    borderColor: 'border-amber-500/20',
+    defaultLabel: 'Paused',
   },
   stopped: {
     icon: Square,

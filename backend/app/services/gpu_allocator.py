@@ -171,14 +171,15 @@ class GpuAllocatorService:
         """Drop allocation rows whose owner no longer needs them.
 
         Safety net for crashed releases: removes rows older than
-        _RECONCILE_GRACE whose server is gone, is not running/starting/stopping,
-        or has allocated_gpu == 0; or whose job is gone, is terminal/queued,
-        or has no reserved GPU. Job rows in starting/running/cancelling/
-        recovery_required keep their devices until the fenced terminal
-        release proves the executor gone. Fresh rows are kept so in-flight
-        spawns/admissions are not reaped mid-create. commit=False flushes
-        cleanup without committing the caller's transaction; ordinary
-        admission does not invoke cleanup.
+        _RECONCILE_GRACE whose server is gone, is not
+        running/starting/stopping/paused (paused servers retain their GPU
+        devices), or has allocated_gpu == 0; or whose job is gone, is
+        terminal/queued, or has no reserved GPU. Job rows in
+        starting/running/cancelling/recovery_required keep their devices
+        until the fenced terminal release proves the executor gone. Fresh
+        rows are kept so in-flight spawns/admissions are not reaped
+        mid-create. commit=False flushes cleanup without committing the
+        caller's transaction; ordinary admission does not invoke cleanup.
         """
         result = await self.db.execute(
             select(GpuAllocation).execution_options(populate_existing=True)
@@ -223,13 +224,12 @@ class GpuAllocatorService:
                 server = servers.get(row.server_id)
                 if (
                     server is None
-                    or server.status not in ("running", "starting", "stopping")
+                    or server.status not in ("running", "starting", "stopping", "paused")
                     or not server.allocated_gpu
                 ):
                     stale_ids.append(row.id)
             else:  # defensive: the CHECK constraint forbids ownerless rows
                 stale_ids.append(row.id)
-
         if stale_ids:
             await self.db.execute(delete(GpuAllocation).where(GpuAllocation.id.in_(stale_ids)))
             if commit:

@@ -221,6 +221,19 @@ class ContainerDriver(ABC):
         """Stop a container. Raises ContainerDriverError on runtime failure."""
 
     @abstractmethod
+    async def pause_container(self, container_id: str):
+        """Freeze a running container's processes in place (cgroup freezer).
+
+        The container keeps its identity, mounts and resource reservations;
+        a paused container reports Running=True with Paused=True. Raises
+        ContainerDriverError on failure.
+        """
+
+    @abstractmethod
+    async def unpause_container(self, container_id: str):
+        """Resume a paused container's frozen processes. Raises ContainerDriverError."""
+
+    @abstractmethod
     async def delete_container(self, container_id: str, force: bool = True):
         """Delete a container. Raises ContainerDriverError on runtime failure."""
 
