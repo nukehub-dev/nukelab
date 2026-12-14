@@ -175,9 +175,10 @@ function isJobPlan(plan: Plan) {
 
 function planLabel(plan: Plan) {
   const cost = plan.cost_per_hour > 0 ? ` · ${formatJobCredits(plan.cost_per_hour)} NUKE/h` : ''
+  const gpu = plan.gpu_limit > 0 ? ` · ${plan.gpu_limit} GPU` : ''
   return `${plan.name} · ${plan.cpu_limit} vCPU · ${formatBytes(
     parseMemoryString(plan.memory_limit)
-  )} RAM · ${formatBytes(parseMemoryString(plan.disk_limit))} disk${cost}`
+  )} RAM · ${formatBytes(parseMemoryString(plan.disk_limit))} disk${gpu}${cost}`
 }
 
 function eligibleVolumes(volumes: Volume[], ownerId: string | undefined) {

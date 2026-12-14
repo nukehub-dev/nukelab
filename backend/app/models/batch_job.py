@@ -146,6 +146,12 @@ class BatchJob(Base):
     reserved_cpu = Column(Float, nullable=True)
     reserved_memory_mib = Column(Integer, nullable=True)
     reserved_disk_mib = Column(Integer, nullable=True)
+    # Journaled at admission in the same transaction as the exclusive GPU
+    # allocation rows, before any runtime create checkpoint. Devices are the
+    # allocator pool names (empty in shared/legacy mode); the count is the
+    # plan's gpu_limit. Retained until the fenced terminal release.
+    reserved_gpu = Column(Integer, nullable=True, default=0, server_default="0")
+    reserved_gpu_devices = Column(JSONB, nullable=True, default=list, server_default="[]")
     volume_fencing_token = Column(UUID(as_uuid=True), nullable=True)
 
     # Separately idempotent container cleanup after the terminal result is durable.

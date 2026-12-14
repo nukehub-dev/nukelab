@@ -126,6 +126,9 @@ _BATCH_MIN_TMPFS_BYTES = 16 * 1024**2
 _BATCH_MAX_TMPFS_BYTES = 1024**3
 _BATCH_MAX_TIMEOUT_SECONDS = 24 * 3600
 _BATCH_PREP_MAX_TIMEOUT_SECONDS = 300
+_BATCH_MAX_GPU_LIMIT = 16
+_BATCH_MAX_GPU_DEVICE_CHARS = 100
+_BATCH_GPU_DEVICE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/=-]*\Z")
 
 
 def _batch_error(reason: str) -> ContainerDriverError:
@@ -352,8 +355,39 @@ def _validate_batch_prep_timeout(timeout_seconds: object) -> int:
     return timeout_seconds
 
 
+def _validate_batch_gpu(gpu_limit: object, gpu_devices: object) -> tuple[int, list[str]]:
+    """Validate the optional exclusive-GPU request shared by limits and params."""
+    if (
+        isinstance(gpu_limit, bool)
+        or type(gpu_limit) is not int
+        or not 0 <= gpu_limit <= _BATCH_MAX_GPU_LIMIT
+    ):
+        raise _batch_error("gpu")
+    if gpu_devices is None:
+        devices: list[str] = []
+    elif (
+        not isinstance(gpu_devices, list)
+        or len(gpu_devices) > _BATCH_MAX_GPU_LIMIT
+        or any(
+            not isinstance(device, str)
+            or not device
+            or len(device) > _BATCH_MAX_GPU_DEVICE_CHARS
+            or not _BATCH_GPU_DEVICE_RE.fullmatch(device)
+            for device in gpu_devices
+        )
+    ):
+        raise _batch_error("gpu")
+    else:
+        devices = list(gpu_devices)
+    if devices and gpu_limit == 0:
+        # Devices without a count would silently request a different pool
+        # shape than the journaled reservation; fail closed instead.
+        raise _batch_error("gpu")
+    return gpu_limit, devices
+
+
 def _validate_batch_limits(limits: object) -> dict:
-    allowed = {"cpu", "memory_bytes", "pids_limit", "tmpfs_bytes"}
+    allowed = {"cpu", "memory_bytes", "pids_limit", "tmpfs_bytes", "gpu_limit", "gpu_devices"}
     if (
         not isinstance(limits, dict)
         or not {"cpu", "memory_bytes", "pids_limit"} <= set(limits)
@@ -376,11 +410,16 @@ def _validate_batch_limits(limits: object) -> dict:
         _BATCH_MIN_TMPFS_BYTES <= tmpfs_bytes <= _BATCH_MAX_TMPFS_BYTES
     ):
         raise _batch_error("limits")
+    gpu_limit, gpu_devices = _validate_batch_gpu(
+        limits.get("gpu_limit", 0), limits.get("gpu_devices")
+    )
     return {
         "cpu": float(cpu),
         "memory_bytes": memory_bytes,
         "pids_limit": pids_limit,
         "tmpfs_bytes": tmpfs_bytes,
+        "gpu_limit": gpu_limit,
+        "gpu_devices": gpu_devices,
     }
 
 
@@ -965,12 +1004,17 @@ class DockerDriver(ContainerDriver):
         env: dict[str, str],
         workdir: str = "/work",
         timeout_seconds: int | None = None,
+        gpu_limit: int = 0,
+        gpu_devices: list[str] | None = None,
     ) -> str:
         """Create an unstarted hardened headless job container and return its id.
 
         Validation is fail-closed and happens before any runtime call. The
         caller has already proved local image identity; this method never
         pulls or substitutes an artifact, and it never starts the container.
+        The GPU request may arrive via the explicit parameters or the
+        ``gpu_limit``/``gpu_devices`` limit keys (the runtime threads the
+        admission journal through limits); conflicting values fail closed.
         """
         job_id = _validate_batch_name(name)
         image = _validate_batch_image(image)
@@ -982,6 +1026,21 @@ class DockerDriver(ContainerDriver):
         if workdir != "/work":
             raise _batch_error("workdir")
         timeout_seconds = _validate_batch_timeout(timeout_seconds)
+        param_gpu_limit, param_gpu_devices = _validate_batch_gpu(gpu_limit, gpu_devices)
+        if param_gpu_limit and limits["gpu_limit"] and param_gpu_limit != limits["gpu_limit"]:
+            raise _batch_error("gpu")
+        if (
+            param_gpu_devices
+            and limits["gpu_devices"]
+            and param_gpu_devices != limits["gpu_devices"]
+        ):
+            raise _batch_error("gpu")
+        effective_gpu_limit = param_gpu_limit or limits["gpu_limit"]
+        effective_gpu_devices = param_gpu_devices or limits["gpu_devices"]
+        if effective_gpu_devices and len(effective_gpu_devices) > effective_gpu_limit:
+            raise _batch_error("gpu")
+        if effective_gpu_limit > 0 and not settings.gpu_enabled:
+            raise _batch_error("gpu")
 
         if timeout_seconds is None:
             entrypoint = [argv[0]]
@@ -1047,6 +1106,39 @@ class DockerDriver(ContainerDriver):
                 },
             },
         }
+        # --- GPU (NVIDIA) device requests, mirroring the interactive path ---
+        # The hardening above is untouched: device injection never adds
+        # capabilities, network, or a writable rootfs to the batch profile.
+        if effective_gpu_limit > 0:
+            if await self._detect_podman():
+                # Podman uses CDI (Container Device Interface) for GPU injection.
+                device_ids = effective_gpu_devices or [settings.gpu_cdi_device]
+                config["HostConfig"]["DeviceRequests"] = [
+                    {
+                        "Driver": "cdi",
+                        "DeviceIDs": device_ids,
+                        "Capabilities": [["gpu"]],
+                    }
+                ]
+                logger.info(f"Applied GPU request via CDI device(s): {device_ids}")
+            else:
+                # Docker uses the nvidia container runtime driver. It takes
+                # plain GPU indices/UUIDs, not CDI names: "nvidia.com/gpu=0"
+                # becomes "0" (the part after "=").
+                device_request = {
+                    "Driver": "nvidia",
+                    "Capabilities": [["gpu", "compute", "utility"]],
+                }
+                if effective_gpu_devices:
+                    device_request["DeviceIDs"] = [
+                        d.split("=", 1)[-1] for d in effective_gpu_devices
+                    ]
+                else:
+                    device_request["Count"] = effective_gpu_limit
+                config["HostConfig"]["DeviceRequests"] = [device_request]
+                logger.info(
+                    f"Applied GPU request: {device_request.get('DeviceIDs') or effective_gpu_limit} NVIDIA GPU(s)"
+                )
         try:
             container = await self.client.containers.create(config, name=name)
         except aiodocker.DockerError as e:

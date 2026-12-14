@@ -54,6 +54,7 @@ from app.services.environment_revision_service import (
     RevisionUnavailable,
 )
 from app.services.environment_service import EnvironmentService
+from app.services.gpu_allocator import GpuAllocatorService
 from app.services.job_output_evidence import collect_output_evidence
 from app.services.plan_service import PlanService
 from app.services.quota_service import QuotaService
@@ -118,6 +119,11 @@ class JobAdmission:
     memory_mib: int
     disk_mib: int
     max_runtime_seconds: int
+    # Exclusive GPU reservation journaled at admission. ``gpu_devices`` holds
+    # allocator pool names in exclusive mode and is empty in shared/legacy
+    # mode (driver falls back to the configured CDI device / count).
+    gpu_count: int = 0
+    gpu_devices: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -434,7 +440,17 @@ class BatchJobAdmissionService:
             use.cleaned_at = now
             use.updated_at = now
 
+    async def _release_gpu(self, job: BatchJob) -> None:
+        """Release this job's exclusive GPU devices inside the caller txn.
+
+        Only terminal paths call this: admission failures that never reserved
+        devices are a no-op delete, the fenced finalizer calls it after
+        executor-termination proof, and recovery-required rows never reach it.
+        """
+        await GpuAllocatorService(self.db).release_for_job(str(job.id), commit=False)
+
     async def _fail_job(self, job: BatchJob, reason: str, proof_class: str, now) -> None:
+        await self._release_gpu(job)
         await self._release_hold(job)
         await self._mark_secret_use_terminal(job, now)
         job.state = "failed"
@@ -451,6 +467,7 @@ class BatchJobAdmissionService:
         maybe_stamp_retry_intent(job, now)
 
     async def _expire_job(self, job: BatchJob, now) -> None:
+        await self._release_gpu(job)
         await self._release_hold(job)
         await self._mark_secret_use_terminal(job, now)
         job.state = "expired"
@@ -691,9 +708,9 @@ class BatchJobAdmissionService:
             if not plan.allow_batch_jobs:
                 await self._fail_job(job, "plan_unavailable", _POLICY_PROOF, now)
                 return None
-            if (plan.gpu_limit or 0) != 0:
-                await self._fail_job(job, "plan_unavailable", _POLICY_PROOF, now)
-                return None
+            # GPU plans are admitted like CPU plans: allow_batch_jobs is the
+            # sole opt-in, and the snapshot comparison below still fails a
+            # plan whose gpu_count changed since submission as plan_changed.
 
             snapshot_values = _snapshot_plan_values(job.plan_snapshot)
             current_values = _current_plan_values(plan)
@@ -831,6 +848,10 @@ class BatchJobAdmissionService:
                 job.updated_at = now
                 return None
 
+            # The user's GPU quota above is always enforced (recalculate_usage
+            # counts reserved job GPUs); include_gpu_pool stays False so
+            # physical scarcity waits here as gpu_wait instead of failing as
+            # a quota rejection, mirroring server launch queueing.
             quota = await QuotaService(self.db).check_spawn_allowed(
                 str(job.user_id),
                 str(plan.id),
@@ -840,6 +861,33 @@ class BatchJobAdmissionService:
             if not quota["allowed"]:
                 await self._fail_job(job, "quota_exceeded", _POLICY_PROOF, now)
                 return None
+
+            # Exclusive GPU reservation, still before the volume guard: a
+            # gpu_wait return must leave no guard (or device) behind, and a
+            # later guard failure releases the devices below.
+            gpu_count = int(current_values["gpu_count"] or 0)
+            gpu_devices: list[str] = []
+            if gpu_count > 0:
+                if not settings.gpu_enabled:
+                    # Mirror server launch truthfulness: a GPU plan on a
+                    # deployment without GPU support fails the job.
+                    await self._fail_job(job, "gpu_unavailable", _POLICY_PROOF, now)
+                    return None
+                allocator = GpuAllocatorService(self.db)
+                if allocator.enabled():
+                    if len(await allocator.available()) < gpu_count:
+                        job.reason_code = "gpu_wait"
+                        job.updated_at = now
+                        return None
+                    allocated = await allocator.allocate_for_job(
+                        str(job.id), gpu_count, commit=False
+                    )
+                    if allocated is None:
+                        # A concurrent admission won the device race.
+                        job.reason_code = "gpu_wait"
+                        job.updated_at = now
+                        return None
+                    gpu_devices = allocated
 
             try:
                 guards = await acquire_volume_operations(
@@ -851,10 +899,13 @@ class BatchJobAdmissionService:
                 )
             except VolumeOperationError as exc:
                 if exc.code == "volume_busy":
+                    # Still queued: hand the devices back for the next job.
+                    await self._release_gpu(job)
                     job.reason_code = "volume_busy"
                     job.updated_at = now
                     return None
                 if exc.code == "volume_unavailable":
+                    # _fail_job releases the GPU reservation too.
                     await self._fail_job(job, "volume_unavailable", _POLICY_PROOF, now)
                     return None
                 raise
@@ -896,6 +947,10 @@ class BatchJobAdmissionService:
             job.reserved_cpu = current_values["cpu"]
             job.reserved_memory_mib = current_values["memory_mib"]
             job.reserved_disk_mib = current_values["disk_mib"]
+            # Persisted in this same transaction, before the create
+            # checkpoint can ever be journaled by the runtime lane.
+            job.reserved_gpu = gpu_count
+            job.reserved_gpu_devices = list(gpu_devices)
             job.volume_operation_id = job.id
             job.volume_fencing_token = guard.fencing_token
             job.runtime_identity = identity_payload
@@ -924,6 +979,8 @@ class BatchJobAdmissionService:
                 memory_mib=current_values["memory_mib"],
                 disk_mib=current_values["disk_mib"],
                 max_runtime_seconds=job.max_runtime_seconds,
+                gpu_count=gpu_count,
+                gpu_devices=tuple(gpu_devices),
             )
             # The caller-visible reservation, guard and starting state commit once,
             # after all policy/accounting checks and before any runtime I/O.
@@ -1203,6 +1260,7 @@ class BatchJobAdmissionService:
                 await self._settle_billing(job, execution_evidence=execution_evidence)
                 await self._record_output_evidence(job)
                 await self._release_volume_guard(job, succeeded=job.outcome_code == "succeeded")
+                await self._release_gpu(job)
                 job.reservation_active = False
                 maybe_stamp_retry_intent(job, job.updated_at)
                 return job
@@ -1226,6 +1284,7 @@ class BatchJobAdmissionService:
             job.updated_at = now
             await self._record_output_evidence(job)
             await self._release_volume_guard(job, succeeded=state == "succeeded")
+            await self._release_gpu(job)
             await self._write_terminal_log(
                 job,
                 log_state=log_state,

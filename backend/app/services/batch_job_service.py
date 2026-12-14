@@ -150,6 +150,8 @@ _BUSY_VOLUME_STATUSES = frozenset({"restoring", "restore_failed", "deleting"})
 
 _REASON_MESSAGES = {
     "waiting_capacity": "Waiting for capacity.",
+    "gpu_wait": "Waiting for an available GPU.",
+    "gpu_unavailable": "GPU support is disabled on this deployment.",
     "volume_busy": "The selected volume is busy.",
     "revision_unavailable": "The selected environment revision is unavailable.",
     "plan_unavailable": "The selected plan is unavailable.",
@@ -815,8 +817,8 @@ class BatchJobService:
             raise JobError("plan_unavailable", 422, field="plan_id")
         if not plan.allow_batch_jobs:
             raise JobError("plan_unavailable", 422, field="plan_id")
-        if (plan.gpu_limit or 0) != 0:
-            raise JobError("plan_unavailable", 422, field="plan_id")
+        # GPU plans are eligible: allow_batch_jobs is the sole opt-in. The
+        # exclusive devices are reserved at admission under the shared lock.
         if (plan.cost_per_hour or 0) > 0 and not (
             settings.batch_jobs_allow_paid_plans and settings.credits_enabled
         ):
@@ -969,6 +971,12 @@ class BatchJobService:
             job.proof_class = "control_plane"
             job.reservation_active = False
             job.updated_at = now
+            # A queued job never holds GPU devices (allocation happens in the
+            # admission transaction that moves it to starting), but release
+            # defensively so a terminal queued row can never strand a device.
+            from app.services.gpu_allocator import GpuAllocatorService
+
+            await GpuAllocatorService(self.db).release_for_job(str(job.id), commit=False)
             released = await CreditHoldService.release(self.db, job.id)
             # A dormant scheduled paid job never held credits, so cancelling
             # it keeps billing_state "none" instead of claiming a release.
@@ -1735,6 +1743,14 @@ def _detail(
         declared_outputs=_declared_outputs(job),
         output_evidence=_output_evidence(job),
         secret=secret,
+        reserved_gpu=int(getattr(job, "reserved_gpu", None) or 0),
+        reserved_gpu_devices=[
+            entry
+            for entry in (getattr(job, "reserved_gpu_devices", None) or [])
+            if isinstance(entry, str)
+        ]
+        if isinstance(getattr(job, "reserved_gpu_devices", None), list)
+        else [],
         parent_id=getattr(job, "parent_id", None),
         root_id=getattr(job, "root_id", None),
         attempt_number=int(getattr(job, "attempt_number", 1) or 1),

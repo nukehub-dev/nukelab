@@ -125,6 +125,10 @@ class JobStateSnapshot:
     prepared_at: datetime | None = None
     state_changed_at: datetime | None = None
     billing_mode: str = "free"
+    # Exclusive GPU reservation journaled at admission (None/empty for CPU
+    # jobs and for rows admitted before GPU jobs existed).
+    reserved_gpu: int | None = None
+    reserved_gpu_devices: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -480,12 +484,19 @@ def _bounded_limits(snapshot: JobStateSnapshot) -> dict:
     memory_mib = int(snapshot.reserved_memory_mib or 0)
     if memory_mib <= 0:
         memory_mib = 512
-    return {
+    limits = {
         "cpu": max(0.1, float(snapshot.reserved_cpu or 1.0)),
         "memory_bytes": memory_mib * 1024**2,
         "pids_limit": settings.batch_jobs_pids_limit,
         "tmpfs_bytes": settings.batch_jobs_tmpfs_bytes,
     }
+    # GPU keys are threaded only for GPU jobs so CPU job limits (and every
+    # driver fake keyed on them) stay byte-identical to before.
+    gpu_count = int(snapshot.reserved_gpu or 0)
+    if gpu_count > 0:
+        limits["gpu_limit"] = gpu_count
+        limits["gpu_devices"] = list(snapshot.reserved_gpu_devices)
+    return limits
 
 
 def capture_tail(logs: str, *, now: datetime | None = None) -> LogCapture:
@@ -2062,6 +2073,14 @@ def _snapshot(job: BatchJob, *, volume_name: str | None) -> JobStateSnapshot:
         prepared_at=job.prepared_at,
         state_changed_at=job.state_changed_at,
         billing_mode=job.billing_mode,
+        reserved_gpu=getattr(job, "reserved_gpu", None),
+        reserved_gpu_devices=tuple(
+            entry
+            for entry in (getattr(job, "reserved_gpu_devices", None) or [])
+            if isinstance(entry, str)
+        )
+        if isinstance(getattr(job, "reserved_gpu_devices", None), list)
+        else (),
     )
 
 

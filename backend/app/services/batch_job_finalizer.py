@@ -488,6 +488,9 @@ class BatchJobFinalizer:
                 await self.admission._release_volume_guard(
                     job, succeeded=job.outcome_code == "succeeded"
                 )
+                # Proof matched above; devices release with the guard here,
+                # never on the settlement-untrusted/recovery path.
+                await self.admission._release_gpu(job)
                 job.reservation_active = False
                 maybe_stamp_retry_intent(job, now)
                 return _ReleaseOutcome(job=job, already_terminal=True)
@@ -508,6 +511,7 @@ class BatchJobFinalizer:
             job.updated_at = now
             await self.admission._record_output_evidence(job)
             await self.admission._release_volume_guard(job, succeeded=state == "succeeded")
+            await self.admission._release_gpu(job)
             await self.admission._write_terminal_log(
                 job,
                 log_state=log_state,

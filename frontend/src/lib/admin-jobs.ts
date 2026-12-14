@@ -223,6 +223,12 @@ export function adminJobReasonPresentation(reasonCode: unknown): AdminJobPresent
   if (code === 'waiting_capacity') {
     return { tone: 'info', label: 'Waiting for capacity' }
   }
+  if (code === 'gpu_wait') {
+    return { tone: 'info', label: 'Waiting for a GPU' }
+  }
+  if (code === 'gpu_unavailable') {
+    return { tone: 'warning', label: 'GPU unavailable on this deployment' }
+  }
   if (code === 'volume_busy') {
     return { tone: 'info', label: 'Volume busy' }
   }

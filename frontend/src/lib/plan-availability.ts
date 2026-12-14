@@ -11,8 +11,10 @@ export function isServerPlan(plan: Pick<Plan, 'allow_servers'>): boolean {
   return plan.allow_servers !== false
 }
 
-export function isBatchJobPlan(plan: Pick<Plan, 'allow_batch_jobs' | 'gpu_limit'>): boolean {
-  return plan.allow_batch_jobs !== false && plan.gpu_limit === 0
+export function isBatchJobPlan(plan: Pick<Plan, 'allow_batch_jobs'>): boolean {
+  // allow_batch_jobs is the sole opt-in; GPU plans reserve exclusive devices
+  // at admission like CPU plans reserve capacity.
+  return plan.allow_batch_jobs !== false
 }
 
 export interface PlanAvailability {

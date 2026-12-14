@@ -16,6 +16,17 @@ section.
 
 ### Added
 
+- GPU batch jobs: plans with `gpu_limit > 0` and `allow_batch_jobs` can now
+  run batch jobs. Admission reserves exclusive devices from the shared GPU
+  pool inside the admission transaction (journaled as
+  `batch_jobs.reserved_gpu`/`reserved_gpu_devices` before any runtime
+  create), waits as `gpu_wait` when the pool is exhausted, fails as
+  `gpu_unavailable` when GPU support is disabled, and counts reserved GPUs
+  toward the owner's GPU quota. Devices release only in the fenced terminal
+  path after executor-termination proof (recovery-required rows retain
+  them); the batch container profile carries the same CDI (Podman) /
+  NVIDIA (Docker) device requests as interactive servers. A real-GPU smoke
+  test remains an open hardware gate.
 - System webhooks: admins can configure platform webhook endpoints in Admin →
   Settings (job/recovery/alert event families, enable/disable, one-time
   signing secret with rotation, last-delivery status). Deliveries are signed
