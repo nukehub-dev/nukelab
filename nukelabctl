@@ -50,7 +50,7 @@ COMPOSE_OVERLAY_FILES=()
 
 # Per-command options that take a value. These are passed through to command
 # parsers so the value is not misinterpreted as a target.
-VALUE_OPTIONS=("--tail" "-n" "--timeout" "-t" "-k" "--expected-version" "--retention-days")
+VALUE_OPTIONS=("--tail" "-n" "--timeout" "-t" "-k" "--expected-version" "--retention-days" "--record-dir" "--target-version" "--previous-version" "--target-image-tag" "--expected-revision" "--drain-timeout" "--drain-poll" "--mode")
 
 parse_args() {
     # Phase 1: consume global flags that may appear before the command.
@@ -280,6 +280,7 @@ ${BOLD}Security:${RESET}
 
 ${BOLD}Diagnostics:${RESET}
   ${GREEN}doctor${RESET}       [--post-upgrade]        Check host readiness or verify an upgrade
+  ${GREEN}upgrade${RESET}      [options]               Run the resumable pinned-release upgrade controller
   ${GREEN}version${RESET}                              Show version and engine info
 
 ${BOLD}Other:${RESET}
@@ -330,6 +331,9 @@ ${BOLD}Examples:${RESET}
   ./nukelabctl check-env --all --changed  # Check all env files including value drift
   ./nukelabctl sync-env .env.development --dry-run  # Preview missing keys
   ./nukelabctl doctor --post-upgrade      # Read-only post-upgrade deployment verification
+  ./nukelabctl upgrade --dry-run --target-version 2.5.0  # Preview the upgrade phase plan
+  ./nukelabctl upgrade --target-version 2.5.0  # Detached resumable upgrade job
+  ./nukelabctl upgrade --status           # Show upgrade phase + job log tail
 
 EOF
 }
@@ -479,7 +483,7 @@ main() {
             # These commands only parse env files; no container engine or env state needed.
             _dispatch_command "$CMD"
             ;;
-        status | logs | shell | exec | db-migrate | db-shell | backup | restore | e2e | security | doctor | init-user-auth-keys | rotate-user-auth-key | cleanup-user-auth-keys | verify-hardening)
+        status | logs | shell | exec | db-migrate | db-shell | backup | restore | e2e | security | doctor | upgrade | init-user-auth-keys | rotate-user-auth-key | cleanup-user-auth-keys | verify-hardening)
             _bootstrap restore
             _dispatch_command "$CMD"
             ;;

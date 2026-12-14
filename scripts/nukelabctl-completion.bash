@@ -12,7 +12,7 @@ _manage_sh_complete() {
 		shell exec install test e2e loadtest db-migrate db-shell
 		backup restore reset dev lint security cache-toolchain
 		init-user-auth-keys rotate-user-auth-key cleanup-user-auth-keys
-		check-env sync-env doctor version install-completion selftest help
+		check-env sync-env doctor upgrade version install-completion selftest help
 	)
 
 	local global_flags=(--coverage --overlay -o --verbose -v --quiet -q --skip-port-check --no-alertmanager --version --help -h)
@@ -25,7 +25,7 @@ _manage_sh_complete() {
 
 	# Options that take a value — complete the value, not an option name.
 	case "$prev" in
-	--tail | -n | --timeout | -t | -k | --expected-version | --retention-days)
+	--tail | -n | --timeout | -t | -k | --expected-version | --retention-days | --record-dir | --target-version | --previous-version | --target-image-tag | --expected-revision | --drain-timeout | --drain-poll | --mode)
 		return
 		;;
 	--overlay | -o)
@@ -141,6 +141,9 @@ _manage_sh_complete() {
 		;;
 	doctor)
 		COMPREPLY=($(compgen -W "--post-upgrade --pre-upgrade --allow-maintenance --expected-version ${global_flags[*]}" -- "$cur"))
+		;;
+	upgrade)
+		COMPREPLY=($(compgen -W "--dry-run --status --resume --rollback --foreground --record-dir --target-version --previous-version --target-image-tag --expected-revision --drain-timeout --drain-poll ${global_flags[*]}" -- "$cur"))
 		;;
 	sync-env)
 		# First positional is the env file; after that only flags.
