@@ -209,13 +209,27 @@ def _validate_batch_argv(argv: object) -> list[str]:
     return list(argv)
 
 
+_BATCH_INPUT_TARGET_RE = re.compile(r"/inputs/[a-z0-9][a-z0-9_-]*\Z")
+_BATCH_MAX_INPUT_MOUNTS = 4
+
+
 def _validate_batch_mounts(mounts: object) -> list[dict]:
-    """Allow exactly one writable /work mount and at most one toolchain mount."""
-    if not isinstance(mounts, list) or not 1 <= len(mounts) <= 2:
+    """Allow one writable /work, up to four read-only /inputs mounts, one toolchain.
+
+    Input mounts are exactly ``/inputs/<slug>`` and must be read-only; the
+    single remaining read-only mount is the approved toolchain mount and may
+    not target ``/work``, ``/inputs`` or any system path. Sources must be
+    unique so the same volume can never appear writable and read-only (or
+    twice read-only) in one job. Workload-secret delivery is unaffected: it
+    is a ``put_archive`` into ``/tmp`` after create, never a mount.
+    """
+    if not isinstance(mounts, list) or not 1 <= len(mounts) <= 1 + _BATCH_MAX_INPUT_MOUNTS + 1:
         raise _batch_error("mounts")
     validated = []
     targets: set[str] = set()
+    sources: set[str] = set()
     work_count = 0
+    input_count = 0
     toolchain_count = 0
     for mount in mounts:
         if not isinstance(mount, dict) or set(mount) != _BATCH_MOUNT_KEYS:
@@ -228,7 +242,7 @@ def _validate_batch_mounts(mounts: object) -> list[dict]:
             raise _batch_error("mount type")
         if not _valid_batch_absolute_path(target) or target in targets:
             raise _batch_error("mount target")
-        if not isinstance(source, str) or "\x00" in source:
+        if not isinstance(source, str) or "\x00" in source or source in sources:
             raise _batch_error("mount source")
         if mount_type == "volume":
             if len(source) > _BATCH_MAX_VOLUME_NAME_CHARS or not _BATCH_VOLUME_NAME_RE.fullmatch(
@@ -242,6 +256,10 @@ def _validate_batch_mounts(mounts: object) -> list[dict]:
             if read_only is not False:
                 raise _batch_error("work mount")
             work_count += 1
+        elif _BATCH_INPUT_TARGET_RE.fullmatch(target):
+            if read_only is not True:
+                raise _batch_error("input mount")
+            input_count += 1
         else:
             if read_only is not True:
                 raise _batch_error("toolchain mount")
@@ -250,6 +268,7 @@ def _validate_batch_mounts(mounts: object) -> list[dict]:
             toolchain_count += 1
 
         targets.add(target)
+        sources.add(source)
         validated.append(
             {
                 "Type": mount_type,
@@ -259,13 +278,15 @@ def _validate_batch_mounts(mounts: object) -> list[dict]:
             }
         )
 
-    if work_count != 1 or toolchain_count > 1:
+    if work_count != 1 or input_count > _BATCH_MAX_INPUT_MOUNTS or toolchain_count > 1:
         raise _batch_error("mounts")
     return validated
 
 
 def _batch_target_is_forbidden(target: str) -> bool:
     if target == "/work" or target.startswith("/work/"):
+        return True
+    if target == "/inputs" or target.startswith("/inputs/"):
         return True
     if target in _BATCH_FIXED_TMPFS_TARGETS:
         return True
@@ -1006,6 +1027,7 @@ class DockerDriver(ContainerDriver):
         timeout_seconds: int | None = None,
         gpu_limit: int = 0,
         gpu_devices: list[str] | None = None,
+        input_mounts: list[dict] | None = None,
     ) -> str:
         """Create an unstarted hardened headless job container and return its id.
 
@@ -1015,11 +1037,19 @@ class DockerDriver(ContainerDriver):
         The GPU request may arrive via the explicit parameters or the
         ``gpu_limit``/``gpu_devices`` limit keys (the runtime threads the
         admission journal through limits); conflicting values fail closed.
+        ``input_mounts`` are merged into ``mounts`` and held to the same
+        validation: read-only volume mounts at ``/inputs/<slug>`` only.
         """
         job_id = _validate_batch_name(name)
         image = _validate_batch_image(image)
         argv = _validate_batch_argv(argv)
-        mounts = _validate_batch_mounts(mounts)
+        if input_mounts is None:
+            combined_mounts = mounts
+        elif isinstance(input_mounts, list) and isinstance(mounts, list):
+            combined_mounts = [*mounts, *input_mounts]
+        else:
+            raise _batch_error("mounts")
+        mounts = _validate_batch_mounts(combined_mounts)
         labels = _validate_batch_labels(labels, job_id)
         limits = _validate_batch_limits(limits)
         env = _validate_batch_env(env)

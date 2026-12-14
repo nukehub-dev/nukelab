@@ -902,12 +902,11 @@ function PlansPage() {
                   </label>
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  Enable Batch jobs to offer this plan in the job form, including GPU plans
-                  (devices are reserved exclusively at admission). Job-only plans are hidden from
-                  server deployment. Queued jobs using this plan fail admission if Batch jobs is
-                  disabled. The same hourly cost is used
-                  for both. Mark one server plan as the starter so first-run guidance preselects it
-                  for new users.
+                  Enable Batch jobs to offer this plan in the job form, including GPU plans (devices
+                  are reserved exclusively at admission). Job-only plans are hidden from server
+                  deployment. Queued jobs using this plan fail admission if Batch jobs is disabled.
+                  The same hourly cost is used for both. Mark one server plan as the starter so
+                  first-run guidance preselects it for new users.
                 </p>
               </div>
 

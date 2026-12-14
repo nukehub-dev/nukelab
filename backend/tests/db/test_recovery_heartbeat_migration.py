@@ -23,7 +23,8 @@ DECLARED_OUTPUTS_REVISION = "c3f9a8d2e517"
 WEBHOOK_REVISION = "e7b4c9a2d301"
 SECRETS_REVISION = "d4e8f1a2b603"
 STARTER_REVISION = "9f4c2a7b8e31"
-HEAD_REVISION = "0a10151b165f"
+GPU_REVISION = "0a10151b165f"
+HEAD_REVISION = "b45d8e2f7a91"
 OPERATION_TABLES = ("server_launch_operations", "volume_backups", "volume_restores")
 ALL_TABLES = ("worker_heartbeats", *OPERATION_TABLES)
 

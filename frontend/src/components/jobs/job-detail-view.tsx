@@ -403,8 +403,37 @@ function PlanSection({ job }: { job: JobDetail }) {
 }
 
 function VolumeSection({ job }: { job: JobDetail }) {
+  const inputs = job.input_volumes ?? []
   return (
-    <DetailSection title="Output volume" icon={HardDrive}>
+    <DetailSection title="Volumes" icon={HardDrive}>
+      {inputs.length > 0 && (
+        <div className="mb-4">
+          <p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
+            Read-only input mounts
+          </p>
+          <ul className="mt-2 space-y-1.5" aria-label="Read-only input mounts">
+            {inputs.map((input) => (
+              <li
+                key={`${input.volume_id}-${input.mount_path}`}
+                className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-border/50 bg-surface/50 px-2.5 py-1.5"
+              >
+                <span className="text-sm font-medium">{input.display_name}</span>
+                <code className="font-mono text-xs text-muted-foreground">/{input.mount_path}</code>
+                <span className="text-xs text-muted-foreground">{input.visibility}</span>
+                {!input.available && (
+                  <span role="status" className="text-xs text-amber-400">
+                    No longer available
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+          <p className="mt-2 text-xs text-muted-foreground">
+            Inputs were mounted read-only for the duration of the job; access was rechecked at
+            admission.
+          </p>
+        </div>
+      )}
       {job.volume ? (
         <div className="space-y-3">
           <p className="text-sm font-medium">{job.volume.display_name}</p>

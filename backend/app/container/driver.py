@@ -180,6 +180,7 @@ class ContainerDriver(ABC):
         timeout_seconds: int | None = None,
         gpu_limit: int = 0,
         gpu_devices: list[str] | None = None,
+        input_mounts: list[dict] | None = None,
     ) -> str:
         """Create an unstarted hardened headless job container and return its id.
 
@@ -192,6 +193,10 @@ class ContainerDriver(ABC):
         plain indices/UUIDs or a count on Docker); the ``limits`` mapping may
         carry the same ``gpu_limit``/``gpu_devices`` keys, and conflicting
         values fail closed.
+        closed instead of degrading the profile. ``mounts`` carries the one
+        read/write ``/work`` volume plus any toolchain mount;
+        ``input_mounts`` carries the read-only ``/inputs/<slug>`` volumes and
+        is validated with the same fail-closed mount rules.
         """
         raise ContainerDriverError("Batch job containers are unsupported")
 

@@ -251,11 +251,13 @@ High-level layout; see the Child NAD Index below for domain-specific details.
   caps/backoff or leaves due retries unspawned until the scan with the right
   config runs. Cancelled, expired, `recovery_required` and policy failures
   never respawn.
-- **A batch reservation holds the exclusive `job_writer` volume guard.**
-  File deletion, uploads, folder-download snapshots, metadata/sharing changes,
-  backup/restore, server mount intent and volume deletion must respect it;
-  release only after terminal runtime termination is proved. Recovery and
-  cleanup never release on a timer.
+- **A batch reservation holds exclusive `job_writer` volume guards on every
+  mounted volume** (the read/write `/work` output plus each read-only
+  `/inputs/<name>` input). File deletion, uploads, folder-download snapshots,
+  metadata/sharing changes, backup/restore, server mount intent and volume
+  deletion must respect them; release only after terminal runtime termination
+  is proved, and release all of them together. Recovery and cleanup never
+  release on a timer.
 - **`/work` ownership prep must run before the non-root job.** The bounded root
   helper fixes the single job volume; bypassing it leaves the fixed UID 65532
   job unable to write its working directory.

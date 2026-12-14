@@ -20,7 +20,8 @@ WEBHOOK_REVISION = "e7b4c9a2d301"
 SECRETS_REVISION = "d4e8f1a2b603"
 STARTER_REVISION = "9f4c2a7b8e31"
 RETRIES_REVISION = "23fd1dfbcab5"
-HEAD_REVISION = "0a10151b165f"
+GPU_REVISION = "0a10151b165f"
+HEAD_REVISION = "b45d8e2f7a91"
 INDEX_EXPECTATIONS = {
     "server_launch_operations": (
         "ix_server_launch_operations_recovery_scan",
@@ -74,7 +75,8 @@ def test_recovery_scan_indexes_upgrade_downgrade_and_reupgrade(migration_databas
     assert script.get_revision(WEBHOOK_REVISION).down_revision == DECLARED_OUTPUTS_REVISION
     assert script.get_revision(SECRETS_REVISION).down_revision == WEBHOOK_REVISION
     assert script.get_revision(STARTER_REVISION).down_revision == SECRETS_REVISION
-    assert script.get_revision(HEAD_REVISION).down_revision == RETRIES_REVISION
+    assert script.get_revision(HEAD_REVISION).down_revision == GPU_REVISION
+    assert script.get_revision(GPU_REVISION).down_revision == RETRIES_REVISION
     assert script.get_revision(RETRIES_REVISION).down_revision == STARTER_REVISION
     assert script.get_revision("c7e5a9b2d814").down_revision == "b8c4a2f19d03"
     assert script.get_revision("b8c4a2f19d03").down_revision == "d42cf30ea917"

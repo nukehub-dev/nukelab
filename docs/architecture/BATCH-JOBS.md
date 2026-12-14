@@ -269,6 +269,34 @@ and stop-requests running ones through the per-job cancel transition, one
 transaction per member with per-item ok/failed results. Admin group cancel
 is deferred; admins cancel members individually.
 
+## Read-only input volumes
+
+A submission may also carry up to four `input_volumes` — `{volume_id,
+mount_path}` entries whose `mount_path` is exactly `inputs/<slug>` (lowercase
+letters, digits, `-`, `_`; unique paths and volumes, never the output
+volume). Each input mounts read-only at `/inputs/<slug>` beside the single
+read/write output volume at `/work`; job arguments reference the container
+paths (for example `/inputs/dataset/train.csv`).
+
+An input may be the submitter's own active private volume or a
+workspace-shared volume the submitter can read under the workspace role
+ceiling (a read-only member is enough — write access is never required, and
+public visibility alone never qualifies). The output volume stays
+owner-private only. The chosen mounts are frozen on the job row at submission
+(ids, paths, display names, visibility) and included in the request
+fingerprint only when non-empty. Admission revalidates every input under its
+lock: revoked or deleted inputs fail the queued job `volume_unavailable`,
+while a busy input only defers it with `volume_busy`.
+
+Admission takes one exclusive `job_writer` guard per mounted volume —
+output and inputs together, in sorted volume order, in the reservation
+transaction — so a busy input leaves the job queued holding no guards, and
+terminal finalization releases every guard together. Clone inherits the
+frozen mounts (an explicit `input_volumes` list overrides), retry children
+re-submit them, sweep members share them, and recurring job schedules freeze
+and fire them. Job detail lists the frozen mounts with their live
+availability.
+
 ## Admission
 
 Dispatch selects queued jobs through a durable rotating cursor under the shared
@@ -387,7 +415,7 @@ uses:
 - a literal entrypoint/argument vector with no shell parsing, plus a timeout
   wrapper for the requested maximum runtime;
 - exactly one read-write private volume at `/work`, plus optional read-only
-  toolchain mounts;
+  toolchain mounts and up to four read-only input volumes at `/inputs/<slug>`;
 - deterministic name `nukelab-job-<job uuid>` and managed job/fence/workload
   labels.
 

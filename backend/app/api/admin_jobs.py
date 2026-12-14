@@ -158,6 +158,29 @@ def _guard_key(job: BatchJob) -> tuple[UUID, UUID] | None:
     return (job.volume_operation_id or job.id, job.volume_id)
 
 
+def _guard_keys(job: BatchJob) -> list[tuple[UUID, UUID]]:
+    """Every mounted volume's guard key: the output plus each RO input."""
+    keys: list[tuple[UUID, UUID]] = []
+    output = _guard_key(job)
+    if output is not None:
+        keys.append(output)
+    operation_id = job.volume_operation_id or job.id
+    raw_inputs = getattr(job, "input_volumes", None)
+    if isinstance(raw_inputs, list):
+        for entry in raw_inputs:
+            if not isinstance(entry, dict) or not isinstance(entry.get("volume_id"), str):
+                continue
+            try:
+                keys.append((operation_id, UUID(entry["volume_id"])))
+            except ValueError:
+                continue
+    return keys
+
+
+def _any_guard_active(job: BatchJob, guards: set[tuple[UUID, UUID]]) -> bool:
+    return any(key in guards for key in _guard_keys(job))
+
+
 async def _owner_names(db: AsyncSession, jobs: list[BatchJob]) -> dict[UUID, tuple]:
     owner_ids = {job.user_id for job in jobs}
     if not owner_ids:
@@ -173,7 +196,7 @@ async def _owner_names(db: AsyncSession, jobs: list[BatchJob]) -> dict[UUID, tup
 
 
 async def _active_guards(db: AsyncSession, jobs: list[BatchJob]) -> set[tuple[UUID, UUID]]:
-    wanted = {key for job in jobs if (key := _guard_key(job)) is not None}
+    wanted = {key for job in jobs for key in _guard_keys(job)}
     if not wanted:
         return set()
     operation_ids = {operation_id for operation_id, _ in wanted}
@@ -241,7 +264,7 @@ async def _entry_for_job(db: AsyncSession, job: BatchJob, *, can_manage: bool) -
     return _entry(
         job,
         owner=owners.get(job.user_id),
-        guard_active=_guard_key(job) in guards,
+        guard_active=_any_guard_active(job, guards),
         can_manage=can_manage,
     )
 
@@ -309,7 +332,7 @@ async def list_jobs(
         _entry(
             job,
             owner=owners.get(job.user_id),
-            guard_active=_guard_key(job) in guards,
+            guard_active=_any_guard_active(job, guards),
             can_manage=can_manage,
         )
         for job in jobs

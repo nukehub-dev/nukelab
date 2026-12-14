@@ -39,6 +39,8 @@ import {
   validateSweepParameters,
   parseDeclaredOutputs,
   validateDeclaredOutputs,
+  eligibleJobInputVolumes,
+  validateInputVolumes,
   validateJobArgv,
   type JobRuntimeUnit,
 } from '../../lib/batch-job'
@@ -88,6 +90,7 @@ interface JobFormState {
   retryBaseSeconds: string
   retryCapSeconds: string
   outputsText: string
+  inputVolumes: { volume_id: string; mount_path: string }[]
   runtimeValue: string
   runtimeUnit: JobRuntimeUnit
   scheduledEnabled: boolean
@@ -116,6 +119,7 @@ function emptyForm(capabilities: JobCapabilities): JobFormState {
     retryBaseSeconds: '',
     retryCapSeconds: '',
     outputsText: '',
+    inputVolumes: [],
     runtimeValue: runtime.value,
     runtimeUnit: runtime.unit,
     scheduledEnabled: false,
@@ -152,6 +156,7 @@ function formFromInitialValues(initial: CreateJobRequest): JobFormState {
         ? ''
         : String(initial.retry_policy.backoff_cap_seconds),
     outputsText: (initial.outputs ?? []).join('\n'),
+    inputVolumes: (initial.input_volumes ?? []).map((input) => ({ ...input })),
     runtimeValue: runtime.value,
     runtimeUnit: runtime.unit,
     scheduledEnabled: scheduledInFuture,
@@ -225,6 +230,14 @@ export function NewJobDialog({
   const plans = allJobPlans.filter((plan) => !paidPlansDisabled || plan.cost_per_hour === 0)
   const disabledPaidPlans = allJobPlans.length - plans.length
   const volumes = eligibleVolumes(volumesQuery.data ?? [], ownerId)
+  const inputCandidates = eligibleJobInputVolumes(volumesQuery.data ?? [], ownerId)
+  const inputVolumeOptions: ComboboxOption[] = inputCandidates.map((volume) => ({
+    value: volume.id,
+    label: `${volume.display_name} · ${formatBytes(volume.size_bytes)}${
+      volume.owner_id === ownerId ? '' : ' · shared'
+    }`,
+    testId: `job-input-volume-option-${volume.id}`,
+  }))
   const revisionsAvailable = (revisions.data?.items ?? []).filter(
     (revision) => revision.supports_jobs && !revision.reason_code
   )
@@ -353,9 +366,11 @@ export function NewJobDialog({
                         ? 'outputs'
                         : key === 'secretId'
                           ? 'secret_id'
-                          : key === 'name'
-                            ? 'name'
-                            : null
+                          : key === 'inputVolumes'
+                            ? 'input_volumes'
+                            : key === 'name'
+                              ? 'name'
+                              : null
     if (!field) return
     setFieldErrors((current) => {
       if (!current[field]) return current
@@ -440,6 +455,13 @@ export function NewJobDialog({
     const outputsError = validateDeclaredOutputs(outputs)
     if (outputsError) errors.outputs = outputsError
 
+    const inputVolumes = form.inputVolumes.map((input) => ({
+      volume_id: input.volume_id,
+      mount_path: input.mount_path.trim(),
+    }))
+    const inputsError = validateInputVolumes(inputVolumes, form.volumeId)
+    if (inputsError) errors.input_volumes = inputsError
+
     if (!Number.isFinite(runtimeSeconds) || runtimeSeconds <= 0) {
       errors.max_runtime_seconds = 'Enter a positive duration.'
     } else if (runtimeSeconds < MIN_JOB_RUNTIME_SECONDS) {
@@ -474,6 +496,7 @@ export function NewJobDialog({
           max_runtime_seconds: runtimeSeconds,
           outputs,
           retry_policy: retryPolicy,
+          input_volumes: inputVolumes,
         },
       }
     }
@@ -490,6 +513,7 @@ export function NewJobDialog({
         outputs,
         secret_id: capabilities.secrets_enabled && form.secretId ? form.secretId : null,
         retry_policy: retryPolicy,
+        input_volumes: inputVolumes,
       },
     }
   }
@@ -872,6 +896,100 @@ export function NewJobDialog({
             <FieldMessage id="job-volume-error" message={fieldErrors.volume_id} />
           </div>
 
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-3">
+              <Label>Input volumes (optional, read-only)</Label>
+              <button
+                type="button"
+                data-testid="job-input-add"
+                className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground disabled:opacity-50"
+                disabled={
+                  form.inputVolumes.length >= capabilities.limits.max_input_volumes ||
+                  inputCandidates.length === 0
+                }
+                onClick={() =>
+                  update('inputVolumes', [
+                    ...form.inputVolumes,
+                    {
+                      volume_id: '',
+                      mount_path: `inputs/input-${form.inputVolumes.length + 1}`,
+                    },
+                  ])
+                }
+              >
+                Add input volume
+              </button>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Mount up to {capabilities.limits.max_input_volumes} owned private or workspace-shared
+              volumes read-only beside <code className="font-mono">/work</code> — for example at{' '}
+              <code className="font-mono">/inputs/dataset</code>. Read access is enough; inputs
+              cannot be written by the job, and access is rechecked when the job starts.
+            </p>
+            {form.inputVolumes.map((input, index) => (
+              <div key={index} className="flex items-center gap-2">
+                <Combobox
+                  value={input.volume_id}
+                  onChange={(value) =>
+                    update(
+                      'inputVolumes',
+                      form.inputVolumes.map((row, rowIndex) =>
+                        rowIndex === index ? { ...row, volume_id: value } : row
+                      )
+                    )
+                  }
+                  options={inputVolumeOptions}
+                  placeholder="Select an input volume"
+                  searchPlaceholder="Search input volumes…"
+                  disabled={volumesQuery.isPending || volumesQuery.isError}
+                  className="min-w-0 flex-1"
+                  data-testid={`job-input-volume-${index}`}
+                />
+                <Input
+                  value={input.mount_path}
+                  data-testid={`job-input-path-${index}`}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="inputs/dataset"
+                  className="w-40 shrink-0 font-mono"
+                  aria-label={`Mount path for input ${index + 1}`}
+                  aria-invalid={!!fieldErrors.input_volumes}
+                  onChange={(event) =>
+                    update(
+                      'inputVolumes',
+                      form.inputVolumes.map((row, rowIndex) =>
+                        rowIndex === index ? { ...row, mount_path: event.target.value } : row
+                      )
+                    )
+                  }
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid={`job-input-remove-${index}`}
+                  aria-label={`Remove input volume ${index + 1}`}
+                  onClick={() =>
+                    update(
+                      'inputVolumes',
+                      form.inputVolumes.filter((_, rowIndex) => rowIndex !== index)
+                    )
+                  }
+                >
+                  Remove
+                </Button>
+              </div>
+            ))}
+            {form.inputVolumes.length === 0 &&
+              volumesQuery.data &&
+              inputCandidates.length === 0 && (
+                <p role="status" className="text-xs text-muted-foreground">
+                  No owned private or workspace-shared volume is available to mount as an input.
+                </p>
+              )}
+            <FieldMessage id="job-input-volumes-error" message={fieldErrors.input_volumes} />
+          </div>
+
           {form.mode === 'single' && (
             <>
               {capabilities.secrets_enabled && (
@@ -1190,6 +1308,21 @@ export function NewJobDialog({
                 <dt className="text-muted-foreground">Output volume</dt>
                 <dd className="mt-0.5 break-words text-foreground">
                   {selectedVolume?.display_name ?? 'Select a volume'}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-muted-foreground">Input volumes (read-only)</dt>
+                <dd className="mt-0.5 break-words text-foreground">
+                  {form.inputVolumes.length === 0
+                    ? 'None'
+                    : form.inputVolumes
+                        .map((input) => {
+                          const candidate = inputCandidates.find(
+                            (volume) => volume.id === input.volume_id
+                          )
+                          return `${candidate?.display_name ?? 'Selected volume'} at /${input.mount_path.trim() || 'inputs/…'}`
+                        })
+                        .join(', ')}
                 </dd>
               </div>
               <div>

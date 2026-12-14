@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import copy
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from sqlalchemy import func, select
@@ -55,6 +55,7 @@ from app.services.environment_revision_service import (
 )
 from app.services.environment_service import EnvironmentService
 from app.services.gpu_allocator import GpuAllocatorService
+from app.services.job_input_volumes import parse_input_volumes
 from app.services.job_output_evidence import collect_output_evidence
 from app.services.plan_service import PlanService
 from app.services.quota_service import QuotaService
@@ -65,6 +66,7 @@ from app.services.storage_capability_service import (
     SelectedVolumeStorageProof,
     StorageCapabilityService,
 )
+from app.services.volume_access_service import VolumeAccessService
 from app.services.volume_operation_service import (
     ACTIVE_STATES as ACTIVE_VOLUME_STATES,
 )
@@ -124,6 +126,9 @@ class JobAdmission:
     # mode (driver falls back to the configured CDI device / count).
     gpu_count: int = 0
     gpu_devices: tuple[str, ...] = ()
+    # Frozen read-only input mounts: volume_id, daemon volume_name,
+    # mount_path, target ("/inputs/<slug>"), visibility and guard token.
+    input_volumes: list[dict] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -795,6 +800,42 @@ class BatchJobAdmissionService:
                 await self._fail_job(job, "volume_unavailable", _POLICY_PROOF, now)
                 return None
 
+            # Frozen read-only inputs revalidate under this lock exactly like
+            # the output volume: a revocation, deletion or status change
+            # since submission fails the queued job truthfully instead of
+            # mounting a volume the owner may no longer read. A busy input
+            # only defers (volume_busy), mirroring the output-volume rule.
+            try:
+                parsed_inputs = parse_input_volumes(
+                    getattr(job, "input_volumes", None),
+                    output_volume_id=job.volume_id,
+                )
+            except ValueError:
+                await self._fail_job(job, "volume_unavailable", _POLICY_PROOF, now)
+                return None
+            input_volume_rows: list[Volume] = []
+            input_access = VolumeAccessService(self.db)
+            for entry in parsed_inputs:
+                input_volume = await self.db.scalar(
+                    select(Volume)
+                    .where(Volume.id == entry["volume_id"])
+                    .execution_options(populate_existing=True)
+                )
+                if input_volume is None:
+                    await self._fail_job(job, "volume_unavailable", _POLICY_PROOF, now)
+                    return None
+                if input_volume.status in _BUSY_VOLUME_STATUSES:
+                    job.reason_code = "volume_busy"
+                    job.updated_at = now
+                    return None
+                if input_volume.status != "active":
+                    await self._fail_job(job, "volume_unavailable", _POLICY_PROOF, now)
+                    return None
+                if await input_access.job_input_access(input_volume, str(job.user_id)) is None:
+                    await self._fail_job(job, "volume_unavailable", _POLICY_PROOF, now)
+                    return None
+                input_volume_rows.append(input_volume)
+
             locked_plan_bytes = StorageCapabilityService.plan_storage_bytes(plan)
             if not selected_storage.matches(volume, plan_limit_bytes=locked_plan_bytes):
                 # The volume or plan changed after the native proof. Retry from
@@ -889,10 +930,17 @@ class BatchJobAdmissionService:
                         return None
                     gpu_devices = allocated
 
+            # All mounted volumes (the RW output plus every RO input) take an
+            # exclusive job_writer guard in this one transaction. The helper
+            # locks volume rows in sorted id order and checks every volume
+            # for an active conflict before inserting any guard row, so a
+            # busy input leaves the job queued with no guard leaked on the
+            # output (or any earlier input) volume.
+            all_volume_ids = [volume.id] + [row.id for row in input_volume_rows]
             try:
                 guards = await acquire_volume_operations(
                     self.db,
-                    volume_ids=[volume.id],
+                    volume_ids=all_volume_ids,
                     owner_id=user.id,
                     operation_id=job.id,
                     kind="job_writer",
@@ -909,13 +957,34 @@ class BatchJobAdmissionService:
                     await self._fail_job(job, "volume_unavailable", _POLICY_PROOF, now)
                     return None
                 raise
-            if (
-                len(guards) != 1
-                or guards[0].volume_id != volume.id
-                or guards[0].state not in ACTIVE_VOLUME_STATES
+            guards_by_volume = {row.volume_id: row for row in guards}
+            if set(guards_by_volume) != set(all_volume_ids) or any(
+                row.state not in ACTIVE_VOLUME_STATES for row in guards
             ):
                 raise JobAdmissionError("operation_conflict")
-            guard = guards[0]
+            guard = guards_by_volume[volume.id]
+            if parsed_inputs:
+                # Freeze each input guard's fencing token into the snapshot
+                # so terminal release fences every guard like the output's.
+                enriched: list[dict] = []
+                raw_snapshot = getattr(job, "input_volumes", None)
+                snapshot_by_id: dict[uuid.UUID, dict] = {}
+                if isinstance(raw_snapshot, list):
+                    for entry in raw_snapshot:
+                        if isinstance(entry, dict) and isinstance(entry.get("volume_id"), str):
+                            try:
+                                snapshot_by_id[uuid.UUID(entry["volume_id"])] = entry
+                            except ValueError:
+                                continue
+                for entry in parsed_inputs:
+                    frozen = dict(snapshot_by_id.get(entry["volume_id"]) or {})
+                    frozen["volume_id"] = str(entry["volume_id"])
+                    frozen["mount_path"] = entry["mount_path"]
+                    frozen["guard_fencing_token"] = str(
+                        guards_by_volume[entry["volume_id"]].fencing_token
+                    )
+                    enriched.append(frozen)
+                job.input_volumes = enriched
 
             identity_payload = _identity_payload(runtime)
             toolchain_payload = _identity_payload(toolchain) if toolchain is not None else None
@@ -981,6 +1050,18 @@ class BatchJobAdmissionService:
                 max_runtime_seconds=job.max_runtime_seconds,
                 gpu_count=gpu_count,
                 gpu_devices=tuple(gpu_devices),
+                input_volumes=[
+                    {
+                        "volume_id": row.id,
+                        "volume_name": row.name,
+                        "display_name": row.display_name or row.name,
+                        "mount_path": entry["mount_path"],
+                        "target": "/" + entry["mount_path"],
+                        "visibility": row.visibility,
+                        "fencing_token": guards_by_volume[row.id].fencing_token,
+                    }
+                    for entry, row in zip(parsed_inputs, input_volume_rows, strict=True)
+                ],
             )
             # The caller-visible reservation, guard and starting state commit once,
             # after all policy/accounting checks and before any runtime I/O.
@@ -1040,24 +1121,58 @@ class BatchJobAdmissionService:
         return applied
 
     async def _release_volume_guard(self, job: BatchJob, *, succeeded: bool) -> None:
+        """Release every guard this job holds: output plus all RO inputs.
+
+        Called only with the terminal proof already verified (or the legacy
+        never-dispatched release), inside the fenced terminal transaction.
+        Guards release in sorted volume-id order, matching acquisition.
+        The output guard fences on the job column; each input fences on the
+        token frozen into its snapshot at admission, falling back to the
+        guard row's own token for legacy rows.
+        """
         operation_id = job.volume_operation_id or job.id
-        if job.volume_id is None or job.volume_fencing_token is None:
+        if job.volume_id is None:
             return
-        guard = await self.db.scalar(
-            select(VolumeOperation)
-            .where(
-                VolumeOperation.operation_id == operation_id,
-                VolumeOperation.volume_id == job.volume_id,
+        mounted: list[tuple[uuid.UUID, uuid.UUID | None]] = [
+            (job.volume_id, job.volume_fencing_token)
+        ]
+        raw_inputs = getattr(job, "input_volumes", None)
+        if isinstance(raw_inputs, list):
+            for entry in raw_inputs:
+                if not isinstance(entry, dict):
+                    continue
+                raw_id = entry.get("volume_id")
+                if not isinstance(raw_id, str):
+                    continue
+                try:
+                    volume_id = uuid.UUID(raw_id)
+                except ValueError:
+                    continue
+                raw_token = entry.get("guard_fencing_token")
+                token: uuid.UUID | None = None
+                if isinstance(raw_token, str):
+                    try:
+                        token = uuid.UUID(raw_token)
+                    except ValueError:
+                        token = None
+                mounted.append((volume_id, token))
+        for volume_id, stored_token in sorted(mounted, key=lambda item: str(item[0])):
+            guard = await self.db.scalar(
+                select(VolumeOperation)
+                .where(
+                    VolumeOperation.operation_id == operation_id,
+                    VolumeOperation.volume_id == volume_id,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-        if guard is not None and guard.state in ACTIVE_VOLUME_STATES:
+            if guard is None or guard.state not in ACTIVE_VOLUME_STATES:
+                continue
             await transition_volume_operation(
                 self.db,
                 operation_id=operation_id,
-                volume_id=job.volume_id,
-                fencing_token=job.volume_fencing_token,
+                volume_id=volume_id,
+                fencing_token=stored_token or guard.fencing_token,
                 state="succeeded" if succeeded else "failed",
                 executor_terminated=True,
             )

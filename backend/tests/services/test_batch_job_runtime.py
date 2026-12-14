@@ -224,6 +224,7 @@ class BatchJobDriver:
         env,
         workdir="/work",
         timeout_seconds=None,
+        input_mounts=None,
     ):
         if self.on_create is not None:
             await self.on_create()
@@ -241,6 +242,7 @@ class BatchJobDriver:
                 "image": image,
                 "argv": list(argv),
                 "mounts": copy.deepcopy(mounts),
+                "input_mounts": copy.deepcopy(input_mounts or []),
                 "labels": dict(labels),
                 "limits": copy.deepcopy(limits),
                 "env": dict(env),
@@ -431,7 +433,9 @@ async def cleanup_owner(owner_id):
         await cleanup.execute(delete(User).where(User.id == owner_id))
 
 
-async def create_queued_job(*, toolchain=False, argv=None, max_runtime_seconds=600):
+async def create_queued_job(
+    *, toolchain=False, argv=None, max_runtime_seconds=600, with_input_volume=False
+):
     marker = uuid.uuid4().hex
     owner_id = uuid.uuid4()
     async with AsyncSession(test_engine, expire_on_commit=False) as db, db.begin():
@@ -447,6 +451,18 @@ async def create_queued_job(*, toolchain=False, argv=None, max_runtime_seconds=6
         db.add(owner)
         await db.flush()
         resources = await _make_resources(db, owner, toolchain=toolchain)
+        input_volume = None
+        if with_input_volume:
+            input_volume = Volume(
+                name=f"runtime-input-{marker[:12]}",
+                display_name="Runtime input",
+                owner_id=owner.id,
+                visibility="private",
+                max_size_bytes=1024**3,
+                status="active",
+            )
+            db.add(input_volume)
+            await db.flush()
     async with AsyncSession(test_engine, expire_on_commit=False) as db:
         owner = await db.get(User, owner_id)
         previous_submission = settings.batch_jobs_submission_enabled
@@ -462,6 +478,11 @@ async def create_queued_job(*, toolchain=False, argv=None, max_runtime_seconds=6
                     volume_id=resources.volume.id,
                     argv=argv or ["python", "-c", "print('ok')"],
                     max_runtime_seconds=max_runtime_seconds,
+                    input_volumes=(
+                        [{"volume_id": input_volume.id, "mount_path": "inputs/dataset"}]
+                        if input_volume is not None
+                        else []
+                    ),
                 ),
             )
         finally:
@@ -474,6 +495,8 @@ async def create_queued_job(*, toolchain=False, argv=None, max_runtime_seconds=6
         template_id=resources.template.id,
         volume_id=resources.volume.id,
         volume_name=resources.volume.name,
+        input_volume_id=input_volume.id if input_volume is not None else None,
+        input_volume_name=input_volume.name if input_volume is not None else None,
         resources=resources,
     )
 
@@ -633,6 +656,47 @@ async def test_start_persists_both_checkpoints_before_runtime_calls(runtime_harn
     assert created["env"]["NUKELAB_CPU_COUNT"] == "1"
     assert created["env"]["OMP_NUM_THREADS"] == "1"
     assert created["env"]["PRIVATE_VALUE"] == "must-not-leak"
+
+
+@pytest.mark.asyncio
+async def test_runtime_mounts_input_volumes_read_only(runtime_worker):
+    fixture = await create_queued_job(with_input_volume=True)
+    driver = make_driver()
+    try:
+        admission = await admit_job(fixture, driver)
+        assert admission.input_volumes == [
+            {
+                "volume_id": fixture.input_volume_id,
+                "volume_name": fixture.input_volume_name,
+                "display_name": "Runtime input",
+                "mount_path": "inputs/dataset",
+                "target": "/inputs/dataset",
+                "visibility": "private",
+                "fencing_token": admission.input_volumes[0]["fencing_token"],
+            }
+        ]
+        async with AsyncSession(test_engine, expire_on_commit=False) as db:
+            result = await BatchJobRuntimeService(db, driver).start(fixture.job_id)
+        assert result.action == "running"
+        created = driver.created[0]
+        assert created["mounts"] == [
+            {
+                "Type": "volume",
+                "Source": fixture.volume_name,
+                "Target": "/work",
+                "ReadOnly": False,
+            }
+        ]
+        assert created["input_mounts"] == [
+            {
+                "Type": "volume",
+                "Source": fixture.input_volume_name,
+                "Target": "/inputs/dataset",
+                "ReadOnly": True,
+            }
+        ]
+    finally:
+        await cleanup_owner(fixture.owner_id)
 
 
 @pytest.mark.asyncio

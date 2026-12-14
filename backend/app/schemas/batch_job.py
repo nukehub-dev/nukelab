@@ -9,6 +9,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.services.job_input_volumes import MAX_INPUT_VOLUMES
 from app.services.job_output_evidence import MAX_DECLARED_OUTPUTS, validate_declared_outputs
 
 JobState = Literal[
@@ -48,6 +49,14 @@ class JobLimits(BaseModel):
     retry_max_backoff_seconds: int = 3600
     retry_max_total_credits_per_root: int = 100000
     sweep_max_children: int = 20
+    max_input_volumes: int = MAX_INPUT_VOLUMES
+
+
+class JobInputVolume(BaseModel):
+    """One extra read-only volume mounted at ``/{mount_path}`` in the job."""
+
+    volume_id: UUID
+    mount_path: str = Field(pattern=r"^inputs/[a-z0-9][a-z0-9_-]*$")
 
 
 class RetryPolicy(BaseModel):
@@ -119,6 +128,8 @@ class BatchJobCloneRequest(BaseModel):
     max_runtime_seconds: int | None = None
     scheduled_for: datetime | None = None
     outputs: list[str] | None = None
+    # Omit to inherit the source job's frozen input-volume mounts.
+    input_volumes: list[JobInputVolume] | None = Field(default=None, max_length=MAX_INPUT_VOLUMES)
     # When set, the clone pins this secret instead of the source job's pin.
     secret_id: UUID | None = None
     # Omit to inherit the source job's frozen retry policy.
@@ -153,6 +164,8 @@ class BatchJobSubmitRequest(BaseModel):
     # Optional retry policy frozen on the root; retries are new child jobs
     # created after a retryable terminal result (see BATCH-JOBS.md).
     retry_policy: RetryPolicy | None = None
+    # Optional extra read-only input mounts beside the single RW /work volume.
+    input_volumes: list[JobInputVolume] = Field(default_factory=list, max_length=MAX_INPUT_VOLUMES)
 
     @field_validator("outputs", mode="before")
     @classmethod
@@ -175,6 +188,8 @@ class BatchJobSweepRequest(BaseModel):
     max_runtime_seconds: int | None = None
     outputs: list[str] = Field(default_factory=list, max_length=MAX_DECLARED_OUTPUTS)
     retry_policy: RetryPolicy | None = None
+    # Every member mounts the same read-only inputs beside its shared /work.
+    input_volumes: list[JobInputVolume] = Field(default_factory=list, max_length=MAX_INPUT_VOLUMES)
 
     @field_validator("outputs", mode="before")
     @classmethod
@@ -192,6 +207,7 @@ class JobScheduleCreateRequest(BaseModel):
     volume_id: UUID
     argv: list[str]
     max_runtime_seconds: int | None = None
+    input_volumes: list[JobInputVolume] = Field(default_factory=list, max_length=MAX_INPUT_VOLUMES)
 
 
 class JobScheduleUpdateRequest(BaseModel):
@@ -204,6 +220,8 @@ class JobScheduleUpdateRequest(BaseModel):
     volume_id: UUID | None = None
     argv: list[str] | None = None
     max_runtime_seconds: int | None = None
+    # Omit to keep the frozen mounts; an explicit list replaces them.
+    input_volumes: list[JobInputVolume] | None = Field(default=None, max_length=MAX_INPUT_VOLUMES)
 
 
 class JobScheduleDetail(BaseModel):
@@ -218,6 +236,7 @@ class JobScheduleDetail(BaseModel):
     volume_id: UUID | None = None
     argv: list[str]
     max_runtime_seconds: int
+    input_volumes: list[JobInputVolume] = Field(default_factory=list)
     last_run_at: datetime | None = None
     next_run_at: datetime | None = None
     run_count: int = 0
@@ -274,6 +293,16 @@ class JobVolumeSummary(BaseModel):
     id: UUID
     display_name: str
     available: bool
+
+
+class JobInputVolumeSummary(BaseModel):
+    """One frozen read-only input mount on a job detail response."""
+
+    volume_id: UUID
+    mount_path: str
+    display_name: str = ""
+    visibility: str = ""
+    available: bool = False
 
 
 class JobRuntimeLimits(BaseModel):
@@ -377,6 +406,7 @@ class BatchJobDetail(BaseModel):
     environment: JobEnvironmentSummary
     plan: JobPlanSummary
     volume: JobVolumeSummary
+    input_volumes: list[JobInputVolumeSummary] = Field(default_factory=list)
     argv: list[str]
     limits: JobRuntimeLimits
     result: JobResult | None = None

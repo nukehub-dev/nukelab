@@ -44,6 +44,13 @@ def test_batch_tasks_and_beat_entries_are_registered():
         "prepared_at",
         "scheduled_for",
         "activated_at",
+        "parent_id",
+        "root_id",
+        "attempt_number",
+        "retry_policy",
+        "next_attempt_at",
+        "retry_spawn_pending",
+        "input_volumes",
     }
 
 

@@ -31,6 +31,7 @@ from app.models.schedule_run_history import (
 from app.models.user import User
 from app.schemas.batch_job import (
     BatchJobSubmitRequest,
+    JobInputVolume,
     JobScheduleCreateRequest,
     JobScheduleUpdateRequest,
 )
@@ -81,6 +82,10 @@ class JobScheduleService:
         revision = await jobs._require_revision(user, request.revision_id)
         plan = await jobs._require_plan(user, request.plan_id)
         volume = await jobs._require_volume(user, request.volume_id)
+        parsed_inputs = jobs._parse_input_volumes(
+            getattr(request, "input_volumes", None), volume.id
+        )
+        input_snapshot = await jobs._require_input_volumes(user, parsed_inputs)
 
         now = utc_now()
         schedule = JobSchedule(
@@ -93,6 +98,7 @@ class JobScheduleService:
             plan_id=plan.id,
             volume_id=volume.id,
             argv=argv,
+            input_volumes=input_snapshot,
             max_runtime_seconds=max_runtime_seconds,
             next_run_at=get_next_run(request.cron_expression, timezone, base=now),
             run_count=0,
@@ -146,6 +152,17 @@ class JobScheduleService:
             schedule.plan_id = (await jobs._require_plan(user, request.plan_id)).id
         if request.volume_id is not None:
             schedule.volume_id = (await jobs._require_volume(user, request.volume_id)).id
+            if request.input_volumes is None and getattr(schedule, "input_volumes", None):
+                # The frozen mounts were validated against the old output
+                # volume; refuse a change that would make one of them the
+                # new output instead of failing every firing later.
+                jobs._parse_input_volumes(schedule.input_volumes, schedule.volume_id)
+        if request.input_volumes is not None:
+            output_id = schedule.volume_id
+            if output_id is None:
+                raise JobError("volume_unavailable", 422, field="volume_id")
+            parsed_inputs = jobs._parse_input_volumes(request.input_volumes, output_id)
+            schedule.input_volumes = await jobs._require_input_volumes(user, parsed_inputs)
         new_timezone = schedule.timezone
         if request.timezone is not None:
             try:
@@ -276,6 +293,11 @@ class JobScheduleService:
             "argv": list(schedule.argv or []),
             "max_runtime_seconds": schedule.max_runtime_seconds,
             "name": schedule.name,
+            "input_volumes": [
+                {"volume_id": entry.get("volume_id"), "mount_path": entry.get("mount_path")}
+                for entry in (getattr(schedule, "input_volumes", None) or [])
+                if isinstance(entry, dict)
+            ],
         }
         now_naive = to_naive_utc(now) if now is not None else utc_now()
         scheduled_for = schedule.next_run_at
@@ -331,6 +353,9 @@ class JobScheduleService:
                         volume_id=frozen["volume_id"],
                         argv=frozen["argv"],
                         max_runtime_seconds=frozen["max_runtime_seconds"],
+                        input_volumes=[
+                            JobInputVolume(**entry) for entry in frozen["input_volumes"]
+                        ],
                     )
                     key = derive_firing_idempotency_key(schedule_id, occurrence)
                     detail_result = await BatchJobService(self.db).submit(owner, key, request)
