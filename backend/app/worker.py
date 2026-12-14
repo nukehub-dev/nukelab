@@ -57,6 +57,7 @@ _JOURNAL_RELATIONS: dict[str, frozenset[str]] = {
             "retry_policy",
             "next_attempt_at",
             "retry_spawn_pending",
+            "input_volumes",
         }
     ),
 }

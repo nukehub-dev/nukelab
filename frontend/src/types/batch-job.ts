@@ -39,6 +39,20 @@ export interface JobLimits {
   retry_max_backoff_seconds: number
   retry_max_total_credits_per_root: number
   sweep_max_children: number
+  max_input_volumes: number
+}
+
+export interface JobInputVolumeRequest {
+  volume_id: string
+  mount_path: string
+}
+
+export interface JobInputVolumeSummary {
+  volume_id: string
+  mount_path: string
+  display_name: string
+  visibility: string
+  available: boolean
 }
 
 export interface RetryPolicy {
@@ -193,6 +207,7 @@ export interface JobDetail {
   environment: JobEnvironmentSnapshot
   plan: JobPlanSnapshot
   volume: JobVolumeLink | null
+  input_volumes: JobInputVolumeSummary[]
   argv: string[]
   limits: { max_runtime_seconds: number }
   result: JobResult | null
@@ -250,6 +265,8 @@ export interface CreateJobRequest {
   /** Logical workload-secret id; the server pins the current version. */
   secret_id?: string | null
   retry_policy?: RetryPolicy | null
+  /** Extra read-only mounts at /inputs/<slug> beside the /work output volume. */
+  input_volumes?: JobInputVolumeRequest[]
 }
 
 export interface CreateJobSweepRequest {
@@ -262,6 +279,7 @@ export interface CreateJobSweepRequest {
   max_runtime_seconds?: number | null
   outputs?: string[]
   retry_policy?: RetryPolicy | null
+  input_volumes?: JobInputVolumeRequest[]
 }
 
 export interface JobGroup {
@@ -309,6 +327,7 @@ export interface JobSchedule {
   volume_id: string | null
   argv: string[]
   max_runtime_seconds: number
+  input_volumes: JobInputVolumeRequest[]
   last_run_at: string | null
   next_run_at: string | null
   run_count: number
@@ -330,6 +349,7 @@ export interface CreateJobScheduleRequest {
   volume_id: string
   argv: string[]
   max_runtime_seconds?: number
+  input_volumes?: JobInputVolumeRequest[]
 }
 
 export interface JobScheduleList {
@@ -392,3 +412,4 @@ export type JobFormField =
   | 'secret_id'
   | 'retry_policy'
   | 'parameters'
+  | 'input_volumes'

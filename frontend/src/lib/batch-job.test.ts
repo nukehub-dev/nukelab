@@ -42,6 +42,8 @@ import {
   sweepRequestSignature,
   validateRetryPolicy,
   validateSweepParameters,
+  eligibleJobInputVolumes,
+  validateInputVolumes,
   scheduledForError,
   scheduledForFromLocalInput,
   parseJobListSearch,
@@ -118,6 +120,90 @@ describe('clone / submit again', () => {
         declared_outputs: ['results/out.json'],
       })
     ).toEqual(request)
+  })
+
+  it('carries frozen input mounts into clone values', () => {
+    const values = jobInitialValuesFromDetail({
+      name: 'Checksum run',
+      environment: { revision_id: 'revision-1' },
+      plan: { id: 'plan-1' },
+      volume: { id: 'volume-1' },
+      argv: ['python', '/work/input.py'],
+      limits: { max_runtime_seconds: 1800 },
+      input_volumes: [
+        {
+          volume_id: 'volume-2',
+          mount_path: 'inputs/dataset',
+          display_name: 'Dataset',
+          visibility: 'workspace',
+          available: true,
+        },
+      ],
+    })
+    expect(values.input_volumes).toEqual([{ volume_id: 'volume-2', mount_path: 'inputs/dataset' }])
+  })
+})
+
+describe('input volumes', () => {
+  it('validates mount paths, uniqueness, the four-mount cap, and the output volume', () => {
+    expect(
+      validateInputVolumes([{ volume_id: 'volume-2', mount_path: 'inputs/dataset' }], 'volume-1')
+    ).toBeNull()
+    expect(
+      validateInputVolumes([{ volume_id: 'volume-2', mount_path: 'dataset' }], 'volume-1')
+    ).toContain('inputs/<name>')
+    expect(
+      validateInputVolumes(
+        [
+          { volume_id: 'volume-2', mount_path: 'inputs/dataset' },
+          { volume_id: 'volume-3', mount_path: 'inputs/dataset' },
+        ],
+        'volume-1'
+      )
+    ).toContain('unique')
+    expect(
+      validateInputVolumes(
+        [
+          { volume_id: 'volume-2', mount_path: 'inputs/one' },
+          { volume_id: 'volume-2', mount_path: 'inputs/two' },
+        ],
+        'volume-1'
+      )
+    ).toContain('only once')
+    expect(
+      validateInputVolumes([{ volume_id: 'volume-1', mount_path: 'inputs/dataset' }], 'volume-1')
+    ).toContain('cannot also be mounted')
+    expect(
+      validateInputVolumes(
+        [1, 2, 3, 4, 5].map((index) => ({
+          volume_id: `volume-${index}`,
+          mount_path: `inputs/input-${index}`,
+        })),
+        'volume-1'
+      )
+    ).toContain('at most 4')
+  })
+
+  it('offers owned private and shared volumes but never public ones', () => {
+    const volumes = [
+      { id: 'own-private', owner_id: 'me', visibility: 'private', status: 'active' },
+      { id: 'own-public', owner_id: 'me', visibility: 'public', status: 'active' },
+      {
+        id: 'own-shared',
+        owner_id: 'me',
+        visibility: 'workspace',
+        status: 'active',
+        workspace_count: 1,
+      },
+      { id: 'foreign-shared', owner_id: 'other', visibility: 'workspace', status: 'active' },
+      { id: 'foreign-public', owner_id: 'other', visibility: 'public', status: 'active' },
+      { id: 'own-archived', owner_id: 'me', visibility: 'private', status: 'archived' },
+    ]
+    expect(eligibleJobInputVolumes(volumes, 'me').map((volume) => volume.id)).toEqual([
+      'own-private',
+      'own-shared',
+      'foreign-shared',
+    ])
   })
 })
 

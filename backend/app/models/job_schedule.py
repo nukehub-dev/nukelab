@@ -8,6 +8,7 @@ import uuid
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, Integer, String
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 
+# Frozen read-only input mounts [{volume_id, mount_path}] fired with the job.
 from app.core.time_utils import utc_now
 from app.db.base import Base
 
@@ -50,6 +51,7 @@ class JobSchedule(Base):
         nullable=True,
     )
     argv = Column(JSONB, nullable=False)
+    input_volumes = Column(JSONB, nullable=False, default=list, server_default="[]")
     max_runtime_seconds = Column(Integer, nullable=False)
 
     # Naive UTC timing/outcome fields, matching server_schedules.
@@ -76,6 +78,11 @@ class JobSchedule(Base):
             "plan_id": str(self.plan_id) if self.plan_id else None,
             "volume_id": str(self.volume_id) if self.volume_id else None,
             "argv": list(self.argv or []),
+            "input_volumes": [
+                {"volume_id": entry.get("volume_id"), "mount_path": entry.get("mount_path")}
+                for entry in (self.input_volumes or [])
+                if isinstance(entry, dict)
+            ],
             "max_runtime_seconds": self.max_runtime_seconds,
             "last_run_at": self.last_run_at.isoformat() if self.last_run_at else None,
             "next_run_at": self.next_run_at.isoformat() if self.next_run_at else None,

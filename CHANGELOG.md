@@ -16,6 +16,16 @@ section.
 
 ### Added
 
+- Multi-volume batch jobs: a submission can mount up to four additional volumes
+  read-only at `/inputs/<name>` beside the single read/write `/work` output
+  volume. Inputs may be the owner's private volumes or workspace-shared
+  volumes the submitter can read (write access is not required); the output
+  volume stays owner-private only. Admission revalidates every input and
+  holds an exclusive writer guard on all mounted volumes, so revoking access
+  while queued fails the job before it starts. Clone, retry children,
+  parameter sweeps, and recurring schedules carry the same frozen inputs,
+  and job detail lists each input mount.
+
 - System webhooks: admins can configure platform webhook endpoints in Admin →
   Settings (job/recovery/alert event families, enable/disable, one-time
   signing secret with rotation, last-delivery status). Deliveries are signed

@@ -93,6 +93,7 @@ async def test_capabilities_contract(client, user_token, monkeypatch):
             "retry_max_backoff_seconds": 3600,
             "retry_max_total_credits_per_root": 100000,
             "sweep_max_children": 20,
+            "max_input_volumes": 4,
         },
     }
 

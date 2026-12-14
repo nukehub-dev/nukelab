@@ -8,6 +8,8 @@ import type {
   JobBillingMode,
   JobCapabilities,
   JobFormField,
+  JobInputVolumeRequest,
+  JobInputVolumeSummary,
   JobListFilter,
   JobLogState,
   JobOutcomeCode,
@@ -151,10 +153,61 @@ const JOB_FORM_FIELDS: readonly JobFormField[] = [
   'secret_id',
   'retry_policy',
   'parameters',
+  'input_volumes',
 ]
 
 export const MAX_DECLARED_OUTPUTS = 50
 export const MAX_DECLARED_OUTPUT_PATH_BYTES = 1024
+
+export const MAX_INPUT_VOLUMES = 4
+/** Mirror of the backend mount contract: inputs/<slug> -> /inputs/<slug>, read-only. */
+export const INPUT_MOUNT_PATH_RE = /^inputs\/[a-z0-9][a-z0-9_-]*$/
+
+/**
+ * Mirror of the backend input-volume validation: at most four mounts, each
+ * volume and mount path unique, and the /work output volume never listed.
+ */
+export function validateInputVolumes(
+  inputs: readonly JobInputVolumeRequest[],
+  outputVolumeId: string
+): string | null {
+  if (inputs.length > MAX_INPUT_VOLUMES) {
+    return `Mount at most ${MAX_INPUT_VOLUMES} input volumes.`
+  }
+  const paths = new Set<string>()
+  const volumes = new Set<string>()
+  for (const input of inputs) {
+    if (!input.volume_id) return 'Choose a volume for every input mount.'
+    if (!INPUT_MOUNT_PATH_RE.test(input.mount_path)) {
+      return 'Each input mount must look like inputs/<name> (lowercase letters, digits, "-" or "_").'
+    }
+    if (paths.has(input.mount_path)) return 'Each input mount path must be unique.'
+    if (volumes.has(input.volume_id)) return 'Mount each input volume only once.'
+    if (outputVolumeId && input.volume_id === outputVolumeId) {
+      return 'The work volume cannot also be mounted as a read-only input.'
+    }
+    paths.add(input.mount_path)
+    volumes.add(input.volume_id)
+  }
+  return null
+}
+
+/**
+ * Volumes offered as job inputs: owned private volumes plus workspace-shared
+ * volumes the account can read (foreign volumes in the list are workspace
+ * volumes; public volumes are never offered). The backend rechecks access.
+ */
+export function eligibleJobInputVolumes<
+  V extends { owner_id: string; visibility: string; status: string; workspace_count?: number },
+>(volumes: readonly V[], ownerId: string | undefined): V[] {
+  return volumes.filter((volume) => {
+    if (volume.status !== 'active' || volume.visibility === 'public') return false
+    if (volume.owner_id === ownerId) {
+      return volume.visibility === 'private' || (volume.workspace_count ?? 0) > 0
+    }
+    return true
+  })
+}
 
 const JOB_ERROR_COPY: Record<string, string> = {
   feature_disabled: 'Batch job submission is disabled on this deployment.',
@@ -317,6 +370,8 @@ export function jobFieldLabel(field: JobFormField): string {
       return 'Retry policy'
     case 'parameters':
       return 'Parameter sets'
+    case 'input_volumes':
+      return 'Input volumes'
   }
 }
 
@@ -373,6 +428,7 @@ export function jobInitialValuesFromDetail(job: {
   declared_outputs?: readonly string[]
   secret?: { id: string } | null
   retry_policy?: RetryPolicy | null
+  input_volumes?: readonly (JobInputVolumeRequest | JobInputVolumeSummary)[]
 }): CreateJobRequest {
   return {
     name: job.name,
@@ -384,6 +440,14 @@ export function jobInitialValuesFromDetail(job: {
     outputs: [...(job.declared_outputs ?? [])],
     ...(job.secret ? { secret_id: job.secret.id } : {}),
     retry_policy: job.retry_policy ? { ...job.retry_policy } : undefined,
+    ...((job.input_volumes ?? []).length > 0
+      ? {
+          input_volumes: (job.input_volumes ?? []).map((input) => ({
+            volume_id: input.volume_id,
+            mount_path: input.mount_path,
+          })),
+        }
+      : {}),
   }
 }
 
@@ -502,6 +566,7 @@ export function jobRequestSignature(request: CreateJobRequest): string {
     outputs: request.outputs ?? [],
     secret_id: request.secret_id ?? null,
     retry_policy: request.retry_policy ?? null,
+    input_volumes: request.input_volumes ?? [],
   })
 }
 
@@ -516,6 +581,7 @@ export function sweepRequestSignature(request: CreateJobSweepRequest): string {
     max_runtime_seconds: request.max_runtime_seconds ?? null,
     outputs: request.outputs ?? [],
     retry_policy: request.retry_policy ?? null,
+    input_volumes: request.input_volumes ?? [],
   })
 }
 
@@ -733,6 +799,7 @@ export function disabledJobCapabilities(reasonCode = 'feature_disabled'): JobCap
       retry_max_backoff_seconds: 3600,
       retry_max_total_credits_per_root: 100000,
       sweep_max_children: 20,
+      max_input_volumes: MAX_INPUT_VOLUMES,
     },
   }
 }

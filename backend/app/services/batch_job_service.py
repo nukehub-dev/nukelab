@@ -61,6 +61,8 @@ from app.schemas.batch_job import (
     JobBilling,
     JobCapabilitiesResponse,
     JobEnvironmentSummary,
+    JobInputVolume,
+    JobInputVolumeSummary,
     JobLimits,
     JobLogsResponse,
     JobLogSummary,
@@ -87,10 +89,12 @@ from app.services.environment_revision_service import (
     RevisionUnavailable,
 )
 from app.services.environment_service import EnvironmentService
+from app.services.job_input_volumes import MAX_INPUT_VOLUMES, parse_input_volumes
 from app.services.job_output_evidence import validate_declared_outputs
 from app.services.plan_service import PlanService
 from app.services.resource_pool_service import ResourcePoolService
 from app.services.storage_capability_service import StorageCapabilityService
+from app.services.volume_access_service import VolumeAccessService
 from app.services.workload_secret_service import (
     SecretPinUnavailable,
     job_secret_summary,
@@ -151,6 +155,7 @@ _BUSY_VOLUME_STATUSES = frozenset({"restoring", "restore_failed", "deleting"})
 _REASON_MESSAGES = {
     "waiting_capacity": "Waiting for capacity.",
     "volume_busy": "The selected volume is busy.",
+    "volume_unavailable": "A selected volume is no longer available.",
     "revision_unavailable": "The selected environment revision is unavailable.",
     "plan_unavailable": "The selected plan is unavailable.",
     "plan_changed": "The selected plan changed. Submit a new job.",
@@ -271,6 +276,7 @@ def _canonical_request_payload(
     outputs: list[str] | None = None,
     secret_id: uuid.UUID | None = None,
     retry_policy: dict[str, int] | None = None,
+    input_volumes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "name": name,
@@ -293,6 +299,12 @@ def _canonical_request_payload(
         payload["secret_id"] = str(secret_id)
     if retry_policy is not None and int(retry_policy.get("max_attempts") or 1) > 1:
         payload["retry_policy"] = dict(retry_policy)
+    # Input-free submissions keep the historical fingerprint byte-for-byte.
+    if input_volumes:
+        payload["input_volumes"] = [
+            {"volume_id": str(entry["volume_id"]), "mount_path": entry["mount_path"]}
+            for entry in input_volumes
+        ]
     return payload
 
 
@@ -409,6 +421,7 @@ class BatchJobService:
                     settings.batch_jobs_retry_max_total_credits_per_root
                 ),
                 sweep_max_children=settings.batch_jobs_sweep_max_children,
+                max_input_volumes=MAX_INPUT_VOLUMES,
             ),
         )
 
@@ -518,6 +531,9 @@ class BatchJobService:
         name = self._validate_name(request.name)
         argv = self._validate_argv(request.argv)
         outputs = self._validate_outputs(getattr(request, "outputs", None))
+        parsed_inputs = self._parse_input_volumes(
+            getattr(request, "input_volumes", None), request.volume_id
+        )
         max_runtime_seconds = self._validate_runtime(request.max_runtime_seconds)
         scheduled_for = _normalize_scheduled_for(request.scheduled_for)
         effective_policy = self._normalize_policy(
@@ -538,6 +554,7 @@ class BatchJobService:
                     outputs=outputs,
                     secret_id=request.secret_id,
                     retry_policy=effective_policy,
+                    input_volumes=parsed_inputs,
                 )
             )
         key_hash = _idempotency_key_hash(key)
@@ -562,6 +579,7 @@ class BatchJobService:
         revision = await self._require_revision(user, request.revision_id)
         plan = await self._require_plan(user, request.plan_id)
         volume = await self._require_volume(user, request.volume_id)
+        input_snapshot = await self._require_input_volumes(user, parsed_inputs)
 
         template = await self.db.get(EnvironmentTemplate, revision.template_id)
         if template is None or not template.is_active:
@@ -614,6 +632,7 @@ class BatchJobService:
             volume_id=volume.id,
             argv=argv,
             declared_outputs=outputs,
+            input_volumes=input_snapshot,
             output_evidence=None,
             max_runtime_seconds=max_runtime_seconds,
             state="queued",
@@ -834,6 +853,48 @@ class BatchJobService:
         if volume.status != "active":
             raise JobError("volume_unavailable", 422, field="volume_id")
         return volume
+
+    def _parse_input_volumes(self, raw, output_volume_id: uuid.UUID) -> list[dict[str, Any]]:
+        try:
+            return parse_input_volumes(raw, output_volume_id=output_volume_id)
+        except ValueError as exc:
+            raise JobError("invalid_request", 422, field="input_volumes") from exc
+
+    async def _require_input_volumes(
+        self, user: User, parsed: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Authorize and freeze every read-only input mount at submission.
+
+        An input is either the user's own active private volume or a volume
+        the Model-A workspace ceiling leaves readable by this user; write
+        access is never required and public visibility alone never qualifies.
+        Missing, foreign and revoked volumes share one rejection, mirroring
+        the output-volume contract. Admission revalidates the frozen ids.
+        """
+        snapshot: list[dict[str, Any]] = []
+        access_service = VolumeAccessService(self.db)
+        for entry in parsed:
+            volume = await self.db.get(Volume, entry["volume_id"])
+            if volume is None:
+                raise JobError("volume_unavailable", 422, field="input_volumes")
+            if volume.status in _BUSY_VOLUME_STATUSES:
+                raise JobError("volume_busy", 409, field="input_volumes")
+            if volume.status != "active":
+                raise JobError("volume_unavailable", 422, field="input_volumes")
+            access = await access_service.job_input_access(volume, str(user.id))
+            if access is None:
+                raise JobError("volume_unavailable", 422, field="input_volumes")
+            snapshot.append(
+                {
+                    "volume_id": str(volume.id),
+                    "mount_path": entry["mount_path"],
+                    "display_name": volume.display_name or volume.name,
+                    "visibility": volume.visibility,
+                    "name": volume.name,
+                    "access": access,
+                }
+            )
+        return snapshot
 
     async def _enforce_owner_limits(self, user_id: uuid.UUID) -> None:
         now = utc_now()
@@ -1117,6 +1178,19 @@ class BatchJobService:
         clone_secret_id = overrides.secret_id or (
             source_secret_use.secret_id if source_secret_use is not None else None
         )
+        if overrides.input_volumes is not None:
+            inherited_inputs = list(overrides.input_volumes)
+        else:
+            try:
+                inherited_inputs = [
+                    JobInputVolume(**entry)
+                    for entry in parse_input_volumes(
+                        getattr(source, "input_volumes", None),
+                        output_volume_id=source.volume_id,
+                    )
+                ]
+            except ValueError as exc:
+                raise JobError("invalid_request", 422, field="input_volumes") from exc
         submit_request = BatchJobSubmitRequest(
             name=overrides.name if overrides.name is not None else source.name,
             revision_id=_snapshot_uuid(revision_snapshot, "revision_id", source.revision_id),
@@ -1144,6 +1218,7 @@ class BatchJobService:
                 )
             ),
             secret_id=clone_secret_id,
+            input_volumes=inherited_inputs,
         )
         key = idempotency_key or f"clone-{uuid.uuid4()}"
         return await self.submit(user, key, submit_request)
@@ -1244,6 +1319,9 @@ class BatchJobService:
             raise JobError("invalid_request", 422, field="parameters")
         validated_parameters = [self._validate_argv(argv) for argv in parameters]
         outputs = self._validate_outputs(getattr(request, "outputs", None))
+        parsed_inputs = self._parse_input_volumes(
+            getattr(request, "input_volumes", None), request.volume_id
+        )
         max_runtime_seconds = self._validate_runtime(request.max_runtime_seconds)
         policy = self._normalize_policy(request.retry_policy)
         fingerprint_payload: dict[str, Any] = {
@@ -1258,6 +1336,11 @@ class BatchJobService:
         }
         if policy["max_attempts"] > 1:
             fingerprint_payload["retry_policy"] = dict(policy)
+        if parsed_inputs:
+            fingerprint_payload["input_volumes"] = [
+                {"volume_id": str(entry["volume_id"]), "mount_path": entry["mount_path"]}
+                for entry in parsed_inputs
+            ]
         fingerprint = _request_fingerprint(fingerprint_payload)
         key_hash = _idempotency_key_hash(key)
 
@@ -1273,6 +1356,7 @@ class BatchJobService:
         revision = await self._require_revision(user, request.revision_id)
         plan = await self._require_plan(user, request.plan_id)
         volume = await self._require_volume(user, request.volume_id)
+        input_snapshot = await self._require_input_volumes(user, parsed_inputs)
         template = await self.db.get(EnvironmentTemplate, revision.template_id)
         if template is None or not template.is_active:
             raise JobError("revision_unavailable", 422, field="revision_id")
@@ -1338,6 +1422,7 @@ class BatchJobService:
                 volume_id=volume.id,
                 parameters=[list(argv) for argv in validated_parameters],
                 declared_outputs=outputs,
+                input_volumes=input_snapshot,
                 retry_policy=policy,
                 max_runtime_seconds=max_runtime_seconds,
                 created_at=now,
@@ -1356,6 +1441,10 @@ class BatchJobService:
                     argv=argv,
                     max_runtime_seconds=max_runtime_seconds,
                     outputs=list(outputs),
+                    input_volumes=[
+                        JobInputVolume(volume_id=entry["volume_id"], mount_path=entry["mount_path"])
+                        for entry in parsed_inputs
+                    ],
                 )
                 _child, child_replayed = await self._create_job(
                     user,
@@ -1476,6 +1565,7 @@ class BatchJobService:
             and volume.status == "active"
             and volume.visibility == "private"
         )
+        input_summaries = await self._input_summaries(job)
         detail = _detail(
             job,
             payload,
@@ -1484,6 +1574,7 @@ class BatchJobService:
             replayed=replayed,
             unpaid=int(hold.unpaid_credits or 0) if hold is not None else 0,
             secret=secret_summary,
+            input_volumes=input_summaries,
         )
         root_id = detail.root_id or detail.id
         chain = list(
@@ -1516,6 +1607,47 @@ class BatchJobService:
                 for attempt in chain
             ]
         return detail
+
+    async def _input_summaries(self, job: BatchJob) -> "list[JobInputVolumeSummary]":
+        """Frozen input mounts with current availability (revocation-aware)."""
+        raw = getattr(job, "input_volumes", None)
+        if not isinstance(raw, list) or not raw:
+            return []
+        frozen_by_id: dict[uuid.UUID, dict[str, Any]] = {}
+        for entry in raw:
+            if isinstance(entry, dict) and isinstance(entry.get("volume_id"), str):
+                try:
+                    frozen_by_id[uuid.UUID(entry["volume_id"])] = entry
+                except ValueError:
+                    continue
+        summaries: list[JobInputVolumeSummary] = []
+        access_service = VolumeAccessService(self.db)
+        for volume_id, entry in frozen_by_id.items():
+            mount_path = entry.get("mount_path")
+            if not isinstance(mount_path, str):
+                continue
+            volume = await self.db.get(Volume, volume_id)
+            available = bool(
+                volume is not None
+                and volume.status == "active"
+                and await access_service.job_input_access(volume, str(job.user_id)) is not None
+            )
+            summaries.append(
+                JobInputVolumeSummary(
+                    volume_id=volume_id,
+                    mount_path=mount_path,
+                    display_name=(
+                        (volume.display_name or volume.name)
+                        if volume is not None
+                        else str(entry.get("display_name") or "")
+                    ),
+                    visibility=str(
+                        volume.visibility if volume is not None else entry.get("visibility") or ""
+                    ),
+                    available=available,
+                )
+            )
+        return summaries
 
     def _logs_response(self, job: BatchJob, payload: BatchJobLog | None) -> JobLogsResponse:
         state = _effective_log_state(job, payload)
@@ -1661,6 +1793,7 @@ def _detail(
     replayed: bool,
     unpaid: int = 0,
     secret: JobSecretSummary | None = None,
+    input_volumes: list[JobInputVolumeSummary] | None = None,
 ) -> BatchJobDetail:
     revision_snapshot = job.revision_snapshot if isinstance(job.revision_snapshot, dict) else {}
     plan_snapshot = job.plan_snapshot if isinstance(job.plan_snapshot, dict) else {}
@@ -1711,6 +1844,7 @@ def _detail(
         environment=environment,
         plan=plan,
         volume=volume_summary,
+        input_volumes=list(input_volumes or []),
         argv=list(job.argv or []),
         limits=JobRuntimeLimits(max_runtime_seconds=job.max_runtime_seconds),
         result=_result(job),

@@ -244,10 +244,22 @@ class _ParentSnapshot:
     next_attempt_at: Any
     group_id: uuid.UUID | None
     retry_spawned_child_id: uuid.UUID | None
+    input_volumes: tuple[dict, ...] = ()
 
 
 def _snapshot_of(job: BatchJob) -> _ParentSnapshot:
     policy = job.retry_policy if isinstance(job.retry_policy, dict) else None
+    try:
+        from app.services.job_input_volumes import parse_input_volumes
+
+        frozen_inputs = tuple(
+            {"volume_id": entry["volume_id"], "mount_path": entry["mount_path"]}
+            for entry in parse_input_volumes(
+                getattr(job, "input_volumes", None), output_volume_id=job.volume_id
+            )
+        )
+    except ValueError:
+        frozen_inputs = ()
     return _ParentSnapshot(
         id=job.id,
         user_id=job.user_id,
@@ -268,6 +280,7 @@ def _snapshot_of(job: BatchJob) -> _ParentSnapshot:
         next_attempt_at=getattr(job, "next_attempt_at", None),
         group_id=getattr(job, "group_id", None),
         retry_spawned_child_id=getattr(job, "retry_spawned_child_id", None),
+        input_volumes=frozen_inputs,
     )
 
 
@@ -398,7 +411,7 @@ class BatchJobRetryService:
 
     async def _spawn_from_snapshot(self, snapshot: _ParentSnapshot) -> SpawnResult:
         # Imported lazily: batch_job_service imports this module's helpers.
-        from app.schemas.batch_job import BatchJobSubmitRequest
+        from app.schemas.batch_job import BatchJobSubmitRequest, JobInputVolume
         from app.services.batch_job_service import BatchJobService, JobError, SubmitLineage
 
         try:
@@ -437,6 +450,10 @@ class BatchJobRetryService:
             scheduled_for=None,
             outputs=list(snapshot.declared_outputs),
             retry_policy=None,
+            input_volumes=[
+                JobInputVolume(volume_id=entry["volume_id"], mount_path=entry["mount_path"])
+                for entry in snapshot.input_volumes
+            ],
         )
         try:
             detail = await BatchJobService(self.db).submit(

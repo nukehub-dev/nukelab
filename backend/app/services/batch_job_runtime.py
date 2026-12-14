@@ -20,7 +20,7 @@ import re
 import tarfile
 import uuid
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
@@ -50,6 +50,7 @@ from app.services.batch_job_admission_service import (
 )
 from app.services.batch_job_evidence import ExecutionDisposition, JobExecutionEvidence
 from app.services.batch_job_finalizer import BatchJobFinalizer, JobReleaseProof, journal_matches
+from app.services.job_input_volumes import parse_input_volumes
 from app.services.operation_heartbeat import operation_heartbeat
 from app.services.worker_heartbeat import current_executor_id
 from app.services.workload_secret_service import (
@@ -125,6 +126,8 @@ class JobStateSnapshot:
     prepared_at: datetime | None = None
     state_changed_at: datetime | None = None
     billing_mode: str = "free"
+    # Frozen read-only input mounts ({volume_id, mount_path, name, ...}).
+    input_volumes: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,6 +180,8 @@ class _Prepared:
     # Decrypted pinned secret held only in worker memory between prepare and
     # delivery; never persisted, logged, or placed in env/argv/labels.
     secret_value: bytes | None = None
+    # Read-only /inputs/<slug> mounts, passed to the driver separately.
+    input_mounts: list[dict] = field(default_factory=list)
 
 
 def _secret_tar(plaintext: bytes) -> bytes:
@@ -690,6 +695,35 @@ class BatchJobRuntimeService:
         if volume is None:
             return await self._fail_terminal(snapshot, "volume_unavailable", _PROOF_CONTROL)
 
+        # Every frozen read-only input must still exist in the daemon before
+        # any helper I/O runs against the work volume. Admission already
+        # revalidated access and holds every guard; a vanished input volume
+        # fails this job truthfully instead of starting without its inputs.
+        input_mounts: list[dict] = []
+        for entry in snapshot.input_volumes:
+            input_name = entry.get("name") if isinstance(entry, dict) else None
+            mount_path = entry.get("mount_path") if isinstance(entry, dict) else None
+            if not isinstance(input_name, str) or not input_name or not isinstance(mount_path, str):
+                return await self._fail_terminal(snapshot, "volume_unavailable", _PROOF_CONTROL)
+            try:
+                input_volume = await self.driver.get_volume(input_name)
+            except Exception as exc:
+                logger.warning(
+                    "Batch job input volume inspection deferred",
+                    extra={"job_id": str(snapshot.job_id), "error_class": type(exc).__name__},
+                )
+                return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
+            if input_volume is None:
+                return await self._fail_terminal(snapshot, "volume_unavailable", _PROOF_CONTROL)
+            input_mounts.append(
+                {
+                    "Type": "volume",
+                    "Source": input_name,
+                    "Target": "/" + mount_path,
+                    "ReadOnly": True,
+                }
+            )
+
         mounts = [
             {
                 "Type": "volume",
@@ -757,6 +791,7 @@ class BatchJobRuntimeService:
             env=environment,
             limits=_bounded_limits(snapshot),
             secret_value=secret_value,
+            input_mounts=input_mounts,
         )
 
     async def _prepare_toolchain(
@@ -1096,6 +1131,7 @@ class BatchJobRuntimeService:
                     env=prepared.env,
                     workdir="/work",
                     timeout_seconds=snapshot.max_runtime_seconds,
+                    input_mounts=prepared.input_mounts,
                 )
         except TimeoutError:
             return await self._resolve_uncertain_create(snapshot)
@@ -2013,6 +2049,37 @@ def _runtime_image(snapshot: JobStateSnapshot) -> str | None:
     return None
 
 
+def _snapshot_input_volumes(job: BatchJob) -> tuple[dict, ...]:
+    """Frozen input entries (with daemon names) for the runtime snapshot."""
+    raw = getattr(job, "input_volumes", None)
+    if not isinstance(raw, list) or not raw:
+        return ()
+    try:
+        parsed = parse_input_volumes(raw, output_volume_id=job.volume_id)
+    except ValueError:
+        return ()
+    frozen_by_id: dict[uuid.UUID, dict] = {}
+    for entry in raw:
+        if isinstance(entry, dict) and isinstance(entry.get("volume_id"), str):
+            try:
+                frozen_by_id[uuid.UUID(entry["volume_id"])] = entry
+            except ValueError:
+                continue
+    resolved: list[dict] = []
+    for entry in parsed:
+        frozen = frozen_by_id.get(entry["volume_id"]) or {}
+        resolved.append(
+            {
+                "volume_id": entry["volume_id"],
+                "mount_path": entry["mount_path"],
+                "name": frozen.get("name"),
+                "display_name": frozen.get("display_name"),
+                "visibility": frozen.get("visibility"),
+            }
+        )
+    return tuple(resolved)
+
+
 def _snapshot(job: BatchJob, *, volume_name: str | None) -> JobStateSnapshot:
     return JobStateSnapshot(
         job_id=job.id,
@@ -2062,6 +2129,7 @@ def _snapshot(job: BatchJob, *, volume_name: str | None) -> JobStateSnapshot:
         prepared_at=job.prepared_at,
         state_changed_at=job.state_changed_at,
         billing_mode=job.billing_mode,
+        input_volumes=_snapshot_input_volumes(job),
     )
 
 

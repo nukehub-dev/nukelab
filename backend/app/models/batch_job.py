@@ -110,6 +110,9 @@ class BatchJob(Base):
     # terminal evidence recorded by the finalizer (null until a terminal
     # result is proven; recovery-required rows never gain evidence).
     declared_outputs = Column(JSONB, nullable=False, default=list, server_default="[]")
+    # Frozen read-only input mounts [{volume_id, mount_path, display_name,
+    # visibility, name, access}] beside the single RW /work output volume.
+    input_volumes = Column(JSONB, nullable=False, default=list, server_default="[]")
     output_evidence = Column(JSONB, nullable=True)
     max_runtime_seconds = Column(Integer, nullable=False)
 
@@ -268,6 +271,7 @@ class BatchJobGroup(Base):
     # Frozen member argv vectors in submission order.
     parameters = Column(JSONB, nullable=False)
     declared_outputs = Column(JSONB, nullable=False, default=list, server_default="[]")
+    input_volumes = Column(JSONB, nullable=False, default=list, server_default="[]")
     retry_policy = Column(JSONB, nullable=True)
     max_runtime_seconds = Column(Integer, nullable=False)
 

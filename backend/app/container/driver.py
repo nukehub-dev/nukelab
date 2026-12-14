@@ -178,6 +178,7 @@ class ContainerDriver(ABC):
         env: dict[str, str],
         workdir: str = "/work",
         timeout_seconds: int | None = None,
+        input_mounts: list[dict] | None = None,
     ) -> str:
         """Create an unstarted hardened headless job container and return its id.
 
@@ -185,7 +186,10 @@ class ContainerDriver(ABC):
         it runs a literal argument vector with no network, ports, health probe
         or restart policy, and it requires a read-only rootfs with mandatory
         resource bounds. Drivers that cannot provide every control must fail
-        closed instead of degrading the profile.
+        closed instead of degrading the profile. ``mounts`` carries the one
+        read/write ``/work`` volume plus any toolchain mount;
+        ``input_mounts`` carries the read-only ``/inputs/<slug>`` volumes and
+        is validated with the same fail-closed mount rules.
         """
         raise ContainerDriverError("Batch job containers are unsupported")
 
