@@ -134,10 +134,29 @@ remain owned by `.github/workflows/` and their respective domains.
   must still fail the shipped preflight before drain, and the transient-
   ingress, missing-home, interrupted and failed-startup injections run
   against the live candidate stack after the controller completes. The
-  harness then independently re-verifies the fixture write, schema head,
+  controller fault injections (`session-loss`, `migration-kill`,
+  `writer-failure`; strict mode only) run as bounded attempts inside the
+  forward phase before the one successful completion: `writer-failure`
+  recreates the candidate backend with a missing user-auth private-key
+  path (generated poison overlay, included only for that attempt; a
+  database-host poison would be bypassed by PgBouncer URL derivation) and requires
+  the migrate gate to fail closed with ingress closed and the checkpoint
+  hash intact; `migration-kill` launches the controller detached, watches
+  the record for the migrate phase, SIGKILLs the in-container
+  `alembic upgrade` process, and requires a failed terminal record with
+  the revision still at the previous or candidate head, no candidate
+  writers or ingress started, and fixture counts unchanged after the
+  agreement-checked resume; `session-loss` launches the controller
+  detached from a lingering setsid launcher session, SIGHUPs the launcher
+  process group (SSH loss), and requires the job PID to survive, the
+  record to advance, `--status` to answer, and the job to complete (or
+  resume in the foreground). Recovered writer failures are additionally
+  proven by the fallback booting the previous release
+  (`REHEARSAL_CHECK_WRITER_FAILURE_FALLBACK_BOOT`). The harness then
+  independently re-verifies the fixture write, schema head,
   worker heartbeat and public doctor result. `prepare` seeds at
   `REHEARSAL_PREVIOUS_HEAD` (default `d42cf30ea917`); the candidate head is
-  `REHEARSAL_EXPECTED_HEAD` (default `b8c4a2f19d03`). When the heads differ,
+  `REHEARSAL_EXPECTED_HEAD` (default `23fd1dfbcab5`). When the heads differ,
   `fallback` stops the application services and runs
   `./nukelabctl restore --yes --stamp <checkpoint-revision> <checkpoint>`
   from the controller record before booting the previous images — fixture
