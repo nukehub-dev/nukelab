@@ -75,6 +75,9 @@ class PreferencesResponse(BaseModel):
 
 def get_default_preferences() -> dict:
     """Get default preferences"""
+    # Imported lazily: notification_service imports the Celery task module.
+    from app.services.notification_service import default_notification_preferences
+
     return {
         "theme": "default",
         "accent_color": None,
@@ -88,19 +91,7 @@ def get_default_preferences() -> dict:
         "sidebar_pinned": True,
         "density": "comfortable",
         "pinned_workspace_ids": [],
-        "notifications": {
-            "email": {
-                "server_events": True,
-                "credit_low": True,
-                "security_alerts": True,
-            },
-            "web": {
-                "server_events": True,
-                "credit_low": True,
-                "security_alerts": True,
-                "system_updates": True,
-            },
-        },
+        "notifications": default_notification_preferences(),
         "dashboard": {
             "default_view": "grid",
             "show_inactive_servers": False,

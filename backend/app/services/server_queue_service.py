@@ -50,6 +50,7 @@ _SAFE_REASON_RE = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _ADMIN_MAX_OFFSET = 1000
 _ADMIN_STATUSES = ("pending", "scheduled", "starting", "started", "failed", "cancelled")
 _DISPLAY_NAME_MAX = 120
+_EXPIRE_BATCH_LIMIT = 100
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
@@ -960,14 +961,66 @@ class ServerQueueService:
         await acquire_admission_lock(self.db)
 
     async def expire_pending(self) -> int:
-        """Expire pending only; a live or uncertain launch keeps its protection."""
-        result = await self.db.execute(
-            update(ServerQueue)
-            .where(
-                ServerQueue.status == "pending",
-                ServerQueue.expires_at <= utc_now(),
+        """Expire a bounded batch of pending rows and notify their owners.
+
+        A live or uncertain launch keeps its protection: only ``pending``
+        rows whose deadline has passed transition. The expiry itself is
+        committed first; each owner then receives the preference-gated
+        queue-timeout notification (best-effort per row, so one delivery
+        failure never blocks the remaining expiries or undoes the expiry).
+        Returns the number of rows expired in this pass.
+        """
+        # Imported lazily: notification_service imports the Celery task
+        # module, which already imports the queue dispatch stack.
+        from app.services.notification_service import NotificationService
+
+        now = utc_now()
+        candidate_ids = (
+            await self.db.scalars(
+                select(ServerQueue.id)
+                .where(
+                    ServerQueue.status == "pending",
+                    ServerQueue.expires_at <= now,
+                )
+                .order_by(ServerQueue.requested_at.asc().nulls_last(), ServerQueue.id.asc())
+                .limit(_EXPIRE_BATCH_LIMIT)
             )
-            .values(status="cancelled", reason_code="queue_expired", updated_at=utc_now())
-        )
-        await self.db.flush()
-        return result.rowcount
+        ).all()
+        if not candidate_ids:
+            await self.db.commit()
+            return 0
+        expired = (
+            await self.db.execute(
+                update(ServerQueue)
+                .where(
+                    ServerQueue.id.in_(candidate_ids),
+                    ServerQueue.status == "pending",
+                    ServerQueue.expires_at <= now,
+                )
+                .values(status="cancelled", reason_code="queue_expired", updated_at=now)
+                .returning(ServerQueue.user_id, ServerQueue.server_name)
+            )
+        ).all()
+        count = len(expired)
+        if count == 0:
+            await self.db.commit()
+            return 0
+        await self.db.commit()
+        for owner_id, server_name in expired:
+            try:
+                await NotificationService(self.db).queue_timeout(
+                    owner_id, server_name or "queued server"
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Queue expiry notification deferred",
+                    extra={"error_class": type(exc).__name__},
+                )
+                try:
+                    await self.db.rollback()
+                except Exception:
+                    pass
+        # A suppressed in-app preference enqueues channels without committing;
+        # end the pass with no transaction open for the next caller.
+        await self.db.commit()
+        return count

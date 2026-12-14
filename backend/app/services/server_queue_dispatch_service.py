@@ -230,9 +230,11 @@ class ServerQueueDispatchService:
             result.failed += recovered.failed
             result.cancelled += recovered.cancelled
             result.recovery_required += recovered.recovery_required
+        # Expiry commits its own transition and owner notifications before the
+        # scan transaction opens, so delivery never holds the scan open.
+        result.expired = await ServerQueueService(self.db).expire_pending()
         async with self.db.begin():
             await acquire_admission_lock(self.db)
-            result.expired = await ServerQueueService(self.db).expire_pending()
             rows = await self._scan_batch(batch_size)
             candidates = [
                 _Candidate(

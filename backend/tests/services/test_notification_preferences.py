@@ -126,7 +126,7 @@ class TestNotificationPreferences:
     @pytest.mark.asyncio
     async def test_event_key_mapping(self, db_session, test_user):
         """Backend method names should map to correct frontend event keys."""
-        from app.services.notification_service import EVENT_KEY_MAP
+        from app.services.notification_service import EVENT_KEY_MAP, EVENT_KEYS
 
         # Verify key mappings exist for main events
         assert EVENT_KEY_MAP["server_started"] == "server_start"
@@ -134,6 +134,44 @@ class TestNotificationPreferences:
         assert EVENT_KEY_MAP["low_balance"] == "credit_low"
         assert EVENT_KEY_MAP["credits_granted"] == "credit_granted"
         assert EVENT_KEY_MAP["workspace_invitation"] == "workspace_invite"
+        # Reconciled producers register their real preference keys.
+        assert EVENT_KEY_MAP["batch_job_completed"] == "batch_job_completed"
+        assert EVENT_KEY_MAP["batch_job_cancelled"] == "batch_job_cancelled"
+        assert EVENT_KEY_MAP["volume_recovery_failed"] == "volume_recovery_failed"
+        assert EVENT_KEY_MAP["volume_recovery_completed"] == "volume_recovery_completed"
+        assert EVENT_KEY_MAP["queue_timeout"] == "queue_expired"
+        assert EVENT_KEY_MAP["schedule_run"] == "schedule_run"
+        # The dead queue-position and server-backup events are gone.
+        assert "queue_position" not in EVENT_KEYS
+        assert "server_backup_completed" not in EVENT_KEYS
+        assert set(EVENT_KEY_MAP.values()) <= set(EVENT_KEYS)
+
+    @pytest.mark.asyncio
+    async def test_default_notification_preferences_shape(self, db_session):
+        """Defaults use the events-list shape with in-app-only channels."""
+        from app.api.preferences import get_default_preferences
+        from app.services.notification_service import (
+            DEFAULT_CHANNELS,
+            EVENT_KEYS,
+            default_notification_preferences,
+        )
+
+        defaults = default_notification_preferences()
+        assert [entry["event"] for entry in defaults["events"]] == list(EVENT_KEYS)
+        assert all(entry["channels"] == DEFAULT_CHANNELS for entry in defaults["events"])
+        assert "email" not in defaults and "web" not in defaults
+
+        api_defaults = get_default_preferences()
+        assert api_defaults["notifications"] == defaults
+        for key in (
+            "batch_job_completed",
+            "batch_job_cancelled",
+            "volume_recovery_completed",
+            "volume_recovery_failed",
+            "queue_expired",
+            "schedule_run",
+        ):
+            assert key in EVENT_KEYS
 
     @pytest.mark.asyncio
     async def test_server_stopped_respects_stop_preferences(

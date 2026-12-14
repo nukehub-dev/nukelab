@@ -574,6 +574,38 @@ async def test_expiry_never_cancels_starting(db_session, queue_rows):
 
 
 @pytest.mark.asyncio
+async def test_expiry_emits_queue_expired_notification(db_session, queue_rows):
+    from app.models.notification import Notification
+
+    pending = await enqueue(db_session, queue_rows, name="will-expire")
+    owner_id = pending.user_id
+    pending.expires_at = utc_now() - timedelta(seconds=1)
+    await db_session.flush()
+    assert await ServerQueueService(db_session).expire_pending() == 1
+
+    notifications = (
+        await db_session.scalars(select(Notification).where(Notification.user_id == owner_id))
+    ).all()
+    assert len(notifications) == 1
+    notification = notifications[0]
+    assert notification.extra_data["event_key"] == "queue_expired"
+    assert "will-expire" in notification.message
+    assert notification.severity == "warning"
+    # A second pass finds nothing new to expire or notify.
+    assert await ServerQueueService(db_session).expire_pending() == 0
+    assert (
+        len(
+            (
+                await db_session.scalars(
+                    select(Notification).where(Notification.user_id == owner_id)
+                )
+            ).all()
+        )
+        == 1
+    )
+
+
+@pytest.mark.asyncio
 async def test_owner_pagination_and_sanitized_failure(db_session, queue_rows):
     entry = await enqueue(db_session, queue_rows)
     entry.error_message = "/private/host/path: password=secret"

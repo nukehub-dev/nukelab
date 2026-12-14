@@ -41,6 +41,14 @@ section.
   including every environment image, and `scripts/bump-version.sh` prints a
   signed tag command (`git tag -s`).
 
+### Fixed
+
+- Notification events are reconciled end to end: batch-job completion/cancellation,
+  volume-recovery completion/failure, schedule execution, and queue expiry now
+  deliver through the preference-gated notification service with registered
+  event keys and in-app-only defaults, and the settings page lists the same
+  catalogue. Dead queue-position and server-backup preferences were removed.
+
 ## [2.4.1] - 2026-12-12
 
 ### Added

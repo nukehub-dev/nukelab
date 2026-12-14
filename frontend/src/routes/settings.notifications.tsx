@@ -15,6 +15,7 @@ import {
   HardDrive,
   FolderOpen,
   Key,
+  Briefcase,
 } from 'lucide-react'
 import { motion } from 'framer-motion'
 import { useState, useEffect, useRef, useCallback } from 'react'
@@ -38,12 +39,11 @@ const EVENT_ICONS: Record<string, React.ElementType> = {
   server_stop: Server,
   server_ready: Server,
   server_failed: Server,
-  server_backup_completed: Server,
   credit_low: CreditCard,
   credit_granted: CreditCard,
   credit_request: CreditCard,
   daily_allowance: CreditCard,
-  queue_position: Users,
+  queue_expired: Users,
   schedule_run: Calendar,
   alert_fired: AlertTriangle,
   maintenance: AlertTriangle,
@@ -54,7 +54,10 @@ const EVENT_ICONS: Record<string, React.ElementType> = {
   volume_created: HardDrive,
   volume_near_limit: HardDrive,
   volume_deleted: HardDrive,
-
+  volume_recovery_completed: HardDrive,
+  volume_recovery_failed: HardDrive,
+  batch_job_completed: Briefcase,
+  batch_job_cancelled: Briefcase,
   api_key_created: Key,
 }
 
@@ -92,12 +95,6 @@ const defaultEvents: EventPreference[] = [
     channels: { email: true, webhook: false, in_app: true, push: false },
   },
   {
-    event: 'server_backup_completed',
-    label: 'Backup Completed',
-    description: 'When a server backup finishes',
-    channels: { email: true, webhook: false, in_app: true, push: false },
-  },
-  {
     event: 'credit_low',
     label: 'Low Credits',
     description: 'When your credit balance is low',
@@ -122,9 +119,9 @@ const defaultEvents: EventPreference[] = [
     channels: { email: false, webhook: false, in_app: true, push: false },
   },
   {
-    event: 'queue_position',
-    label: 'Queue Position',
-    description: 'Updates on your queue position',
+    event: 'queue_expired',
+    label: 'Queue Expired',
+    description: 'When a queued server request expires before starting',
     channels: { email: false, webhook: false, in_app: true, push: false },
   },
   {
@@ -194,6 +191,30 @@ const defaultEvents: EventPreference[] = [
     description: 'When a new API key is generated',
     channels: { email: true, webhook: false, in_app: true, push: false },
   },
+  {
+    event: 'batch_job_completed',
+    label: 'Batch Job Completed',
+    description: 'When a batch job finishes',
+    channels: { email: false, webhook: false, in_app: true, push: false },
+  },
+  {
+    event: 'batch_job_cancelled',
+    label: 'Batch Job Cancelled',
+    description: 'When a batch job is cancelled',
+    channels: { email: false, webhook: false, in_app: true, push: false },
+  },
+  {
+    event: 'volume_recovery_completed',
+    label: 'Volume Recovery Completed',
+    description: 'When a volume backup or restore completes',
+    channels: { email: false, webhook: false, in_app: true, push: false },
+  },
+  {
+    event: 'volume_recovery_failed',
+    label: 'Volume Recovery Failed',
+    description: 'When a volume backup or restore needs attention',
+    channels: { email: false, webhook: false, in_app: true, push: false },
+  },
 ]
 
 function NotificationsSettingsPage() {
@@ -240,7 +261,23 @@ function NotificationsSettingsPage() {
       }
       queueMicrotask(() => {
         if (saved.events) {
-          setPreferences(saved.events)
+          // Merge saved channels over the current defaults by event key so
+          // newly added events appear, removed events drop, and labels or
+          // descriptions stay current.
+          const savedByEvent = new Map(
+            saved.events.map((savedEvent) => [savedEvent.event, savedEvent])
+          )
+          setPreferences(
+            defaultEvents.map((defaultEvent) => {
+              const savedEvent = savedByEvent.get(defaultEvent.event)
+              return savedEvent
+                ? {
+                    ...defaultEvent,
+                    channels: { ...defaultEvent.channels, ...savedEvent.channels },
+                  }
+                : defaultEvent
+            })
+          )
         }
         if (saved.webhook_url !== undefined) {
           setWebhookUrl(saved.webhook_url)
