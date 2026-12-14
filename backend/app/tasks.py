@@ -235,6 +235,75 @@ def send_notification_channels(
 
 
 @celery_app.task(bind=True)
+def deliver_system_webhook(self, endpoint_id: str, event_type: str, payload: dict):
+    """Deliver one signed system webhook to one admin endpoint.
+
+    Runs in celery-worker (which receives the same JWT secret, so the
+    Fernet-encrypted per-endpoint secret decrypts here). The URL policy is
+    re-validated at send time, signing uses the endpoint's own secret, and
+    ``WebhookService.dispatch`` provides the 3-attempt exponential-backoff
+    retry pattern. The bounded outcome is recorded on the endpoint row;
+    failures are returned, never raised into the originating commit.
+    """
+
+    async def _deliver():
+        import uuid as _uuid
+
+        from app.services.system_webhook_service import (
+            EVENT_TEST,
+            SystemWebhookService,
+            decrypt_secret,
+        )
+        from app.services.webhook_service import (
+            WebhookService,
+            WebhookUrlError,
+            validate_webhook_url,
+        )
+
+        try:
+            endpoint_uuid = _uuid.UUID(str(endpoint_id))
+        except ValueError:
+            return "invalid endpoint id"
+        async with AsyncSessionLocal() as db:
+            service = SystemWebhookService(db)
+            endpoint = await service.get_endpoint(endpoint_uuid)
+            if endpoint is None:
+                return "endpoint not found"
+            if not endpoint.is_active:
+                return "endpoint inactive"
+            if event_type != EVENT_TEST and not endpoint.matches(event_type):
+                return "endpoint not subscribed"
+            try:
+                await validate_webhook_url(endpoint.url)
+            except WebhookUrlError as exc:
+                await service.record_delivery(endpoint_uuid, success=False, error=exc.code)
+                return f"blocked: {exc.code}"
+            secret = decrypt_secret(endpoint)
+            if not secret:
+                await service.record_delivery(
+                    endpoint_uuid, success=False, error="secret_unavailable"
+                )
+                return "failed: secret_unavailable"
+            result = await WebhookService().dispatch(
+                endpoint.url, event_type, payload or {}, secret=secret, allow_redirects=False
+            )
+            await service.record_delivery(
+                endpoint_uuid,
+                success=bool(result.get("success")),
+                error=None
+                if result.get("success")
+                else str(result.get("error") or "delivery_failed"),
+            )
+            return "delivered" if result.get("success") else f"failed: {result.get('error')}"
+
+    try:
+        return _run_async(_deliver())
+    except Exception as e:
+        logger.exception("Error delivering system webhook: %s", e)
+        return f"Error: {e}"
+
+
+@celery_app.task(bind=True)
 def send_account_email(self, to_email: str, kind: str, link: str):
     """Send a password-reset or email-verification email from the worker.
 

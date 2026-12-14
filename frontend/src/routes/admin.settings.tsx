@@ -37,6 +37,7 @@ import { springs } from '../lib/animations'
 import { usePageGuard } from '../hooks/use-page-guard'
 import { PERMISSIONS } from '../stores/auth-store'
 import { Switch } from '../components/ui/switch'
+import { SystemWebhooksSection } from '../components/admin/system-webhooks-section'
 
 export const Route = createFileRoute('/admin/settings')({
   component: AdminSettingsPage,
@@ -446,6 +447,9 @@ function AdminSettingsPage() {
             </>
           )}
         </motion.div>
+
+        {/* System Webhooks Card */}
+        <SystemWebhooksSection />
 
         {/* Data Lifecycle Card */}
         <motion.div

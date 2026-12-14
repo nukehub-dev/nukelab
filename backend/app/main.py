@@ -20,6 +20,7 @@ from app.api import (
     admin_jobs,
     admin_operations,
     admin_queue,
+    admin_webhooks,
     analytics,
     auth,
     bulk,
@@ -315,6 +316,7 @@ app.include_router(admin.router, prefix="/admin", tags=["admin"])
 app.include_router(admin_jobs.router, prefix="/admin", tags=["admin-jobs"])
 app.include_router(admin_operations.router, prefix="/admin", tags=["admin-operations"])
 app.include_router(admin_queue.router, prefix="/admin", tags=["admin-queue"])
+app.include_router(admin_webhooks.router, prefix="/admin", tags=["admin-webhooks"])
 app.include_router(preferences.router, prefix="/preferences", tags=["preferences"])
 app.include_router(
     environment_revisions.router,

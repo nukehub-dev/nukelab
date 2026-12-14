@@ -57,6 +57,11 @@ EXPLICIT_AUDIT_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("POST", rf"/api/admin/operations/[^/]+/{_UUID_SEGMENT}/reconcile"),
         ("POST", rf"/api/environments/{_UUID_SEGMENT}/verify-artifacts"),
         ("POST", rf"/api/admin/environment-revisions/{_UUID_SEGMENT}/revoke"),
+        ("POST", r"/api/admin/webhooks/?"),
+        ("PATCH", rf"/api/admin/webhooks/{_UUID_SEGMENT}"),
+        ("DELETE", rf"/api/admin/webhooks/{_UUID_SEGMENT}"),
+        ("POST", rf"/api/admin/webhooks/{_UUID_SEGMENT}/rotate-secret"),
+        ("POST", rf"/api/admin/webhooks/{_UUID_SEGMENT}/test"),
     )
 )
 

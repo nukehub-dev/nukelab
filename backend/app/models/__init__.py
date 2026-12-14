@@ -44,6 +44,7 @@ __all__ = [
     "WorkspaceMember",
     "SystemMetric",
     "SystemSetting",
+    "SystemWebhookEndpoint",
     "User",
     "Volume",
     "VolumeBackup",
@@ -94,6 +95,7 @@ from app.models.shared_workspace import SharedWorkspace as SharedWorkspace
 from app.models.shared_workspace import WorkspaceMember as WorkspaceMember
 from app.models.system_metric import SystemMetric as SystemMetric
 from app.models.system_setting import SystemSetting as SystemSetting
+from app.models.system_webhook_endpoint import SystemWebhookEndpoint as SystemWebhookEndpoint
 from app.models.user import User as User
 from app.models.volume import Volume as Volume
 from app.models.volume_backup import VolumeBackup as VolumeBackup

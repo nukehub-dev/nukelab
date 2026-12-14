@@ -397,6 +397,41 @@ class RecoveryNotifier:
         )
         if notification is None:
             return False
+        # Post-commit system webhook (best-effort): the dedupe checks above
+        # guarantee this fires once per owner notification, and the payload
+        # carries only bounded ids/codes already present in extra_data.
+        try:
+            from app.services.system_webhook_service import (
+                EVENT_RECOVERY_ATTENTION,
+                EVENT_RECOVERY_COMPLETED,
+                EVENT_RECOVERY_REMINDER,
+                emit_system_webhook,
+            )
+
+            system_event = {
+                RECOVERY_EVENT_ATTENTION: EVENT_RECOVERY_ATTENTION,
+                RECOVERY_EVENT_COMPLETED: EVENT_RECOVERY_COMPLETED,
+                RECOVERY_EVENT_REMINDER: EVENT_RECOVERY_REMINDER,
+            }[event]
+            system_payload: dict[str, object] = {
+                "operation_id": str(operation_id),
+                "operation_kind": kind.value,
+                "state": state,
+                "outcome_code": state,
+                **target.destination,
+            }
+            if reason is not None:
+                system_payload["reason_code"] = reason
+            await emit_system_webhook(self.db, system_event, system_payload)
+        except Exception as exc:
+            logger.warning(
+                "Recovery system webhook deferred",
+                extra={
+                    "kind": kind.value,
+                    "operation_id": str(operation_id),
+                    "error_class": type(exc).__name__,
+                },
+            )
         logger.info(
             "Recovery notification created",
             extra={

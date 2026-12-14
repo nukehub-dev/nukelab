@@ -882,6 +882,7 @@ class BatchJobAdmissionService:
     ) -> bool:
         """Retain protections without changing the executor claim or heartbeat."""
         await self._clean_session()
+        applied = False
         async with self.db.begin():
             await acquire_admission_lock(self.db)
             job = await self._locked_job(job_id)
@@ -894,7 +895,35 @@ class BatchJobAdmissionService:
             job.reason_code = reason_code
             job.state_changed_at = now
             job.updated_at = now
-            return True
+            applied = True
+        if applied:
+            # Post-commit system webhook, best-effort (see emit helper).
+            try:
+                import re as _re
+
+                from app.services.system_webhook_service import (
+                    EVENT_JOB_RECOVERY_REQUIRED,
+                    emit_system_webhook,
+                )
+
+                safe_reason = (
+                    reason_code
+                    if isinstance(reason_code, str)
+                    and _re.fullmatch(r"[a-z][a-z0-9_]{0,99}\Z", reason_code)
+                    else "recovery_required"
+                )
+                await emit_system_webhook(
+                    self.db,
+                    EVENT_JOB_RECOVERY_REQUIRED,
+                    {
+                        "job_id": str(job_id),
+                        "state": "recovery_required",
+                        "outcome_code": safe_reason,
+                    },
+                )
+            except Exception:
+                pass
+        return applied
 
     async def _release_volume_guard(self, job: BatchJob, *, succeeded: bool) -> None:
         operation_id = job.volume_operation_id or job.id
