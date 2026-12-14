@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 __all__ = [
+    "AccountToken",
     "ActivityLog",
     "AlertHistory",
     "AlertRule",
@@ -50,6 +51,7 @@ __all__ = [
     "WorkspaceVolume",
 ]
 
+from app.models.account_token import AccountToken as AccountToken
 from app.models.activity_log import ActivityLog as ActivityLog
 from app.models.alert_history import AlertHistory as AlertHistory
 from app.models.alert_rule import AlertRule as AlertRule

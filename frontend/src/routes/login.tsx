@@ -72,6 +72,7 @@ const loginContent = {
     usernamePlaceholder: 'Enter your username',
     passwordLabel: 'Password',
     passwordPlaceholder: '••••••••',
+    forgotPassword: 'Forgot password?',
     submit: 'Sign In',
     noAccount: "Don't have an account?",
     contactAdmin: 'Contact your administrator',
@@ -524,6 +525,16 @@ function LoginCard({
                       {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                     </button>
                   </div>
+                </div>
+
+                <div className="flex justify-end">
+                  <a
+                    href="/forgot-password"
+                    data-testid="forgot-password-link"
+                    className="text-xs text-primary font-medium hover:underline"
+                  >
+                    {loginContent.card.forgotPassword}
+                  </a>
                 </div>
 
                 <button

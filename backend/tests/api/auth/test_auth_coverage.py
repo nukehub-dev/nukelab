@@ -14,6 +14,7 @@ from fastapi import HTTPException
 from app.api import auth
 from app.models.api_token import ApiToken
 from app.models.user import User
+from app.services.oauth_service import IdTokenVerificationError
 
 
 class _FakeSessionCtx:
@@ -83,6 +84,17 @@ def _make_oauth_mock():
     m = mock.MagicMock()
     m.is_configured = True
     m.generate_state = mock.Mock(return_value="state123")
+    m.generate_nonce = mock.Mock(return_value="nonce123")
+    m.verify_id_token = mock.AsyncMock(
+        return_value={
+            "sub": "oauth123",
+            "email": "test@example.com",
+            "iss": "https://auth.example.com",
+            "aud": "nukelab",
+            "exp": 9999999999,
+        }
+    )
+    m.get_provider_identifier = mock.Mock(return_value="https://auth.example.com")
     m.generate_pkce = mock.Mock(return_value=("verifier", "challenge"))
     m.get_authorize_url = mock.AsyncMock(return_value="http://oauth/authorize")
     m.exchange_code = mock.AsyncMock(return_value={"access_token": "at"})
@@ -408,10 +420,8 @@ class TestOAuthCallbackMoreBranches:
             return_value={"access_token": "at", "id_token": "bad_token"}
         )
         m.get_user_info = mock.AsyncMock(return_value=None)
-        with (
-            mock.patch("app.services.oauth_service.oauth_service", m),
-            mock.patch("app.api.auth.jwt.decode", side_effect=Exception("bad jwt")),
-        ):
+        m.verify_id_token = mock.AsyncMock(side_effect=IdTokenVerificationError("bad jwt"))
+        with mock.patch("app.services.oauth_service.oauth_service", m):
             client.cookies.set("oauth_state", "test_state")
             response = await client.get(
                 "/api/auth/oauth/callback?code=abc&state=test_state", follow_redirects=False
@@ -431,6 +441,7 @@ class TestOAuthCallbackMoreBranches:
             return_value={
                 "sub": "oauth555",
                 "email": test_user.email,
+                "email_verified": True,
                 "preferred_username": test_user.username,
             }
         )
@@ -442,6 +453,8 @@ class TestOAuthCallbackMoreBranches:
                 "first_name": "Merged",
                 "last_name": "User",
                 "extra_profile": {"org": "TestOrg"},
+                "email_verified": True,
+                "provider": "https://auth.example.com",
             }
         )
         with mock.patch("app.services.oauth_service.oauth_service", m):
@@ -553,9 +566,10 @@ class TestOAuthSyncBranches:
                 "extra_profile": {},
             }
         )
-        # A real (unsigned-decodable) JWT so jwt.decode succeeds without patching
-        # it globally, which would break this endpoint's own access-token auth.
-        id_token = jwt.encode({"sub": "oauth123", "email": "fallback@example.com"}, "secret")
+        mock_oauth.verify_id_token = mock.AsyncMock(
+            return_value={"sub": "oauth123", "email": "fallback@example.com"}
+        )
+        id_token = "signed-id-token"
         mock_session = _MockAiohttpClientSession(
             {"access_token": "at_new", "id_token": id_token}, status=200
         )
@@ -596,7 +610,9 @@ class TestOAuthSyncBranches:
         mock_oauth._load_discovery = mock.AsyncMock()
         mock_oauth._get_endpoint = mock.Mock(return_value="http://test/token")
         mock_oauth.get_user_info = mock.AsyncMock(return_value=None)
-        # Undecodable id_token: jwt.decode raises and is swallowed, leaving no userinfo.
+        mock_oauth.verify_id_token = mock.AsyncMock(
+            side_effect=IdTokenVerificationError("bad token")
+        )
         mock_session = _MockAiohttpClientSession(
             {"access_token": "at_new", "id_token": "not-a-jwt"}, status=200
         )
@@ -608,4 +624,4 @@ class TestOAuthSyncBranches:
                 "/api/auth/oauth/sync", headers={"Authorization": f"Bearer {user_token}"}
             )
         assert response.status_code == 400
-        assert "failed to get user information" in response.json()["detail"].lower()
+        assert "verification failed" in response.json()["detail"].lower()

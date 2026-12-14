@@ -95,6 +95,10 @@ class ChangePasswordRequest(BaseModel):
     new_password: str = Field(..., min_length=6)
 
 
+class AdminPasswordResetRequest(BaseModel):
+    reason: str = Field(..., min_length=8, max_length=500)
+
+
 def serialize_user(user: User) -> dict:
     """Serialize user to dict"""
     return {
@@ -592,6 +596,37 @@ async def disable_user(
         actor_id=str(current_user.id),
     )
     return serialize_user(user)
+
+
+@router.post("/{user_id}/password-reset")
+async def admin_issue_password_reset(
+    user_id: str,
+    request: AdminPasswordResetRequest,
+    _jwt=Depends(require_jwt_auth()),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Issue a password-reset email for a user (JWT + admin permission)."""
+    checker = PermissionChecker(current_user)
+    checker.require_all([Permission.ADMIN_ACCESS, Permission.USERS_UPDATE])
+
+    if not request.reason.strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="A reason is required")
+
+    service = UserService(db)
+    user = await service.get_by_id(user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    from app.services.account_token_service import AccountTokenService
+
+    issued = await AccountTokenService(db).request_password_reset(user.email)
+    if not issued:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password reset cannot be issued for this user",
+        )
+    return {"message": "Password reset link sent to the user"}
 
 
 @router.post("/{user_id}/impersonate")

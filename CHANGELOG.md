@@ -16,6 +16,14 @@ section.
 
 ### Added
 
+- Password recovery and email verification: enumeration-safe reset requests
+  with hashed, single-use, expiring tokens delivered by the celery worker;
+  reset confirmation revokes existing sessions; admins can issue a reset for
+  a user with a reason. Email changes clear verification and issue a fresh
+  verification token (login is not gated on verification). OIDC ID tokens are
+  verified against the provider JWKS, email-based account linking requires a
+  verified email claim, and OAuth users store their real issuer/provider.
+
 - `./nukelabctl upgrade` is a shipped controller for pinned upgrades: it runs
   the documented cutover phases (preflight, stage, drain, barrier, verified
   checkpoint, migrate, local readiness, public open) as a detached,
