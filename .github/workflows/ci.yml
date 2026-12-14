@@ -540,8 +540,11 @@ jobs:
             echo "VOLUME_STORAGE_PATH=$volume_root"
           } >> "$GITHUB_ENV"
 
-      - name: Build e2e stack and workspace images
-        run: ./scripts/ci/e2e-stack.sh build --workspace
+      - name: Build e2e stack, workspace, dev, and toolchain fixture images
+        run: ./scripts/ci/e2e-stack.sh build --workspace --dev --toolchain
+
+      - name: Smoke-test toolchain manifest generator in conda-base
+        run: ./scripts/ci/toolchain-manifest-smoke.sh
 
       - name: Start disposable stack
         run: ./scripts/ci/e2e-stack.sh start
@@ -555,6 +558,8 @@ jobs:
           E2E_EXTERNAL_SERVER: "1"
           BASE_URL: http://127.0.0.1:8080
           E2E_WORKSPACE_IMAGE: nukelab-environment-workspace:latest
+          E2E_DEV_IMAGE: nukelab-environment-dev:latest
+          E2E_TOOLCHAIN_IMAGE: nukelab-e2e-toolchain:latest
           TEST_ADMIN_USERNAME: admin
           TEST_ADMIN_PASSWORD: admin123
           E2E_VOLUME_BACKUP_HOST_PATH: ${{ runner.temp }}/nukelab-volume-backups
@@ -614,7 +619,7 @@ jobs:
             docker volume rm -f $volumes > /dev/null 2>&1
           fi
           docker network rm nukelab-network > /dev/null 2>&1
-          docker image rm -f nukelab-e2e-runtime:a nukelab-e2e-runtime:b nukelab-volume-helper:ci nukelab-environment-workspace:latest > /dev/null 2>&1
+          docker image rm -f nukelab-e2e-runtime:a nukelab-e2e-runtime:b nukelab-volume-helper:ci nukelab-environment-workspace:latest nukelab-environment-dev:latest nukelab-environment-conda-base:latest nukelab-e2e-toolchain:latest > /dev/null 2>&1
           sudo rm -rf "$RUNNER_TEMP/nukelab-volume-backups"
           exit 0
 
@@ -1034,25 +1039,126 @@ jobs:
           push: ${{ github.event_name == 'push' }}
           attest: ${{ startsWith(github.ref, 'refs/tags/v') }}
 
-      - name: Record published environment image digests
+      - name: Record published environment image digests and verify chain generation
         if: github.event_name == 'push'
         env:
           VERSION: ${{ steps.meta.outputs.version }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
           BASE_DIGEST: ${{ steps.env_base.outputs.digest }}
           CONDA_BASE_DIGEST: ${{ steps.env_conda_base.outputs.digest }}
           WORKSPACE_DIGEST: ${{ steps.env_workspace.outputs.digest }}
           DEV_DIGEST: ${{ steps.env_dev.outputs.digest }}
+          BASE_IMAGE_REF: ghcr.io/${{ github.repository_owner }}/nukelab-environment-base
+          CONDA_BASE_IMAGE_REF: ghcr.io/${{ github.repository_owner }}/nukelab-environment-conda-base
+          WORKSPACE_IMAGE_REF: ghcr.io/${{ github.repository_owner }}/nukelab-environment-workspace
+          DEV_IMAGE_REF: ghcr.io/${{ github.repository_owner }}/nukelab-environment-dev
         run: |
-          {
-            echo "### Environment image digests (${VERSION})"
-            echo ""
-            echo "| Image | Digest |"
-            echo "| --- | --- |"
-            echo "| nukelab-environment-base | \`${BASE_DIGEST:-not built}\` |"
-            echo "| nukelab-environment-conda-base | \`${CONDA_BASE_DIGEST:-not built}\` |"
-            echo "| nukelab-environment-workspace | \`${WORKSPACE_DIGEST:-not built}\` |"
-            echo "| nukelab-environment-dev | \`${DEV_DIGEST:-not built}\` |"
-          } >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          version = os.environ.get("VERSION", "")
+          is_tag = os.environ.get("IS_TAG") == "true"
+          images = [
+              ("nukelab-environment-base", os.environ.get("BASE_IMAGE_REF", ""), os.environ.get("BASE_DIGEST", "")),
+              ("nukelab-environment-conda-base", os.environ.get("CONDA_BASE_IMAGE_REF", ""), os.environ.get("CONDA_BASE_DIGEST", "")),
+              ("nukelab-environment-workspace", os.environ.get("WORKSPACE_IMAGE_REF", ""), os.environ.get("WORKSPACE_DIGEST", "")),
+              ("nukelab-environment-dev", os.environ.get("DEV_IMAGE_REF", ""), os.environ.get("DEV_DIGEST", "")),
+          ]
+          built = {name: (ref, digest) for name, ref, digest in images if digest}
+          missing = [name for name, _, digest in images if not digest]
+
+          def inspect(ref):
+              result = subprocess.run(
+                  ["docker", "buildx", "imagetools", "inspect", "--format", "{{json .}}", ref],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if result.returncode != 0:
+                  raise RuntimeError(result.stderr.strip()[-500:] or result.stdout.strip()[-500:])
+              return json.loads(result.stdout)
+
+          def diff_ids(ref, digest):
+              data = inspect(f"{ref}@{digest}")
+              manifests = data.get("manifest", {}).get("manifests") or []
+              linux = [
+                  entry
+                  for entry in manifests
+                  if (entry.get("platform") or {}).get("os") == "linux"
+                  and (entry.get("annotations") or {}).get("vnd.docker.reference.type") != "attestation-manifest"
+              ]
+              amd64 = [e for e in linux if (e.get("platform") or {}).get("architecture") == "amd64"]
+              chosen = (amd64 or linux or [None])[0]
+              if chosen is not None:
+                  data = inspect(f"{ref}@{chosen['digest']}")
+              return list(data["image"]["rootfs"]["diff_ids"])
+
+          # A child image's layer list starts with its parent image's layers
+          # when both were built from the same base generation in this run.
+          pairs = [
+              ("nukelab-environment-base", "nukelab-environment-conda-base"),
+              ("nukelab-environment-conda-base", "nukelab-environment-workspace"),
+              ("nukelab-environment-conda-base", "nukelab-environment-dev"),
+          ]
+          failures = []
+          checks = []
+          for parent, child in pairs:
+              if parent not in built or child not in built:
+                  checks.append((parent, child, "not built in this run"))
+                  continue
+              try:
+                  parent_layers = diff_ids(*built[parent])
+                  child_layers = diff_ids(*built[child])
+              except Exception as exc:  # noqa: BLE001 - recorded, then gated by is_tag below
+                  failures.append(f"{child} does not verifiably extend {parent}: {exc}")
+                  checks.append((parent, child, "unverifiable"))
+                  continue
+              if child_layers[: len(parent_layers)] == parent_layers:
+                  checks.append((parent, child, "same base generation"))
+              else:
+                  failures.append(f"{child} layers do not start with {parent} layers (mixed generation)")
+                  checks.append((parent, child, "mixed generation"))
+
+          if is_tag and missing:
+              failures.append(
+                  "tag build must build all four environment images in one run; missing: "
+                  + ", ".join(missing)
+              )
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as summary:
+                  summary.write(f"### Environment image digests ({version})\n\n")
+                  summary.write("| Image | Digest |\n| --- | --- |\n")
+                  for name, _, digest in images:
+                      summary.write(f"| {name} | `{digest or 'not built'}` |\n")
+                  summary.write("\n")
+                  summary.write("### Environment chain generation\n\n")
+                  for parent, child, result in checks:
+                      summary.write(f"- `{child}` extends `{parent}`: {result}\n")
+                  if failures:
+                      summary.write("\nChain generation failures:\n\n")
+                      for failure in failures:
+                          summary.write(f"- {failure}\n")
+
+          if failures and is_tag:
+              for failure in failures:
+                  print(f"::error::{failure}", file=sys.stderr)
+              sys.exit(1)
+          if failures:
+              for failure in failures:
+                  print(f"::warning::{failure} (branch builds record mixed generations; tags fail)")
+          elif missing:
+              print(
+                  "::warning::Not all environment images were built in this run "
+                  f"({', '.join(missing)}); branch builds may mix generations."
+              )
+          else:
+              print("All built environment images extend the same base generation.")
+          PY
 
   ci-gate:
     name: CI Gate
