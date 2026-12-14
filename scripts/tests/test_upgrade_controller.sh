@@ -222,6 +222,9 @@ testcompose() {
         *" CREATE DATABASE "* | *" DROP DATABASE "*)
             return 0
             ;;
+        *"worker_heartbeats"*)
+            echo "1"
+            ;;
         *"version_num"*)
             echo "$CURRENT_REV"
             ;;
@@ -253,6 +256,7 @@ testengine() {
         inspect)
             local cid="${2:-}" fmt="${4:-}"
             case "$fmt" in
+                *StartedAt*) echo "2026-01-01T00:00:00Z" ;;
                 *State.Health*) echo "healthy" ;;
                 *'.Image'*)
                     local svc="${cid#cid-}"
@@ -298,6 +302,13 @@ _upgrade_ctl() {
             ;;
         *) return 0 ;;
     esac
+}
+
+# Stub only the engine identity probe (the stub container IDs are not
+# 64-char hex); the heartbeat wait loop itself runs for real against the
+# stubbed Compose count query above.
+_upgrade_worker_identity() {
+    printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|2026-01-01T00:00:00Z\n'
 }
 
 reset_case() {
@@ -546,6 +557,7 @@ REC_DET="$WORK/records-det/record1"
 det_out="$WORK/detached.out"
 (
     TARGET="all"
+    export NUKELAB_UPGRADE_SKIP_STAGE_UPDATE=true
     EXTRA_ARGS=(--record-dir "$REC_DET" --target-version 2.5.0 --previous-version 2.4.1)
     parse_upgrade_args
     cmd_upgrade
@@ -556,6 +568,7 @@ det_out="$WORK/detached.out"
 command sleep 0.3
 assert_contains "$SETSID_LOG" "NUKELAB_UPGRADE_INTERNAL=1"
 assert_contains "$SETSID_LOG" "NUKELAB_UPGRADE_RECORD_DIR=${REC_DET}"
+assert_contains "$SETSID_LOG" "NUKELAB_UPGRADE_SKIP_STAGE_UPDATE=true"
 assert_contains "$SETSID_LOG" "upgrade --internal --foreground"
 assert_contains "$REC_DET/state.env" "PHASE=preflight"
 [ ! -s "$CTL_LOG" ] || fail "stubbed setsid must not actually run the job"
@@ -615,5 +628,56 @@ grep -q 'force-recreate backend' "$LIB_LOG" || { echo "clear must bounded-recrea
 grep -q 'healthy' "$LIB_LOG" || { echo "clear must wait for healthy backend" >&2; exit 16; }
 EOS
 bash "$LIBRUN" "$ROOT" "$WORK" || fail "lib maintenance helpers must persist, clear, recreate, and verify"
+
+# ─── Case 9: stage-skip seam still verifies locally staged images ──────────
+
+reset_case
+REC_SKIP="$WORK/records-skip/record1"
+skip_out="$WORK/skip-stage.out"
+(
+    TARGET="all"
+    export NUKELAB_UPGRADE_SKIP_STAGE_UPDATE=true
+    EXTRA_ARGS=(--foreground --record-dir "$REC_SKIP" --target-version 2.5.0 --previous-version 2.4.1 --drain-timeout 5 --drain-poll 0)
+    parse_upgrade_args
+    cmd_upgrade
+) > "$skip_out" 2>&1 || {
+    cat "$skip_out" >&2
+    fail "forward with the stage-skip seam must succeed when images are staged locally"
+}
+assert_contains "$skip_out" "Skipping image pull/build"
+assert_not_contains "$CTL_LOG" "update --skip-port-check"
+assert_contains "$CTL_LOG" "db-migrate --no-backup"
+assert_contains "$REC_SKIP/state.env" "PHASE=complete"
+
+reset_case
+REC_SKIP_MISSING="$WORK/records-skip-missing/record1"
+MISSING_IMAGE_REF="ghcr.io/nukehub-dev/nukelab-backend:2.5.0"
+skip_missing_out="$WORK/skip-stage-missing.out"
+if (
+    TARGET="all"
+    export NUKELAB_UPGRADE_SKIP_STAGE_UPDATE=true
+    EXTRA_ARGS=(--foreground --record-dir "$REC_SKIP_MISSING" --target-version 2.5.0 --previous-version 2.4.1 --drain-timeout 5 --drain-poll 0)
+    parse_upgrade_args
+    cmd_upgrade
+) > "$skip_missing_out" 2>&1; then
+    fail "stage-skip must still fail when a pinned candidate image is missing locally"
+fi
+assert_contains "$skip_missing_out" "pinned candidate image(s) are missing locally"
+assert_not_contains "$CTL_LOG" "db-migrate"
+MISSING_IMAGE_REF=""
+
+# ─── Case 10: worker heartbeat wait succeeds and times out ─────────────────
+
+reset_case
+_upgrade_wait_worker_heartbeat 10 || fail "heartbeat wait must succeed when the stubbed count query reports a fresh row"
+
+_upgrade_compose() {
+    printf '0\n'
+}
+hb_out="$WORK/heartbeat-timeout.out"
+if _upgrade_wait_worker_heartbeat 1 > "$hb_out" 2>&1; then
+    fail "heartbeat wait must fail when no fresh row is ever reported"
+fi
+assert_contains "$hb_out" "did not publish a fresh heartbeat"
 
 echo "test_upgrade_controller.sh: all assertions passed"

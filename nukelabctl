@@ -50,7 +50,7 @@ COMPOSE_OVERLAY_FILES=()
 
 # Per-command options that take a value. These are passed through to command
 # parsers so the value is not misinterpreted as a target.
-VALUE_OPTIONS=("--tail" "-n" "--timeout" "-t" "-k" "--expected-version" "--retention-days" "--record-dir" "--target-version" "--previous-version" "--target-image-tag" "--expected-revision" "--drain-timeout" "--drain-poll" "--mode")
+VALUE_OPTIONS=("--tail" "-n" "--timeout" "-t" "-k" "--expected-version" "--retention-days" "--record-dir" "--target-version" "--previous-version" "--target-image-tag" "--expected-revision" "--drain-timeout" "--drain-poll" "--mode" "--stamp")
 
 parse_args() {
     # Phase 1: consume global flags that may appear before the command.

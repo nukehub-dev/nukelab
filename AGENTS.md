@@ -153,9 +153,11 @@ Notes:
   and require local readiness before opening ingress.
 - Before tagging, run the opt-in `Upgrade Rehearsal` workflow (or
   `scripts/ci/upgrade-rehearsal.sh all` on an isolated host) against the
-  previous release and the candidate images. It exercises the shipped
-  forward/fallback path with the production Compose CLI version and uploads
-  evidence; a required failure blocks the release.
+  previous release and the candidate images. In strict mode its forward
+  phase drives the shipped `./nukelabctl upgrade` controller, and fallback
+  is image-only only when the Alembic heads match (otherwise it restores the
+  controller checkpoint), with the production Compose CLI version; it
+  uploads evidence and a required failure blocks the release.
 - Cut a release with `scripts/bump-version.sh X.Y.Z` — it syncs `VERSION`,
   `frontend/package.json`, `frontend/package-lock.json`, and `CHANGELOG.md`
   (the backend version is dynamic via `APP_VERSION`;

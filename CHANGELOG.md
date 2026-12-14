@@ -70,6 +70,13 @@ section.
 - Release attestation verification now covers all eight published images,
   including every environment image, and `scripts/bump-version.sh` prints a
   signed tag command (`git tag -s`).
+- The upgrade rehearsal's strict forward phase now drives the shipped
+  `./nukelabctl upgrade` controller against the disposable stack instead of
+  hand-stepped commands, and its fallback restores the controller checkpoint
+  (`restore --stamp`) when the previous and candidate Alembic heads differ,
+  keeping the image-only fallback only for matching heads. `restore` now
+  resolves PostgreSQL through the active Compose project and can stamp from
+  a one-off backend when the application is stopped.
 
 ### Fixed
 

@@ -263,4 +263,44 @@ BASH
     [ "$(cat ingress.log)" = $'open\nverify\ncontinue' ] || fail "healthy cutover must preserve ingress"
 )
 
+# ─── Case 6: restore --stamp parsing and stopped-backend stamp ─────────────
+
+# The dispatcher must treat --stamp as a value option so its revision is
+# never mistaken for the backup-file target.
+grep -Fq '"--stamp"' "$ROOT/nukelabctl" \
+    || fail "dispatcher VALUE_OPTIONS must include --stamp"
+
+# shellcheck source=../manage.d/restore.sh
+source "$ROOT/scripts/manage.d/restore.sh"
+testcompose() {
+    printf '%s\n' "$*" >> "$COMPOSE_LOG"
+    case " $* " in
+        *" ps -q postgres"*) echo "cid-postgres" ;;
+        *" ps -q backend"*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+: > "$COMPOSE_LOG"
+printf 'checkpoint-dump\n' > "$WORK/checkpoint.sql"
+(
+    TARGET="$WORK/checkpoint.sql"
+    EXTRA_ARGS=(--yes --stamp d42cf30ea917)
+    parse_restore_args
+    [ "$RESTORE_YES" = "true" ] || {
+        echo "restore --yes not parsed" >&2
+        exit 1
+    }
+    [ "$RESTORE_STAMP" = "d42cf30ea917" ] || {
+        echo "restore --stamp not parsed: ${RESTORE_STAMP}" >&2
+        exit 1
+    }
+    [ "$TARGET" = "$WORK/checkpoint.sql" ] || {
+        echo "restore target changed: ${TARGET}" >&2
+        exit 1
+    }
+    cmd_restore
+) || fail "restore with a stopped backend must complete via a one-off stamp"
+assert_contains "$COMPOSE_LOG" "DROP DATABASE IF EXISTS nukelab WITH (FORCE)"
+assert_contains "$COMPOSE_LOG" "run --rm --no-deps -T backend python -m alembic stamp d42cf30ea917"
+
 echo "test_upgrade_commands.sh: all assertions passed"

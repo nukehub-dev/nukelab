@@ -73,7 +73,7 @@ pass "python fixture syntax"
 for subcommand in prepare forward fallback verify cleanup all; do
     assert_contains "$TMP_ROOT/help.txt" "$subcommand" "help lists ${subcommand}"
 done
-for input in REHEARSAL_PROJECT REHEARSAL_INJECT REHEARSAL_EXPECTED_HEAD REHEARSAL_STRICT REHEARSAL_FORCE_DB_MIGRATE_FAILURE REHEARSAL_INJECT_STOP_FAILURE REHEARSAL_INJECT_CHECKPOINT_FAILURE REHEARSAL_INJECT_HISTORICAL_HEARTBEAT COMPOSE; do
+for input in REHEARSAL_PROJECT REHEARSAL_INJECT REHEARSAL_PREVIOUS_HEAD REHEARSAL_EXPECTED_HEAD REHEARSAL_UPGRADE_TIMEOUT_SECONDS REHEARSAL_STRICT REHEARSAL_FORCE_DB_MIGRATE_FAILURE REHEARSAL_INJECT_STOP_FAILURE REHEARSAL_INJECT_CHECKPOINT_FAILURE REHEARSAL_INJECT_HISTORICAL_HEARTBEAT COMPOSE; do
     assert_contains "$TMP_ROOT/help.txt" "$input" "help documents ${input}"
 done
 run_expect_failure "unknown subcommand" "$REHEARSAL" nonsense
@@ -121,6 +121,9 @@ assert_contains "$WORK/rehearsal.env" "DOCKER_NETWORK=${PROJECT}-network" "spawn
 assert_contains "$WORK/rehearsal.env" "NUKELAB_IMAGE_TAG=rehearsal-${PROJECT}-previous" "project-scoped image tag"
 assert_not_contains "$WORK/rehearsal.env" "DATABASE_HOST=db" "no production database host"
 assert_contains "$WORK/summary.env" "REHEARSAL_STATUS=prepared" "prepared status"
+assert_contains "$WORK/summary.env" "REHEARSAL_PREVIOUS_HEAD=d42cf30ea917" "previous head default"
+assert_contains "$WORK/summary.env" "REHEARSAL_EXPECTED_HEAD=b8c4a2f19d03" "candidate head default"
+assert_contains "$WORK/summary.env" "REHEARSAL_UPGRADE_RECORD_DIR=${WORK}/upgrade-record" "upgrade record dir evidence"
 assert_contains "$WORK/summary.env" "REHEARSAL_CTL_ISOLATION=" "capability record"
 assert_contains "$WORK/summary.env" "REHEARSAL_STRICT=true" "strict mode default"
 
@@ -293,6 +296,154 @@ assert_contains "$TMP_ROOT/expected-failure.log" \
     "cleanup preserved a failed rehearsal" \
     "cleanup preserves the failed result"
 
+# A schema-changing forwarded fixture driven by the shipped controller must
+# also parse and verify (extended evidence, same summary schema version).
+SCHEMA_FORWARDED="$TMP_ROOT/schema-forwarded"
+mkdir -p "$SCHEMA_FORWARDED/upgrade-record"
+printf 'schema-changing checkpoint fixture\n' > "$SCHEMA_FORWARDED/upgrade-record/checkpoint-d42cf30ea917-test.dump"
+SCHEMA_CHECKPOINT_HASH="$(sha256sum "$SCHEMA_FORWARDED/upgrade-record/checkpoint-d42cf30ea917-test.dump" | awk '{ print $1 }')"
+cat > "$SCHEMA_FORWARDED/summary.env" << EOF
+REHEARSAL_SCHEMA_VERSION=1
+REHEARSAL_STATUS=forwarded
+REHEARSAL_PROJECT=${PROJECT}
+REHEARSAL_WORK_DIR=${SCHEMA_FORWARDED}
+REHEARSAL_PREVIOUS_VERSION=2.4.1
+REHEARSAL_CANDIDATE_VERSION=2.5.0
+REHEARSAL_BASELINE_REVISION=0af8d939f206
+REHEARSAL_PREVIOUS_HEAD=d42cf30ea917
+REHEARSAL_EXPECTED_HEAD=b8c4a2f19d03
+REHEARSAL_STRICT=true
+REHEARSAL_COMMIT=bb921b2800f5c353cf883fea1abcb8cf54b575e3
+REHEARSAL_COMPOSE_EXECUTABLE=/usr/local/libexec/docker-compose-2.26.1
+REHEARSAL_COMPOSE_VERSION=2.26.1
+REHEARSAL_SHIPPED_PATH=available
+REHEARSAL_DB_MIGRATE_MODE=nukelabctl
+REHEARSAL_DOCTOR_FORWARD_MODE=nukelabctl
+REHEARSAL_UPGRADE_CONTROLLER_MODE=nukelabctl-upgrade
+REHEARSAL_UPGRADE_RECORD_DIR=${SCHEMA_FORWARDED}/upgrade-record
+REHEARSAL_UPGRADE_PHASE=complete
+REHEARSAL_UPGRADE_PRE_REVISION=d42cf30ea917
+REHEARSAL_UPGRADE_POST_MIGRATE_REVISION=b8c4a2f19d03
+REHEARSAL_FIXTURE_WRITE_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+REHEARSAL_FORWARD_FIXTURE_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+REHEARSAL_MODE=schema-upgrade
+REHEARSAL_INITIAL_REVISION_OBSERVED=d42cf30ea917
+REHEARSAL_FORWARD_REVISION_OBSERVED=b8c4a2f19d03
+REHEARSAL_CHECKPOINT_FILE=upgrade-record/checkpoint-d42cf30ea917-test.dump
+REHEARSAL_CHECKPOINT_SHA256=${SCHEMA_CHECKPOINT_HASH}
+REHEARSAL_CHECK_PREPARE=pass
+REHEARSAL_CHECK_INITIAL_SCHEMA=pass
+REHEARSAL_CHECK_FORWARD=pass
+REHEARSAL_CHECK_FORWARD_CONTROLLER=pass
+REHEARSAL_CHECK_WORKER_HEARTBEAT=pass
+REHEARSAL_CHECK_PUBLIC_VERSION=pass
+REHEARSAL_CHECK_CHECKPOINT=pass
+REHEARSAL_CHECK_CHECKPOINT_VERIFIED=pass
+REHEARSAL_CHECK_INGRESS_STOP=pass
+REHEARSAL_CHECK_SCHEMA_HEAD=pass
+REHEARSAL_CHECK_SETTINGS_CONTRACT=pass
+REHEARSAL_CHECK_WORKER_SESSION_CONFIG=pass
+REHEARSAL_CHECK_CANDIDATE_MIGRATION=pass
+REHEARSAL_CHECK_LIVE_WORK_GUARD_BLOCK=pass
+REHEARSAL_CHECK_COLD_MAINTENANCE=pass
+REHEARSAL_CHECK_MAINTENANCE_PERSISTED=pass
+REHEARSAL_CHECK_MAINTENANCE_BACKEND_HEALTH=pass
+REHEARSAL_CHECK_MAINTENANCE_CELERY_START=pass
+REHEARSAL_CHECK_MAINTENANCE_WORKER_HEARTBEAT=pass
+REHEARSAL_CHECK_MAINTENANCE_LOCAL_DOCTOR=pass
+REHEARSAL_CHECK_MAINTENANCE_LOCAL_DOCTOR_STRICT=pass
+REHEARSAL_CHECK_MAINTENANCE_PRIVATE_CLEAR=pass
+REHEARSAL_CHECK_MAINTENANCE_PUBLIC_CLOSED=pass
+REHEARSAL_CHECK_MAINTENANCE_PUBLIC_VERIFIED=pass
+REHEARSAL_CHECK_MAINTENANCE_FRONTEND_READY=pass
+REHEARSAL_CHECK_FORWARD_FIXTURE_WRITE=pass
+REHEARSAL_CHECK_PRE_UPGRADE=pass
+REHEARSAL_SETTINGS_PREVIOUS=pass
+REHEARSAL_SETTINGS_CANDIDATE=pass
+REHEARSAL_SETTINGS_MISSING_SESSION=pass
+REHEARSAL_OLDER_SCHEMA_CHECK=skipped
+REHEARSAL_PREPARE_SECONDS=12.500
+REHEARSAL_FORWARD_SECONDS=34.250
+REHEARSAL_OUTAGE_SECONDS=21.750
+EOF
+python3 "$REPO_ROOT/scripts/ci/fixtures/summary_to_json.py" \
+    "$SCHEMA_FORWARDED/summary.env" "$SCHEMA_FORWARDED/summary.json"
+REHEARSAL_PROJECT="$PROJECT" \
+    REHEARSAL_WORK_DIR="$SCHEMA_FORWARDED" \
+    REHEARSAL_VERIFY_FILES_ONLY=true \
+    "$REHEARSAL" verify > "$TMP_ROOT/verify-schema-forwarded.log"
+pass "schema-changing controller forwarded evidence verifies"
+
+cp -R "$SCHEMA_FORWARDED" "$TMP_ROOT/schema-wrong-phase"
+sed -i 's/^REHEARSAL_UPGRADE_PHASE=.*/REHEARSAL_UPGRADE_PHASE=migrate/' \
+    "$TMP_ROOT/schema-wrong-phase/summary.env"
+sed -i "s|^REHEARSAL_WORK_DIR=.*|REHEARSAL_WORK_DIR=${TMP_ROOT}/schema-wrong-phase|" \
+    "$TMP_ROOT/schema-wrong-phase/summary.env"
+sed -i "s|^REHEARSAL_UPGRADE_RECORD_DIR=.*|REHEARSAL_UPGRADE_RECORD_DIR=${TMP_ROOT}/schema-wrong-phase/upgrade-record|" \
+    "$TMP_ROOT/schema-wrong-phase/summary.env"
+python3 "$REPO_ROOT/scripts/ci/fixtures/summary_to_json.py" \
+    "$TMP_ROOT/schema-wrong-phase/summary.env" "$TMP_ROOT/schema-wrong-phase/summary.json"
+run_expect_failure "incomplete upgrade controller phase" \
+    env REHEARSAL_PROJECT="$PROJECT" \
+    REHEARSAL_WORK_DIR="$TMP_ROOT/schema-wrong-phase" \
+    REHEARSAL_VERIFY_FILES_ONLY=true \
+    "$REHEARSAL" verify
+assert_contains "$TMP_ROOT/expected-failure.log" \
+    "upgrade controller phase" \
+    "incomplete controller phase reported"
+
+# Checkpoint-restore fallback evidence for differing heads verifies; the
+# fallback schema is the checkpoint (previous) head and writes made after
+# the checkpoint are recorded as discarded.
+cp -R "$SCHEMA_FORWARDED" "$TMP_ROOT/schema-fallback"
+sed -i 's/^REHEARSAL_STATUS=forwarded/REHEARSAL_STATUS=fallback/' \
+    "$TMP_ROOT/schema-fallback/summary.env"
+sed -i "s|^REHEARSAL_WORK_DIR=.*|REHEARSAL_WORK_DIR=${TMP_ROOT}/schema-fallback|" \
+    "$TMP_ROOT/schema-fallback/summary.env"
+sed -i "s|^REHEARSAL_UPGRADE_RECORD_DIR=.*|REHEARSAL_UPGRADE_RECORD_DIR=${TMP_ROOT}/schema-fallback/upgrade-record|" \
+    "$TMP_ROOT/schema-fallback/summary.env"
+cat >> "$TMP_ROOT/schema-fallback/summary.env" << 'EOF'
+REHEARSAL_FALLBACK_FIXTURE_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+REHEARSAL_DOCTOR_FALLBACK_MODE=nukelabctl
+REHEARSAL_FALLBACK_MODE=checkpoint-restore
+REHEARSAL_FALLBACK_LOST_WRITES=post-checkpoint-db-writes-discarded
+REHEARSAL_FALLBACK_SCHEMA_REVISION_OBSERVED=d42cf30ea917
+REHEARSAL_FALLBACK_FIXTURE_COUNTS=users=2
+REHEARSAL_CHECK_FALLBACK=pass
+REHEARSAL_CHECK_FALLBACK_WORKER_HEARTBEAT=pass
+REHEARSAL_CHECK_FALLBACK_FIXTURE_WRITE=pass
+REHEARSAL_CHECK_FALLBACK_FIXTURE_ROW=pass
+REHEARSAL_CHECK_FALLBACK_SCHEMA_HEAD=pass
+REHEARSAL_CHECK_CHECKPOINT_RESTORE=pass
+REHEARSAL_CHECK_FALLBACK_FIXTURE_COUNTS=pass
+REHEARSAL_FALLBACK_SECONDS=20.000
+EOF
+python3 "$REPO_ROOT/scripts/ci/fixtures/summary_to_json.py" \
+    "$TMP_ROOT/schema-fallback/summary.env" "$TMP_ROOT/schema-fallback/summary.json"
+REHEARSAL_PROJECT="$PROJECT" \
+    REHEARSAL_WORK_DIR="$TMP_ROOT/schema-fallback" \
+    REHEARSAL_VERIFY_FILES_ONLY=true \
+    "$REHEARSAL" verify > "$TMP_ROOT/verify-schema-fallback.log"
+pass "checkpoint-restore fallback evidence verifies"
+
+cp -R "$TMP_ROOT/schema-fallback" "$TMP_ROOT/schema-image-only"
+sed -i 's/^REHEARSAL_FALLBACK_MODE=.*/REHEARSAL_FALLBACK_MODE=image-only/' \
+    "$TMP_ROOT/schema-image-only/summary.env"
+sed -i "s|^REHEARSAL_WORK_DIR=.*|REHEARSAL_WORK_DIR=${TMP_ROOT}/schema-image-only|" \
+    "$TMP_ROOT/schema-image-only/summary.env"
+sed -i "s|^REHEARSAL_UPGRADE_RECORD_DIR=.*|REHEARSAL_UPGRADE_RECORD_DIR=${TMP_ROOT}/schema-image-only/upgrade-record|" \
+    "$TMP_ROOT/schema-image-only/summary.env"
+python3 "$REPO_ROOT/scripts/ci/fixtures/summary_to_json.py" \
+    "$TMP_ROOT/schema-image-only/summary.env" "$TMP_ROOT/schema-image-only/summary.json"
+run_expect_failure "image-only fallback with differing heads" \
+    env REHEARSAL_PROJECT="$PROJECT" \
+    REHEARSAL_WORK_DIR="$TMP_ROOT/schema-image-only" \
+    REHEARSAL_VERIFY_FILES_ONLY=true \
+    "$REHEARSAL" verify
+assert_contains "$TMP_ROOT/expected-failure.log" \
+    "image-only fallback recorded for differing heads" \
+    "differing-head image-only fallback reported"
+
 # ── Sourced harness contracts ──────────────────────────────────────────────
 
 # The script exposes its helpers when sourced and does not dispatch phases.
@@ -332,6 +483,9 @@ cat > "$FAKE_REPO/nukelabctl" << 'EOF'
 printf 'COMPOSE=%s\n' "${COMPOSE:-}" >> "${FAKE_CTL_LOG:?}"
 printf 'COMPOSE_OVERLAYS=%s\n' "${COMPOSE_OVERLAYS:-}" >> "${FAKE_CTL_LOG:?}"
 printf 'DOCTOR_API_PROBE=%s\n' "${DOCTOR_API_PROBE:-}" >> "${FAKE_CTL_LOG:?}"
+printf 'NUKELAB_UPGRADE_RECORD_DIR=%s\n' "${NUKELAB_UPGRADE_RECORD_DIR:-}" >> "${FAKE_CTL_LOG:?}"
+printf 'NUKELAB_UPGRADE_SKIP_STAGE_UPDATE=%s\n' "${NUKELAB_UPGRADE_SKIP_STAGE_UPDATE:-}" >> "${FAKE_CTL_LOG:?}"
+printf 'NUKELAB_CONTAINER_PREFIX=%s\n' "${NUKELAB_CONTAINER_PREFIX:-}" >> "${FAKE_CTL_LOG:?}"
 printf 'ARGS=%s\n' "$*" >> "${FAKE_CTL_LOG:?}"
 EOF
 chmod +x "$FAKE_REPO/nukelabctl"
@@ -355,6 +509,8 @@ chmod +x "$FAKE_REPO/nukelabctl"
     IMAGES_OVERLAY="$TMP_ROOT/images.yml"
     PGBOUNCER_ENABLED=false
     COMPAT_ACTIVE=false
+    UPGRADE_RECORD_DIR="$TMP_ROOT/work/upgrade-record"
+    REHEARSAL_UPGRADE_SKIP_STAGE_UPDATE=true
     _run_ctl version
     _run_ctl_bounded_local 10 doctor --post-upgrade
 ) || fail "shipped nukelabctl probe failed"
@@ -362,6 +518,9 @@ assert_contains "$FAKE_CTL_LOG" "COMPOSE=${FAKE_COMPOSE}" "shipped path receives
 assert_contains "$FAKE_CTL_LOG" "COMPOSE_OVERLAYS=${TMP_ROOT}/base.yml ${TMP_ROOT}/images.yml" "shipped path receives the same overlays"
 assert_contains "$FAKE_CTL_LOG" "ARGS=version" "shipped path invoked"
 assert_contains "$FAKE_CTL_LOG" "DOCTOR_API_PROBE=local" "local doctor probe mode"
+assert_contains "$FAKE_CTL_LOG" "NUKELAB_UPGRADE_RECORD_DIR=${TMP_ROOT}/work/upgrade-record" "shipped path receives the upgrade record dir"
+assert_contains "$FAKE_CTL_LOG" "NUKELAB_UPGRADE_SKIP_STAGE_UPDATE=true" "shipped path receives the stage-skip seam"
+assert_contains "$FAKE_CTL_LOG" "NUKELAB_CONTAINER_PREFIX=nukelab-rehearsal-contract" "shipped path receives the container prefix"
 
 STRICT_SUMMARY="$TMP_ROOT/strict-migrate.env"
 : > "$STRICT_SUMMARY"
@@ -467,6 +626,176 @@ if _preflight_log_shows_busy "$TMP_ROOT/unavailable.log"; then
     fail "unavailable preflight was misclassified as the busy fixture"
 fi
 pass "busy-fixture preflight marker detection"
+
+# ── Shipped upgrade controller integration ─────────────────────────────────
+
+[ "$(_rehearsal_fallback_mode d42cf30ea917 d42cf30ea917)" = "image-only" ] \
+    || fail "equal heads must select the image-only fallback"
+[ "$(_rehearsal_fallback_mode d42cf30ea917 b8c4a2f19d03)" = "checkpoint-restore" ] \
+    || fail "differing heads must select the checkpoint-restore fallback"
+pass "fallback mode selection by head comparison"
+
+(
+    SUMMARY_ENV="$TMP_ROOT/live-revision.env"
+    : > "$SUMMARY_ENV"
+    _summary_set REHEARSAL_PREVIOUS_HEAD d42cf30ea917
+    _summary_set REHEARSAL_FALLBACK_MODE checkpoint-restore
+    CURRENT_PHASE=fallback
+    REHEARSAL_PREVIOUS_HEAD=d42cf30ea917
+    REHEARSAL_EXPECTED_HEAD=b8c4a2f19d03
+    FALLBACK_MODE=checkpoint-restore
+    [ "$(_expected_live_revision)" = "d42cf30ea917" ] \
+        || {
+            echo "restore fallback live revision mismatch" >&2
+            exit 1
+        }
+    CURRENT_PHASE=forward
+    [ "$(_expected_live_revision)" = "b8c4a2f19d03" ] \
+        || {
+            echo "forward live revision mismatch" >&2
+            exit 1
+        }
+    CURRENT_PHASE=fallback
+    _summary_set REHEARSAL_FALLBACK_MODE image-only
+    FALLBACK_MODE=image-only
+    [ "$(_expected_live_revision)" = "b8c4a2f19d03" ] \
+        || {
+            echo "image-only fallback live revision mismatch" >&2
+            exit 1
+        }
+) || fail "live revision selection failed"
+pass "live revision selection for forward and fallback modes"
+
+UPGRADE_CTL_LOG="$TMP_ROOT/upgrade-controller-args.log"
+UPGRADE_CTL_SUMMARY="$TMP_ROOT/upgrade-controller.env"
+: > "$UPGRADE_CTL_LOG"
+: > "$UPGRADE_CTL_SUMMARY"
+(
+    SUMMARY_ENV="$UPGRADE_CTL_SUMMARY"
+    PROJECT="nukelab-rehearsal-contract"
+    UPGRADE_RECORD_DIR="$TMP_ROOT/work/upgrade-record"
+    REHEARSAL_CANDIDATE_VERSION=2.5.0
+    REHEARSAL_PREVIOUS_VERSION=2.4.1
+    REHEARSAL_EXPECTED_HEAD=b8c4a2f19d03
+    REHEARSAL_UPGRADE_TIMEOUT_SECONDS=123
+    REHEARSAL_UPGRADE_SKIP_STAGE_UPDATE=false
+    _ctl_enabled() { return 0; }
+    _ctl_upgrade_supported() { return 0; }
+    _run_ctl_bounded() {
+        {
+            printf '%s\n' "$*"
+            printf 'skip=%s\n' "$REHEARSAL_UPGRADE_SKIP_STAGE_UPDATE"
+            printf 'seconds=%s\n' "$1"
+        } >> "$UPGRADE_CTL_LOG"
+    }
+    _run_upgrade_controller
+    [ "$REHEARSAL_UPGRADE_SKIP_STAGE_UPDATE" = "false" ] \
+        || {
+            echo "stage-skip seam was not restored" >&2
+            exit 1
+        }
+) || fail "shipped upgrade controller invocation failed with stubs"
+assert_contains "$UPGRADE_CTL_LOG" \
+    "upgrade --foreground --record-dir ${TMP_ROOT}/work/upgrade-record --target-version 2.5.0 --previous-version 2.4.1 --target-image-tag rehearsal-nukelab-rehearsal-contract-candidate --expected-revision b8c4a2f19d03" \
+    "controller invocation shape"
+assert_contains "$UPGRADE_CTL_LOG" "skip=true" "controller stage-skip seam passed"
+assert_contains "$UPGRADE_CTL_LOG" "seconds=123" "controller timeout passed"
+assert_contains "$UPGRADE_CTL_SUMMARY" "REHEARSAL_UPGRADE_CONTROLLER_MODE=nukelabctl-upgrade" "controller mode recorded"
+
+UPGRADE_UNAVAILABLE_LOG="$TMP_ROOT/upgrade-unavailable.log"
+: > "$UPGRADE_UNAVAILABLE_LOG"
+if (
+    SUMMARY_ENV="$TMP_ROOT/upgrade-unavailable.env"
+    : > "$SUMMARY_ENV"
+    PROJECT="nukelab-rehearsal-contract"
+    UPGRADE_RECORD_DIR="$TMP_ROOT/work/upgrade-record"
+    REHEARSAL_CANDIDATE_VERSION=2.5.0
+    REHEARSAL_PREVIOUS_VERSION=2.4.1
+    REHEARSAL_EXPECTED_HEAD=b8c4a2f19d03
+    REHEARSAL_UPGRADE_TIMEOUT_SECONDS=123
+    _ctl_enabled() { return 1; }
+    _ctl_upgrade_supported() { return 0; }
+    _run_ctl_bounded() { printf 'called\n' >> "$UPGRADE_UNAVAILABLE_LOG"; }
+    _run_upgrade_controller
+); then
+    fail "strict controller invocation succeeded without the shipped path"
+fi
+[ ! -s "$UPGRADE_UNAVAILABLE_LOG" ] || fail "unavailable controller was invoked"
+assert_contains "$TMP_ROOT/upgrade-unavailable.env" \
+    "REHEARSAL_UPGRADE_CONTROLLER_MODE=nukelabctl-upgrade-unavailable" \
+    "unavailable controller recorded without fallback"
+
+if (
+    REHEARSAL_STRICT=true
+    REHEARSAL_CTL_MODE=auto
+    SUMMARY_ENV="$TMP_ROOT/no-upgrade.env"
+    : > "$SUMMARY_ENV"
+    _ctl_isolation_supported() { return 0; }
+    _ctl_allow_maintenance_supported() { return 0; }
+    _ctl_local_probe_supported() { return 0; }
+    _ctl_upgrade_supported() { return 1; }
+    _require_strict_shipped_path
+); then
+    fail "strict mode accepted a missing shipped upgrade controller"
+fi
+pass "strict mode requires the shipped upgrade controller"
+
+CHECKPOINT_RESOLVE_WORK="$TMP_ROOT/checkpoint-resolve-work"
+mkdir -p "$CHECKPOINT_RESOLVE_WORK/upgrade-record"
+printf 'resolve-me\n' > "$CHECKPOINT_RESOLVE_WORK/upgrade-record/checkpoint-d42cf30ea917-test.dump"
+CHECKPOINT_RESOLVE_HASH="$(sha256sum "$CHECKPOINT_RESOLVE_WORK/upgrade-record/checkpoint-d42cf30ea917-test.dump" | awk '{ print $1 }')"
+(
+    WORK_DIR="$CHECKPOINT_RESOLVE_WORK"
+    SUMMARY_ENV="$TMP_ROOT/checkpoint-resolve.env"
+    : > "$SUMMARY_ENV"
+    _summary_set REHEARSAL_CHECKPOINT_FILE "upgrade-record/checkpoint-d42cf30ea917-test.dump"
+    _summary_set REHEARSAL_CHECKPOINT_SHA256 "$CHECKPOINT_RESOLVE_HASH"
+    _summary_set REHEARSAL_UPGRADE_PRE_REVISION d42cf30ea917
+    REHEARSAL_PREVIOUS_HEAD=d42cf30ea917
+    _resolve_fallback_checkpoint || {
+        echo "checkpoint resolution failed" >&2
+        exit 1
+    }
+    [ "$FALLBACK_CHECKPOINT_PATH" = "$CHECKPOINT_RESOLVE_WORK/upgrade-record/checkpoint-d42cf30ea917-test.dump" ] \
+        || {
+            echo "checkpoint path mismatch: $FALLBACK_CHECKPOINT_PATH" >&2
+            exit 1
+        }
+    [ "$FALLBACK_CHECKPOINT_STAMP" = "d42cf30ea917" ] \
+        || {
+            echo "checkpoint stamp mismatch: $FALLBACK_CHECKPOINT_STAMP" >&2
+            exit 1
+        }
+) || fail "fallback checkpoint resolution failed"
+pass "fallback checkpoint resolution"
+
+printf 'tampered\n' >> "$CHECKPOINT_RESOLVE_WORK/upgrade-record/checkpoint-d42cf30ea917-test.dump"
+if (
+    WORK_DIR="$CHECKPOINT_RESOLVE_WORK"
+    SUMMARY_ENV="$TMP_ROOT/checkpoint-resolve.env"
+    REHEARSAL_PREVIOUS_HEAD=d42cf30ea917
+    _resolve_fallback_checkpoint
+); then
+    fail "tampered fallback checkpoint unexpectedly resolved"
+fi
+pass "tampered fallback checkpoint refused"
+
+FORCED_CONTROLLER_SUMMARY="$TMP_ROOT/forced-controller.env"
+: > "$FORCED_CONTROLLER_SUMMARY"
+if (
+    REHEARSAL_STRICT=true
+    REHEARSAL_FORCE_DB_MIGRATE_FAILURE=true
+    SUMMARY_ENV="$FORCED_CONTROLLER_SUMMARY"
+    EVIDENCE_DIR="$TMP_ROOT/forced-controller-evidence"
+    mkdir -p "$EVIDENCE_DIR"
+    _ctl_enabled() { return 0; }
+    _ctl_upgrade_supported() { return 0; }
+    _forward_via_upgrade_controller
+); then
+    fail "forced db-migrate failure unexpectedly succeeded on the controller path"
+fi
+assert_contains "$FORCED_CONTROLLER_SUMMARY" "REHEARSAL_DB_MIGRATE_MODE=forced-failure" "forced controller migration failure recorded"
+pass "strict controller path refuses the hand-stepped fallback"
 
 COLD_SUMMARY="$TMP_ROOT/cold-maintenance.env"
 COLD_COMPOSE_LOG="$TMP_ROOT/cold-compose.log"
