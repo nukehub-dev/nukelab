@@ -333,12 +333,12 @@ REHEARSAL_UPGRADE_CONTROLLER_MODE=nukelabctl-upgrade
 REHEARSAL_UPGRADE_RECORD_DIR=${SCHEMA_FORWARDED}/upgrade-record
 REHEARSAL_UPGRADE_PHASE=complete
 REHEARSAL_UPGRADE_PRE_REVISION=d42cf30ea917
-REHEARSAL_UPGRADE_POST_MIGRATE_REVISION=b45d8e2f7a91
+REHEARSAL_UPGRADE_POST_MIGRATE_REVISION=7c9e2a4b6d81
 REHEARSAL_FIXTURE_WRITE_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 REHEARSAL_FORWARD_FIXTURE_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 REHEARSAL_MODE=schema-upgrade
 REHEARSAL_INITIAL_REVISION_OBSERVED=d42cf30ea917
-REHEARSAL_FORWARD_REVISION_OBSERVED=b45d8e2f7a91
+REHEARSAL_FORWARD_REVISION_OBSERVED=7c9e2a4b6d81
 REHEARSAL_CHECKPOINT_FILE=upgrade-record/checkpoint-d42cf30ea917-test.dump
 REHEARSAL_CHECKPOINT_SHA256=${SCHEMA_CHECKPOINT_HASH}
 REHEARSAL_CHECK_PREPARE=pass
@@ -735,7 +735,7 @@ pass "fallback mode selection by head comparison"
             exit 1
         }
     CURRENT_PHASE=forward
-    [ "$(_expected_live_revision)" = "b45d8e2f7a91" ] \
+    [ "$(_expected_live_revision)" = "7c9e2a4b6d81" ] \
         || {
             echo "forward live revision mismatch" >&2
             exit 1
@@ -743,7 +743,7 @@ pass "fallback mode selection by head comparison"
     CURRENT_PHASE=fallback
     _summary_set REHEARSAL_FALLBACK_MODE image-only
     FALLBACK_MODE=image-only
-    [ "$(_expected_live_revision)" = "b45d8e2f7a91" ] \
+    [ "$(_expected_live_revision)" = "7c9e2a4b6d81" ] \
         || {
             echo "image-only fallback live revision mismatch" >&2
             exit 1
@@ -781,7 +781,7 @@ UPGRADE_CTL_SUMMARY="$TMP_ROOT/upgrade-controller.env"
         }
 ) || fail "shipped upgrade controller invocation failed with stubs"
 assert_contains "$UPGRADE_CTL_LOG" \
-    "upgrade --foreground --record-dir ${TMP_ROOT}/work/upgrade-record --target-version 2.5.0 --previous-version 2.4.1 --target-image-tag rehearsal-nukelab-rehearsal-contract-candidate --expected-revision b45d8e2f7a91" \
+    "upgrade --foreground --record-dir ${TMP_ROOT}/work/upgrade-record --target-version 2.5.0 --previous-version 2.4.1 --target-image-tag rehearsal-nukelab-rehearsal-contract-candidate --expected-revision 7c9e2a4b6d81" \
     "controller invocation shape"
 assert_contains "$UPGRADE_CTL_LOG" "skip=true" "controller stage-skip seam passed"
 assert_contains "$UPGRADE_CTL_LOG" "seconds=123" "controller timeout passed"
