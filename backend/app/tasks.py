@@ -272,6 +272,41 @@ def send_account_email(self, to_email: str, kind: str, link: str):
 
 
 @celery_app.task(bind=True)
+def send_welcome_email(self, to_email: str, username: str, credits: int):
+    """Send the welcome email for a newly provisioned account.
+
+    Enqueued best-effort after OAuth auto-provisioning or admin user
+    creation commits; failures are reported in the return value, never
+    raised into the originating request.
+    """
+
+    async def _send():
+        from app.services.email_service import EmailService
+
+        service = EmailService()
+        if not service.enabled:
+            return "SMTP not configured"
+        html_body = service.render_template("welcome", {"username": username, "credits": credits})
+        result = await service.send_email(
+            to_email=to_email,
+            subject="[NukeLab] Welcome to NukeLab",
+            html_body=html_body,
+            text_body=(
+                f"Hello {username},\n\nYour NukeLab account has been created successfully. "
+                f"You have {credits} NUKE credits to get started.\n"
+                "Get started by creating your first server!"
+            ),
+        )
+        return "sent" if result.get("success") else f"failed: {result.get('error')}"
+
+    try:
+        return _run_async(_send())
+    except Exception as e:
+        logger.exception("Error sending welcome email: %s", e)
+        return f"Error: {e}"
+
+
+@celery_app.task(bind=True)
 def evaluate_maintenance_windows(self):
     """Evaluate scheduled maintenance windows: send notifications, enable/disable maintenance mode."""
 

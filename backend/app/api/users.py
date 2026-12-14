@@ -20,6 +20,7 @@ from app.core.security import get_user_permissions
 from app.db.session import get_db
 from app.dependencies import PermissionChecker, require_permissions
 from app.models.user import User
+from app.services.email_service import enqueue_welcome_email
 from app.services.user_service import UserService
 
 router = APIRouter()
@@ -99,8 +100,13 @@ class AdminPasswordResetRequest(BaseModel):
     reason: str = Field(..., min_length=8, max_length=500)
 
 
-def serialize_user(user: User) -> dict:
-    """Serialize user to dict"""
+def serialize_user(user: User, merged_preferences: dict | None = None) -> dict:
+    """Serialize user to dict.
+
+    ``merged_preferences`` lets self-profile endpoints pass defaults merged
+    over the stored preferences (resolved starter IDs + normalised
+    onboarding state); admin/list serialisation keeps the raw stored dict.
+    """
     return {
         "id": str(user.id),
         "username": user.username,
@@ -113,7 +119,9 @@ def serialize_user(user: User) -> dict:
         "permissions": get_user_permissions(user),
         "nuke_balance": user.nuke_balance,
         "profile": user.profile or {},
-        "preferences": user.preferences or {},
+        "preferences": merged_preferences
+        if merged_preferences is not None
+        else (user.preferences or {}),
         "profile_visibility": user.profile_visibility or "private",
         "oauth_provider": user.oauth_provider,
         "is_active": user.is_active,
@@ -190,9 +198,12 @@ async def discover_users(
 @router.get("/me/profile", response_model=UserResponse)
 async def get_my_profile(
     current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """Get current user's profile"""
-    return serialize_user(current_user)
+    from app.services.onboarding_service import merge_user_preferences
+
+    return serialize_user(current_user, await merge_user_preferences(db, current_user))
 
 
 @router.put("/me/profile", response_model=UserResponse)
@@ -221,7 +232,9 @@ async def update_my_profile(
         update_data["profile_visibility"] = request.profile_visibility
 
     user = await service.update_user(str(current_user.id), update_data)
-    return serialize_user(user)
+    from app.services.onboarding_service import merge_user_preferences
+
+    return serialize_user(user, await merge_user_preferences(db, user))
 
 
 @router.post("/me/avatar", response_model=UserResponse)
@@ -468,6 +481,10 @@ async def create_user(
         daily_allowance=request.daily_allowance,
         created_by=current_user,
     )
+
+    # Best-effort welcome email after the create commit (service.create_user
+    # commits); delivery failure must never block account creation.
+    enqueue_welcome_email(user.email, user.username, int(user.nuke_balance or 0))
 
     return serialize_user(user)
 

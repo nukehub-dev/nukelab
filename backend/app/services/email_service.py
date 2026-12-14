@@ -5,9 +5,30 @@
 Email notification service with SMTP and templates.
 """
 
+import logging
 from typing import Any
 
 from app.config import settings
+
+logger = logging.getLogger(__name__)
+
+
+def enqueue_welcome_email(to_email: str, username: str, credits: int) -> bool:
+    """Hand a welcome email to the celery worker; never raise.
+
+    Mirrors ``enqueue_account_email``: the account row is already committed
+    by the caller, SMTP settings are shared with the celery-worker
+    container, and any broker failure is logged so account creation is
+    never blocked by welcome delivery.
+    """
+    try:
+        from app.tasks import send_welcome_email
+
+        send_welcome_email.delay(to_email=to_email, username=username, credits=int(credits or 0))
+        return True
+    except Exception:
+        logger.exception("Failed to enqueue welcome email for %s", username)
+        return False
 
 
 class EmailService:

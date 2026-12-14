@@ -1055,7 +1055,11 @@ async def monitoring_auth_redirect(
 @router.get("/me")
 async def get_me(
     current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
+    from app.services.onboarding_service import merge_user_preferences
+
+    merged_preferences = await merge_user_preferences(db, current_user)
     return {
         "id": str(current_user.id),
         "username": current_user.username,
@@ -1065,7 +1069,7 @@ async def get_me(
         "permissions": get_user_permissions(current_user),
         "nuke_balance": current_user.nuke_balance,
         "profile": current_user.profile or {},
-        "preferences": current_user.preferences or {},
+        "preferences": merged_preferences,
         "oauth_provider": current_user.oauth_provider,
         "is_active": current_user.is_active,
         "is_verified": current_user.is_verified,
@@ -1373,6 +1377,8 @@ async def oauth_callback(
                         return response
                     return RedirectResponse(url=f"{frontend_base}/login?error={error_msg}")
 
+        newly_provisioned = False
+
         if user:
             # Update existing user with OAuth info
             user.oauth_provider = provider
@@ -1413,6 +1419,7 @@ async def oauth_callback(
                 profile=user_data.get("extra_profile") or {},
             )
             db.add(user)
+            newly_provisioned = True
 
         # Check if this is a sync request
         is_sync = request.cookies.get("oauth_sync") == "1"
@@ -1421,6 +1428,10 @@ async def oauth_callback(
             # Sync mode: update profile without creating new session
             await db.commit()
             await db.refresh(user)
+            if newly_provisioned:
+                from app.services.email_service import enqueue_welcome_email
+
+                enqueue_welcome_email(user.email, user.username, int(user.nuke_balance or 0))
             redirect_url = f"{frontend_base}/settings/profile?sync=success"
             response = RedirectResponse(url=redirect_url)
             response.delete_cookie("oauth_state")
@@ -1463,6 +1474,11 @@ async def oauth_callback(
         )
 
         await db.commit()
+
+        if newly_provisioned:
+            from app.services.email_service import enqueue_welcome_email
+
+            enqueue_welcome_email(user.email, user.username, int(user.nuke_balance or 0))
 
         # Create JWT token
         access_token_jwt = create_access_token(data={"sub": user.username, "role": user.role})

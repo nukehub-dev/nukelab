@@ -41,6 +41,8 @@ class EnvironmentTemplate(Base):
     # Status
     is_active = Column(Boolean, default=True)
     is_public = Column(Boolean, default=True)
+    # Recommended first-run starting environment (see onboarding_service).
+    is_starter = Column(Boolean, default=False, nullable=False)
 
     # Ownership
     created_by = Column(
@@ -73,6 +75,7 @@ class EnvironmentTemplate(Base):
             "category": self.category,
             "is_active": self.is_active,
             "is_public": self.is_public,
+            "is_starter": bool(self.is_starter),
             "created_by": str(self.created_by) if self.created_by else None,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,

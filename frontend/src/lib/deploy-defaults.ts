@@ -5,9 +5,12 @@ import type { Environment, Plan } from '../types/api'
 import { formatBytes, formatPlanResource } from './utils'
 
 /**
- * Catalog entries may carry an explicit recommendation marker. The current
- * API does not expose one yet, so guidance falls back to the only eligible
- * entry when the catalog is unambiguous.
+ * Catalog entries carry an explicit ``is_starter`` recommendation marker
+ * from the API. Saved preference values normally arrive as API-resolved
+ * catalog IDs (the backend validates and normalises them); they are still
+ * honoured only while eligible here, so a stale saved ID/slug is reported
+ * instead of submitted. Without a saved value, a single marked starter
+ * wins, then the only eligible entry when the catalog is unambiguous.
  */
 export interface DeployCatalogPlan extends Plan {
   is_starter?: boolean
@@ -121,9 +124,10 @@ function chooseDefault<T extends { id: string; slug: string; is_starter?: boolea
 
 /**
  * Resolve preselectable catalog records without guessing identifiers. Saved
- * values may be either IDs or slugs; they are honored only while the matching
- * record is still eligible. Otherwise the catalog's single/marked starter is
- * used, or the caller is told it must ask for an explicit choice.
+ * values (API-resolved IDs, or legacy slugs) are honoured only while the
+ * matching record is still eligible; stale saved values are flagged.
+ * Otherwise the catalog's single marked starter is used, or the caller is
+ * told it must ask for an explicit choice.
  */
 export function resolveDeployDefaults({
   plans,

@@ -68,6 +68,7 @@ async def seed_plans(db: AsyncSession):
             "visible_to_roles": ["user"],
             "allow_servers": True,
             "allow_batch_jobs": True,
+            "is_starter": True,
         },
         {
             "name": "Medium",

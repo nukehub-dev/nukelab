@@ -16,6 +16,7 @@ import { Route as AnalyticsRouteImport } from './routes/analytics'
 import { Route as AuditLogsRouteImport } from './routes/audit-logs'
 import { Route as EnvironmentsRouteImport } from './routes/environments'
 import { Route as ForgotPasswordRouteImport } from './routes/forgot-password'
+import { Route as GettingStartedRouteImport } from './routes/getting-started'
 import { Route as ImagesRouteImport } from './routes/images'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as MaintenanceRouteImport } from './routes/maintenance'
@@ -102,6 +103,11 @@ const EnvironmentsRoute = EnvironmentsRouteImport.update({
 const ForgotPasswordRoute = ForgotPasswordRouteImport.update({
   id: '/forgot-password',
   path: '/forgot-password',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const GettingStartedRoute = GettingStartedRouteImport.update({
+  id: '/getting-started',
+  path: '/getting-started',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ImagesRoute = ImagesRouteImport.update({
@@ -373,6 +379,7 @@ export interface FileRoutesByFullPath {
   '/audit-logs': typeof AuditLogsRoute
   '/environments': typeof EnvironmentsRoute
   '/forgot-password': typeof ForgotPasswordRoute
+  '/getting-started': typeof GettingStartedRoute
   '/images': typeof ImagesRoute
   '/login': typeof LoginRoute
   '/maintenance': typeof MaintenanceRoute
@@ -433,6 +440,7 @@ export interface FileRoutesByTo {
   '/audit-logs': typeof AuditLogsRoute
   '/environments': typeof EnvironmentsRoute
   '/forgot-password': typeof ForgotPasswordRoute
+  '/getting-started': typeof GettingStartedRoute
   '/images': typeof ImagesRoute
   '/login': typeof LoginRoute
   '/maintenance': typeof MaintenanceRoute
@@ -491,6 +499,7 @@ export interface FileRoutesById {
   '/audit-logs': typeof AuditLogsRoute
   '/environments': typeof EnvironmentsRoute
   '/forgot-password': typeof ForgotPasswordRoute
+  '/getting-started': typeof GettingStartedRoute
   '/images': typeof ImagesRoute
   '/login': typeof LoginRoute
   '/maintenance': typeof MaintenanceRoute
@@ -554,6 +563,7 @@ export interface FileRouteTypes {
     | '/audit-logs'
     | '/environments'
     | '/forgot-password'
+    | '/getting-started'
     | '/images'
     | '/login'
     | '/maintenance'
@@ -614,6 +624,7 @@ export interface FileRouteTypes {
     | '/audit-logs'
     | '/environments'
     | '/forgot-password'
+    | '/getting-started'
     | '/images'
     | '/login'
     | '/maintenance'
@@ -671,6 +682,7 @@ export interface FileRouteTypes {
     | '/audit-logs'
     | '/environments'
     | '/forgot-password'
+    | '/getting-started'
     | '/images'
     | '/login'
     | '/maintenance'
@@ -733,6 +745,7 @@ export interface RootRouteChildren {
   AuditLogsRoute: typeof AuditLogsRoute
   EnvironmentsRoute: typeof EnvironmentsRoute
   ForgotPasswordRoute: typeof ForgotPasswordRoute
+  GettingStartedRoute: typeof GettingStartedRoute
   ImagesRoute: typeof ImagesRoute
   LoginRoute: typeof LoginRoute
   MaintenanceRoute: typeof MaintenanceRoute
@@ -802,6 +815,13 @@ declare module '@tanstack/react-router' {
       path: '/forgot-password'
       fullPath: '/forgot-password'
       preLoaderRoute: typeof ForgotPasswordRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/getting-started': {
+      id: '/getting-started'
+      path: '/getting-started'
+      fullPath: '/getting-started'
+      preLoaderRoute: typeof GettingStartedRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/images': {
@@ -1304,6 +1324,7 @@ const rootRouteChildren: RootRouteChildren = {
   AuditLogsRoute: AuditLogsRoute,
   EnvironmentsRoute: EnvironmentsRoute,
   ForgotPasswordRoute: ForgotPasswordRoute,
+  GettingStartedRoute: GettingStartedRoute,
   ImagesRoute: ImagesRoute,
   LoginRoute: LoginRoute,
   MaintenanceRoute: MaintenanceRoute,

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 import { createFileRoute, Link } from '@tanstack/react-router'
-import { useMemo } from 'react'
+import { useMemo, useState } from 'react'
 import { motion } from 'framer-motion'
 import {
   LayoutDashboard,
@@ -17,7 +17,6 @@ import {
   FolderOpen,
   CreditCard,
   ArrowRight,
-  Rocket,
   CheckCircle2,
   AlertCircle,
   AlertTriangle,
@@ -28,6 +27,10 @@ import { StatCard } from '../components/data/stat-card'
 
 import { useDashboard } from '../hooks/use-dashboard'
 import { useServers } from '../hooks/use-servers'
+import { useVolumes } from '../hooks/use-volumes'
+import { useOnboarding } from '../hooks/use-onboarding'
+import { hasOpenedServer } from '../lib/onboarding'
+import { GettingStartedCard } from '../components/onboarding/getting-started-card'
 import { usePlans } from '../hooks/use-plans'
 import { isServerPlan } from '../lib/plan-availability'
 import { useEnvironments } from '../hooks/use-environments'
@@ -52,6 +55,8 @@ export const Route = createFileRoute('/')({
 function DashboardPage() {
   const { data: dashboard, isLoading, isError, error } = useDashboard()
   const { data: servers = [], isLoading: serversLoading, isError: serversError } = useServers()
+  const { data: volumes = [] } = useVolumes()
+  const [onboardingReopened, setOnboardingReopened] = useState(false)
   const {
     data: plansData,
     isPending: plansLoading,
@@ -104,7 +109,37 @@ function DashboardPage() {
   const catalogReady = !catalogLoading && !catalogError && hasAvailablePlan && hasPublicEnvironment
 
   const hasNoServers = Boolean(userId) && !serversLoading && !serversError && myServers.length === 0
-  const showFirstRun = hasNoServers && catalogReady
+
+  // Durable onboarding: the card derives from stored checklist state plus
+  // observable signals (resolved starter defaults, volumes, servers) and
+  // stays until complete or dismissed; the launcher below can reopen it.
+  const onboarding = useOnboarding({
+    hasPlan: deployDefaults.plan !== null,
+    hasEnvironment: deployDefaults.environment !== null,
+    hasVolume: volumes.length > 0 || myServers.length > 0,
+    hasServer: myServers.length > 0,
+    hasOpenedServer: hasOpenedServer(myServers),
+  })
+  const showFirstRun =
+    Boolean(userId) &&
+    !serversLoading &&
+    catalogReady &&
+    (onboardingReopened || (!onboarding.isDismissed && !onboarding.isComplete))
+
+  const scrollToGettingStarted = () => {
+    document
+      .getElementById('getting-started')
+      ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
+  const handleGettingStartedPress = () => {
+    if (showFirstRun) {
+      scrollToGettingStarted()
+      return
+    }
+    setOnboardingReopened(true)
+    void onboarding.reopen()
+    window.setTimeout(scrollToGettingStarted, 80)
+  }
   const showCatalogError = hasNoServers && catalogError
   const showSetupIncomplete = hasNoServers && !catalogLoading && !catalogError && !catalogReady
   const missingSetup = [
@@ -179,6 +214,16 @@ function DashboardPage() {
               Retry
             </button>
           </motion.div>
+        )}
+
+        {/* Launcher: reopen the durable getting-started checklist any time */}
+        {userId && (
+          <div className="flex justify-end">
+            <Button variant="outline" size="sm" onClick={handleGettingStartedPress}>
+              <ListChecks className="h-4 w-4" aria-hidden="true" />
+              Getting started
+            </Button>
+          </div>
         )}
 
         {/* Setup incomplete: guide admins to the checklist and tell users why deploy is unavailable */}
@@ -300,80 +345,24 @@ function DashboardPage() {
           </motion.section>
         )}
 
-        {/* First-run onboarding */}
+        {/* Durable first-run onboarding checklist */}
         {showFirstRun && (
-          <motion.section
-            initial={{ opacity: 0, y: 20 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.4, ease: 'easeOut' }}
-            aria-labelledby="first-run-heading"
-            className="bubble relative overflow-hidden p-6 lg:p-8"
-          >
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-0 bg-gradient-to-br from-primary/10 via-transparent to-transparent"
-            />
-            <div className="relative flex flex-col gap-6 lg:flex-row lg:items-start lg:justify-between">
-              <div className="max-w-xl space-y-4">
-                <div className="flex items-center gap-3">
-                  <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-primary/10 text-primary ring-1 ring-primary/20">
-                    <Rocket className="h-5 w-5" />
-                  </div>
-                  <span className="text-xs font-semibold uppercase tracking-widest text-primary">
-                    Get started
-                  </span>
-                </div>
-                <div className="space-y-2">
-                  <h2 id="first-run-heading" className="text-xl font-semibold lg:text-2xl">
-                    Create your first simulation server
-                  </h2>
-                  <p className="text-sm text-muted-foreground">
-                    Review the starting setup below and change anything you need before launching.
-                    Capacity is confirmed when you submit.
-                  </p>
-                </div>
-                <div className="flex flex-wrap items-center gap-3">
-                  <Link
-                    to="/servers"
-                    search={{ deploy: true }}
-                    className={cn(
-                      buttonVariants({ size: 'lg' }),
-                      'group shadow-lg shadow-primary/20'
-                    )}
-                  >
-                    <Rocket className="h-4 w-4" aria-hidden="true" />
-                    Review your first server
-                    <ArrowRight
-                      className="h-4 w-4 transition-transform group-hover:translate-x-0.5"
-                      aria-hidden="true"
-                    />
-                  </Link>
-                  <Link
-                    to="/plans"
-                    className="text-sm font-medium text-muted-foreground transition-colors hover:text-foreground"
-                  >
-                    Browse plans
-                  </Link>
-                </div>
-              </div>
-              <div className="w-full space-y-2 lg:max-w-md">
-                <dl className="grid gap-2 sm:grid-cols-2">
-                  <StarterFact label="Plan">{starterPlanSummary}</StarterFact>
-                  <StarterFact label="Environment">{starterEnvironmentSummary}</StarterFact>
-                  <StarterFact label="Storage">{starterStorageSummary}</StarterFact>
-                  <StarterFact label="Cost">{starterCostSummary}</StarterFact>
-                </dl>
-                {savedDefaultNotice && (
-                  <p role="status" className="text-xs text-amber-400">
-                    {savedDefaultNotice}
-                  </p>
-                )}
-                <p className="text-xs text-muted-foreground">
-                  You can change the preselected plan, environment and storage in the deploy dialog.
-                </p>
-              </div>
-            </div>
-          </motion.section>
+          <GettingStartedCard
+            checklist={onboarding.checklist}
+            deployReady={catalogReady}
+            facts={[
+              { label: 'Plan', value: starterPlanSummary },
+              { label: 'Environment', value: starterEnvironmentSummary },
+              { label: 'Storage', value: starterStorageSummary },
+              { label: 'Cost', value: starterCostSummary },
+            ]}
+            staleNotice={savedDefaultNotice}
+            onDismiss={() => {
+              setOnboardingReopened(false)
+              onboarding.dismiss()
+            }}
+            dismissing={onboarding.saving}
+          />
         )}
 
         {/* Admin: Platform Overview */}
@@ -619,17 +608,6 @@ function DashboardPage() {
           </div>
         </section>
       </div>
-    </div>
-  )
-}
-
-function StarterFact({ label, children }: { label: string; children: string }) {
-  return (
-    <div className="rounded-xl border border-border/50 bg-background/40 p-3">
-      <dt className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-        {label}
-      </dt>
-      <dd className="mt-0.5 text-xs font-medium break-words">{children}</dd>
     </div>
   )
 }
