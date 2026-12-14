@@ -63,10 +63,13 @@ echo "  frontend/package.json -> $_version (lockfile synced)"
 echo "  CHANGELOG.md          -> [$_version] - $_date"
 echo "  backend               -> dynamic (APP_VERSION build arg); no file to bump"
 echo
+# -s signs the tag with the maintainer's configured format (SSH for the
+# v2.4.x tags: tag.gpgsign / gpg.format in git config). This script only
+# prints the command; it never runs it.
 echo "Next steps:"
 echo "  git add VERSION frontend/package.json frontend/package-lock.json CHANGELOG.md"
 echo "  git commit -m \"chore: bump version to $_version\""
-echo "  git tag v$_version"
+echo "  git tag -s v$_version"
 echo "  git push origin main --tags   # CI tags images: $_version, sha-<sha>, latest"
 echo
 echo "After tagged CI/CD and attestation verification finish, review docs/plan/ROADMAP.md."

@@ -227,23 +227,71 @@ jobs:
   signed-commits-check:
     name: Signed Commits Check
     runs-on: ubuntu-latest
+    # Range-scoped and advisory for now. Pull requests check base..head and
+    # pushes check before..after, so legacy unsigned history before that
+    # base is excluded and never needs rewriting; those ranges become the
+    # enforcement base once signing is enforced. continue-on-error is kept
+    # deliberately: most current maintainer commits are still unsigned and
+    # GitHub-created merge commits are unsigned, and branch protection's
+    # "Require signed commits" (PENT-NKL-007) is a maintainer/GitHub-settings
+    # step, not repo code. Remove continue-on-error only after every
+    # maintainer signs and that branch-protection setting is enabled; the
+    # Security Gate note below records this advisory status.
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
-      - name: Check for unsigned commits
-        run: |
-          cp .env.example .env.development
-          ./nukelabctl security --signed-commits --no-bandit --no-pip-audit --no-npm-audit --no-trivy
+      - name: Check for unsigned commits in range
+        id: check
         continue-on-error: true
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_AFTER_SHA: ${{ github.event.after }}
+        run: |
+          set -euo pipefail
+          cp .env.example .env.development
+          base=""
+          head=""
+          case "$EVENT_NAME" in
+            pull_request)
+              base="$PR_BASE_SHA"
+              head="$PR_HEAD_SHA"
+              ;;
+            push)
+              base="$PUSH_BEFORE_SHA"
+              head="$PUSH_AFTER_SHA"
+              ;;
+            *)
+              echo "::notice::No bounded range for ${EVENT_NAME} events; running the full-history advisory check."
+              ./nukelabctl security --signed-commits --no-bandit --no-pip-audit --no-npm-audit --no-trivy
+              exit 0
+              ;;
+          esac
+          # First push to a branch: GitHub reports an empty or all-zero
+          # before SHA. Also skip gracefully when an endpoint is missing or
+          # does not resolve after checkout instead of passing an invalid
+          # range to the checker.
+          if [ -z "$base" ] || [ -z "$head" ] \
+            || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+            echo "::notice::No usable bounded range (${base}..${head}) for this ${EVENT_NAME} event; skipping the range check."
+            exit 0
+          fi
+          if ! git rev-parse --verify --quiet "${base}^{commit}" > /dev/null \
+            || ! git rev-parse --verify --quiet "${head}^{commit}" > /dev/null; then
+            echo "::warning::Range endpoints ${base}..${head} do not resolve to commits after checkout; skipping the range check."
+            exit 0
+          fi
+          ./nukelabctl security --signed-commits-range="${base}..${head}" --no-bandit --no-pip-audit --no-npm-audit --no-trivy
 
       - name: Remediation notice
-        if: failure()
+        if: steps.check.outcome == 'failure'
         run: |
-          echo "::warning::Branch contains unsigned commits. Enable branch protection"
-          echo "::warning::requiring signed commits and configure team GPG/SSH signing."
+          echo "::warning::Commits in the checked range are unsigned. Enable signing (GPG or SSH; see docs/security/PENETRATION-TEST-REMEDIATION.md) and re-sign before enforcement is enabled."
 
   base-image-pinning:
     name: Base Image Pinning
@@ -469,6 +517,10 @@ jobs:
           print(
               "Note: Base Image Pinning is enforcing. The scan steps in "
               "Dependency/SAST, Container Image Scan, and Signed Commits "
-              "Check remain advisory while continue-on-error is set."
+              "Check remain advisory while continue-on-error is set. "
+              "Signed Commits Check is range-scoped (PR base..head, push "
+              "before..after) so legacy unsigned history is excluded; "
+              "dropping its continue-on-error is deferred until PENT-NKL-007 "
+              "signing adoption and branch protection are in place."
           )
           PY
