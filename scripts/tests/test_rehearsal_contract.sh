@@ -131,7 +131,7 @@ assert_contains "$WORK/rehearsal.env" "NUKELAB_IMAGE_TAG=rehearsal-${PROJECT}-pr
 assert_not_contains "$WORK/rehearsal.env" "DATABASE_HOST=db" "no production database host"
 assert_contains "$WORK/summary.env" "REHEARSAL_STATUS=prepared" "prepared status"
 assert_contains "$WORK/summary.env" "REHEARSAL_PREVIOUS_HEAD=d42cf30ea917" "previous head default"
-assert_contains "$WORK/summary.env" "REHEARSAL_EXPECTED_HEAD=b45d8e2f7a91" "candidate head default"
+assert_contains "$WORK/summary.env" "REHEARSAL_EXPECTED_HEAD=7c9e2a4b6d81" "candidate head default"
 assert_contains "$WORK/summary.env" "REHEARSAL_UPGRADE_RECORD_DIR=${WORK}/upgrade-record" "upgrade record dir evidence"
 assert_contains "$WORK/summary.env" "REHEARSAL_CTL_ISOLATION=" "capability record"
 assert_contains "$WORK/summary.env" "REHEARSAL_STRICT=true" "strict mode default"
@@ -321,7 +321,7 @@ REHEARSAL_PREVIOUS_VERSION=2.4.1
 REHEARSAL_CANDIDATE_VERSION=2.5.0
 REHEARSAL_BASELINE_REVISION=0af8d939f206
 REHEARSAL_PREVIOUS_HEAD=d42cf30ea917
-REHEARSAL_EXPECTED_HEAD=b45d8e2f7a91
+REHEARSAL_EXPECTED_HEAD=7c9e2a4b6d81
 REHEARSAL_STRICT=true
 REHEARSAL_COMMIT=bb921b2800f5c353cf883fea1abcb8cf54b575e3
 REHEARSAL_COMPOSE_EXECUTABLE=/usr/local/libexec/docker-compose-2.26.1
@@ -727,7 +727,7 @@ pass "fallback mode selection by head comparison"
     _summary_set REHEARSAL_FALLBACK_MODE checkpoint-restore
     CURRENT_PHASE=fallback
     REHEARSAL_PREVIOUS_HEAD=d42cf30ea917
-    REHEARSAL_EXPECTED_HEAD=b45d8e2f7a91
+    REHEARSAL_EXPECTED_HEAD=7c9e2a4b6d81
     FALLBACK_MODE=checkpoint-restore
     [ "$(_expected_live_revision)" = "d42cf30ea917" ] \
         || {
@@ -761,7 +761,7 @@ UPGRADE_CTL_SUMMARY="$TMP_ROOT/upgrade-controller.env"
     UPGRADE_RECORD_DIR="$TMP_ROOT/work/upgrade-record"
     REHEARSAL_CANDIDATE_VERSION=2.5.0
     REHEARSAL_PREVIOUS_VERSION=2.4.1
-    REHEARSAL_EXPECTED_HEAD=b45d8e2f7a91
+    REHEARSAL_EXPECTED_HEAD=7c9e2a4b6d81
     REHEARSAL_UPGRADE_TIMEOUT_SECONDS=123
     REHEARSAL_UPGRADE_SKIP_STAGE_UPDATE=false
     _ctl_enabled() { return 0; }
@@ -796,7 +796,7 @@ if (
     UPGRADE_RECORD_DIR="$TMP_ROOT/work/upgrade-record"
     REHEARSAL_CANDIDATE_VERSION=2.5.0
     REHEARSAL_PREVIOUS_VERSION=2.4.1
-    REHEARSAL_EXPECTED_HEAD=b45d8e2f7a91
+    REHEARSAL_EXPECTED_HEAD=7c9e2a4b6d81
     REHEARSAL_UPGRADE_TIMEOUT_SECONDS=123
     _ctl_enabled() { return 1; }
     _ctl_upgrade_supported() { return 0; }
