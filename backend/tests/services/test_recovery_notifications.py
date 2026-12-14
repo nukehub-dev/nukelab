@@ -190,6 +190,24 @@ async def test_volume_recovery_then_completion_sends_one_distinct_notification_e
 
 
 @pytest.mark.asyncio
+async def test_routine_volume_completion_notifies_without_prior_attention(db_session, test_user):
+    backup = await add_backup_row(db_session, test_user, status="completed")
+    notifier = RecoveryNotifier(db_session)
+
+    completed = decision(OperationKind.BACKUP, backup.id, TerminalState.SUCCEEDED)
+    assert await notifier.notify_applied(completed, applied_state="completed") is True
+    assert await notifier.notify_applied(completed, applied_state="completed") is False
+
+    notifications = await _notifications(db_session)
+    assert len(notifications) == 1
+    notification = notifications[0]
+    assert notification.extra_data["recovery_event"] == "completed"
+    assert notification.extra_data["event_key"] == "volume_recovery_completed"
+    assert notification.extra_data["operation_kind"] == "backup"
+    assert notification.severity == "success"
+
+
+@pytest.mark.asyncio
 async def test_applied_notification_uses_the_committed_row_state(db_session, test_user):
     backup = await add_backup_row(db_session, test_user, status="recovery_required")
     notifier = RecoveryNotifier(db_session)

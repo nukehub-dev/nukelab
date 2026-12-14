@@ -40,7 +40,6 @@ EVENT_KEY_MAP = {
     "server_ready": "server_ready",
     "server_failed": "server_failed",
     "server_idle_warning": "server_stop",
-    "server_backup_completed": "server_backup_completed",
     "credits_granted": "credit_granted",
     "credits_deducted": "credit_low",
     "credit_request_rejected": "credit_request",
@@ -59,15 +58,60 @@ EVENT_KEY_MAP = {
     "volume_near_limit": "volume_near_limit",
     "volume_deleted": "volume_deleted",
     "api_key_created": "api_key_created",
-    "queue_timeout": "queue_position",
+    "queue_timeout": "queue_expired",
     "alert_fired": "alert_fired",
     "maintenance": "maintenance",
     "schedule_run": "schedule_run",
-    "queue_position": "queue_position",
+    "batch_job_completed": "batch_job_completed",
+    "batch_job_cancelled": "batch_job_cancelled",
+    "volume_recovery_failed": "volume_recovery_failed",
+    "volume_recovery_completed": "volume_recovery_completed",
 }
 
-# Default channel settings when user has no preference for an event
+# Default channel settings when user has no preference for an event.
+# Single source of truth for per-event defaults: every catalogue event
+# defaults to in-app only until the user opts into other channels.
 DEFAULT_CHANNELS = {"email": False, "webhook": False, "in_app": True, "push": False}
+
+# All preference event keys, in settings-page order. The frontend
+# ``defaultEvents`` list in ``settings.notifications.tsx`` mirrors these keys.
+EVENT_KEYS = (
+    "server_start",
+    "server_stop",
+    "server_ready",
+    "server_failed",
+    "credit_low",
+    "credit_granted",
+    "credit_request",
+    "daily_allowance",
+    "queue_expired",
+    "schedule_run",
+    "alert_fired",
+    "maintenance",
+    "workspace_invite",
+    "workspace_member_added",
+    "workspace_member_removed",
+    "ownership_transferred",
+    "volume_created",
+    "volume_near_limit",
+    "volume_deleted",
+    "api_key_created",
+    "batch_job_completed",
+    "batch_job_cancelled",
+    "volume_recovery_completed",
+    "volume_recovery_failed",
+)
+
+
+def default_notification_preferences() -> dict:
+    """Default ``notifications`` preference in the events-list shape create() reads."""
+    return {
+        "events": [
+            {"event": event_key, "channels": dict(DEFAULT_CHANNELS)} for event_key in EVENT_KEYS
+        ],
+        "webhook_url": "",
+    }
+
 
 # Maximum visible characters in a push payload body. The full notification
 # message is available in-app; push payloads only need a short preview.
@@ -746,7 +790,7 @@ class NotificationService:
             type="server",
             severity="warning",
             action_url=action_url or (f"/servers/{server_id}" if server_id else None),
-            event_key="queue_position",
+            event_key="queue_expired",
         )
 
     async def server_failed(
@@ -910,18 +954,4 @@ class NotificationService:
             severity="warning",
             action_url=action_url,
             event_key="maintenance",
-        )
-
-    async def server_backup_completed(
-        self, user_id, server_name: str, backup_size: str, action_url: str | None = None
-    ) -> Notification | None:
-        """Notify user that a server backup has been completed."""
-        return await self.create(
-            user_id=user_id,
-            title="Backup Completed",
-            message=f"Backup for server '{server_name}' completed successfully ({backup_size}).",
-            type="server",
-            severity="success",
-            action_url=action_url,
-            event_key="server_backup_completed",
         )

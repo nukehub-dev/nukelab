@@ -439,7 +439,56 @@ class TestScheduleServiceExecute:
             await db_session.scalars(select(Notification).where(Notification.user_id == owner_id))
         ).all()
         assert len(notifications) == 1
+        assert notifications[0].extra_data["event_key"] == "schedule_run"
         runtime.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_schedule_notification_honours_channel_preferences(
+        self, db_session, schedule_inputs, test_user
+    ):
+        from types import SimpleNamespace
+
+        from sqlalchemy import select
+
+        from app.models.notification import Notification
+
+        test_user.preferences = {
+            "notifications": {
+                "events": [
+                    {
+                        "event": "schedule_run",
+                        "channels": {
+                            "email": True,
+                            "webhook": False,
+                            "in_app": False,
+                            "push": False,
+                        },
+                    }
+                ]
+            }
+        }
+        await db_session.commit()
+        server_id, schedule_id, owner_id, schedule = await schedule_inputs()
+        runtime = SimpleNamespace(close=AsyncMock())
+        lifecycle = Mock(start=AsyncMock(return_value=SimpleNamespace(container_id="new")))
+        with (
+            patch(
+                "app.services.schedule_service.get_fresh_driver", AsyncMock(return_value=runtime)
+            ),
+            patch("app.services.schedule_service.ServerLifecycleService", return_value=lifecycle),
+            patch("app.services.schedule_service.broadcast_server_status_change", AsyncMock()),
+            patch("app.services.notification_service.send_notification_channels") as channels,
+        ):
+            outcome = await ScheduleService(db_session).execute_schedule(schedule)
+        assert outcome["success"] is True
+        notifications = (
+            await db_session.scalars(select(Notification).where(Notification.user_id == owner_id))
+        ).all()
+        assert notifications == []
+        channels.delay.assert_called_once()
+        assert channels.delay.call_args.kwargs["event_key"] == "schedule_run"
+        stored = await db_session.get(ServerSchedule, schedule_id, populate_existing=True)
+        assert stored.run_count == 1
 
     @pytest.mark.asyncio
     async def test_start_without_container_still_uses_shared_recreation_policy(

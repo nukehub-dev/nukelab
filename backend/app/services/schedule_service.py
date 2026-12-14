@@ -15,10 +15,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.container.factory import get_fresh_driver
 from app.core.logging import get_logger
-from app.models.notification import Notification
 from app.models.server import Server
 from app.models.server_schedule import ServerSchedule
-from app.services.notification_service import broadcast_server_status_change
+from app.services.notification_service import NotificationService, broadcast_server_status_change
 from app.services.server_lifecycle_service import ServerLifecycleService
 from app.services.server_termination_service import ServerTerminationService
 
@@ -235,16 +234,15 @@ class ScheduleService:
                     status = "running"
                 success = True
                 message = f"Server '{server_name}' {verb} by schedule"
-                self.db.add(
-                    Notification(
-                        user_id=owner_id,
-                        title="Schedule Executed",
-                        message=message,
-                        type="server",
-                        severity="info",
-                    )
+                await NotificationService(self.db).create(
+                    user_id=owner_id,
+                    title="Schedule Executed",
+                    message=message,
+                    type="server",
+                    severity="info",
+                    action_url=f"/servers/{server_id}",
+                    event_key="schedule_run",
                 )
-                await self.db.commit()
                 await broadcast_server_status_change(
                     owner_id,
                     str(server_id),

@@ -23,6 +23,27 @@ class TestPreferencesDefaults:
         assert data["oled_mode"] is False
         assert data["sidebar_collapsed"] is False
         assert data["sidebar_pinned"] is True
+        # Notification defaults use the events-list shape the service reads,
+        # with in-app-only channels and no legacy email/web shape.
+        notifications = data["notifications"]
+        assert set(notifications) == {"events", "webhook_url"}
+        events = {entry["event"]: entry["channels"] for entry in notifications["events"]}
+        for key in (
+            "batch_job_completed",
+            "batch_job_cancelled",
+            "volume_recovery_completed",
+            "volume_recovery_failed",
+            "queue_expired",
+            "schedule_run",
+        ):
+            assert events[key] == {
+                "email": False,
+                "webhook": False,
+                "in_app": True,
+                "push": False,
+            }
+        assert "queue_position" not in events
+        assert "server_backup_completed" not in events
 
 
 class TestPreferencesUpdate:

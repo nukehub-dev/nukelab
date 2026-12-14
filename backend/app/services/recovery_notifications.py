@@ -12,7 +12,11 @@ environment values, container identities, tokens, or raw paths/exceptions.
 Deduplication is persisted in the existing notification rows:
 
 - one attention notification per operation and terminal state;
-- one completion notification per operation, only after an attention event;
+- one completion notification per operation: launch completions only after
+  an attention event (a routine launch success is already notified through
+  the ordinary server events), while volume backup/restore completions
+  notify whether or not an attention event preceded them, because the
+  operation's outcome is the result the owner asked for;
 - at most one reminder per operation per ``RECOVERY_REMINDER_AFTER`` window.
 """
 
@@ -219,13 +223,16 @@ class RecoveryNotifier:
             if state in _ATTENTION_STATES[kind]:
                 event = RECOVERY_EVENT_ATTENTION
             elif state == _COMPLETED_STATES[kind]:
-                if not await self._exists(
+                if kind is OperationKind.LAUNCH and not await self._exists(
                     user_id=target.user_id,
                     kind=kind,
                     operation_id=operation_id,
                     event=RECOVERY_EVENT_ATTENTION,
                 ):
-                    # Routine successes are not recovery events.
+                    # Routine launch successes are not recovery events; they
+                    # already notify through the ordinary server events.
+                    # Volume backup/restore completions notify either way
+                    # (preference-gated) so a proved success is never silent.
                     return False
                 event = RECOVERY_EVENT_COMPLETED
             else:
