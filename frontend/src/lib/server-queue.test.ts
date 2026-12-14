@@ -4,9 +4,13 @@
 import { describe, expect, it } from 'vitest'
 import {
   canCancelQueuedRequest,
+  formatQueueEta,
   isQueuedServer,
   isQueueActive,
   parseQueueSearch,
+  queueAheadLabel,
+  queueBlockingLabel,
+  queueEtaLabel,
   queuePollInterval,
 } from './server-queue'
 import type { QueuedServerAcceptance } from '../types/server-queue'
@@ -81,6 +85,46 @@ describe('pending cancellation', () => {
     expect(canCancelQueuedRequest({ status: 'pending', can_cancel: false })).toBe(false)
     expect(canCancelQueuedRequest({ status: 'starting', can_cancel: true })).toBe(false)
     expect(canCancelQueuedRequest({ status: 'started', can_cancel: true })).toBe(false)
+  })
+})
+
+describe('start estimates', () => {
+  it('formats bounded ETAs honestly and falls back to unknown with a reason', () => {
+    expect(formatQueueEta(0)).toBe('next dispatch')
+    expect(formatQueueEta(45)).toBe('45 sec')
+    expect(formatQueueEta(300)).toBe('5 min')
+    expect(formatQueueEta(7200)).toBe('2 hr')
+    expect(formatQueueEta(null)).toBe('unknown')
+    expect(queueEtaLabel({ status: 'pending', eta_seconds: 0, blocking_reason: 'none' })).toBe(
+      'Estimate: next dispatch'
+    )
+    expect(
+      queueEtaLabel({ status: 'pending', eta_seconds: null, blocking_reason: 'capacity' })
+    ).toBe('Estimate unknown — waiting for capacity')
+    expect(queueEtaLabel({ status: 'pending', eta_seconds: null, blocking_reason: 'gpu' })).toBe(
+      'Estimate unknown — waiting for GPU'
+    )
+    expect(
+      queueEtaLabel({ status: 'pending', eta_seconds: null, blocking_reason: 'volume_busy' })
+    ).toBe('Estimate unknown — waiting for busy volume')
+    expect(
+      queueEtaLabel({ status: 'pending', eta_seconds: null, blocking_reason: 'unknown' })
+    ).toBe('Estimate unknown — waiting for reason unavailable')
+    expect(queueEtaLabel({ status: 'started', eta_seconds: null, blocking_reason: 'none' })).toBe(
+      'Not queued'
+    )
+  })
+
+  it('labels blocking reasons and ahead counts without inventing values', () => {
+    expect(queueBlockingLabel('capacity')).toBe('capacity')
+    expect(queueBlockingLabel('gpu')).toBe('GPU')
+    expect(queueBlockingLabel('volume_busy')).toBe('busy volume')
+    expect(queueBlockingLabel('unknown')).toBe('reason unavailable')
+    expect(queueBlockingLabel('none')).toBe('no blocker reported')
+    expect(queueAheadLabel(0)).toBe('No requests ahead')
+    expect(queueAheadLabel(1)).toBe('1 request ahead')
+    expect(queueAheadLabel(3)).toBe('3 requests ahead')
+    expect(queueAheadLabel(null)).toBe('Requests ahead unavailable')
   })
 })
 

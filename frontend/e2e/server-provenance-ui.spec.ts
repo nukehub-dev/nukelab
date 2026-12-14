@@ -224,6 +224,9 @@ async function fixture(
         id: ids.queue,
         status: 'pending',
         position: 1,
+        eta_seconds: null,
+        blocking_reason: 'capacity',
+        ahead_count: 0,
         can_cancel: true,
         message: 'Waiting for available capacity.',
         request: {

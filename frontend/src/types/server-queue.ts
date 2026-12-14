@@ -3,6 +3,12 @@
 
 export type QueueStatus = 'pending' | 'scheduled' | 'starting' | 'started' | 'failed' | 'cancelled'
 
+/**
+ * Why a pending request cannot start in the current simulated dispatch wave.
+ * `unknown` means the estimate inputs were unavailable, not a guessed blocker.
+ */
+export type QueueBlockingReason = 'none' | 'capacity' | 'gpu' | 'volume_busy' | 'unknown'
+
 export interface QueueRequestSummary {
   name: string
   plan_id: string
@@ -23,6 +29,11 @@ export interface ServerQueueEntry {
   request: QueueRequestSummary
   status: QueueStatus
   position: number | null
+  /** Bounded estimate in seconds, or null when it cannot be computed. */
+  eta_seconds: number | null
+  blocking_reason: QueueBlockingReason
+  /** Fitting entries ahead expected to start before this one, when pending. */
+  ahead_count: number | null
   reason_code: string | null
   message: string
   requested_at: string | null

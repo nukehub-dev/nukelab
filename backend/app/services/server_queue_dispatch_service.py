@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from pydantic import ValidationError
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.container.driver import ContainerDriver
@@ -27,6 +27,10 @@ from app.schemas.server_launch import NormalizedLaunchRequest
 from app.schemas.server_queue import QueuedServerResponse
 from app.services.admission_service import acquire_admission_lock
 from app.services.environment_revision_service import ConfigurationChanged, RevisionUnavailable
+from app.services.resource_pool_service import (
+    queue_effective_priority,
+    queue_effective_priority_expression,
+)
 from app.services.server_launch_service import LaunchError, LaunchReservation, ServerLaunchService
 from app.services.server_launch_validation import LaunchValidationError
 from app.services.server_queue_service import QueueError, ServerQueueService
@@ -115,6 +119,11 @@ class ServerQueueDispatchService:
         scanners advance one shared cursor even when the previous batch waits.
         NULL legacy priority is treated as zero; NULL request times sort last and
         are cancelled by dispatch rather than sent to launch orchestration.
+
+        When ``QUEUE_AGING_ENABLED`` is on, ordering and the cursor use the
+        effective (stored + capped aging bonus) priority computed at scan
+        time; when it is off (the default) the expression is exactly the
+        stored priority, so ordering is unchanged.
         """
         await acquire_admission_lock(self.db)
         setting = await self.db.scalar(
@@ -124,7 +133,8 @@ class ServerQueueDispatchService:
             .execution_options(populate_existing=True)
         )
         cursor = _decode_cursor(setting.value if setting is not None else None)
-        priority = func.coalesce(ServerQueue.priority, 0)
+        scan_now = utc_now()
+        priority = queue_effective_priority_expression(scan_now)
         base = (
             select(ServerQueue)
             .where(ServerQueue.status == "pending")
@@ -157,7 +167,10 @@ class ServerQueueDispatchService:
             value = json.dumps(
                 {
                     "version": 1,
-                    "priority": last.priority or 0,
+                    # Effective priority (== stored priority when aging is off).
+                    "priority": queue_effective_priority(
+                        last.priority, last.requested_at, now=scan_now
+                    ),
                     "requested_at": last.requested_at.isoformat() if last.requested_at else None,
                     "id": str(last.id),
                 },

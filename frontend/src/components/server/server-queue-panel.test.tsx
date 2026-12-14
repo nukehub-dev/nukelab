@@ -19,6 +19,9 @@ function entry(overrides: Partial<ServerQueueEntry> = {}): ServerQueueEntry {
     },
     status: 'pending' as QueueStatus,
     position: 1,
+    eta_seconds: null,
+    blocking_reason: 'capacity' as const,
+    ahead_count: 0,
     reason_code: 'capacity_wait',
     message: 'Waiting for available capacity.',
     requested_at: '2026-01-01T00:00:00',
@@ -58,6 +61,32 @@ describe('QueueRecoveryNotice', () => {
   it('is absent for other reason codes and missing reasons', () => {
     expect(renderToStaticMarkup(<QueueRecoveryNotice reasonCode={null} />)).toBe('')
     expect(renderToStaticMarkup(<QueueRecoveryNotice reasonCode="capacity_wait" />)).toBe('')
+  })
+})
+
+describe('owner queue start estimates', () => {
+  it('shows an estimate and ahead count when the request fits now', () => {
+    const html = cardHtml(
+      entry({ status: 'pending', eta_seconds: 0, blocking_reason: 'none', ahead_count: 0 })
+    )
+    expect(html).toContain('Estimate: next dispatch')
+    expect(html).toContain('No requests ahead')
+    expect(html).not.toContain('Blocked:')
+  })
+
+  it('shows unknown with the blocking reason and ahead count when blocked', () => {
+    const html = cardHtml(
+      entry({ status: 'pending', eta_seconds: null, blocking_reason: 'gpu', ahead_count: 2 })
+    )
+    expect(html).toContain('Estimate unknown — waiting for GPU')
+    expect(html).toContain('2 requests ahead')
+    expect(html).toContain('Blocked: GPU')
+  })
+
+  it('does not offer an estimate for finished requests', () => {
+    const html = cardHtml(entry({ status: 'started', position: null, can_cancel: false }))
+    expect(html).not.toContain('Estimate:')
+    expect(html).not.toContain('requests ahead')
   })
 })
 

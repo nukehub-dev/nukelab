@@ -8,10 +8,14 @@ import uuid as uuid_mod
 import pytest
 
 from app.config import settings
+from app.core.time_utils import utc_now
 from app.models.server import Server
 from app.models.server_plan import ServerPlan
 from app.models.server_queue import ServerQueue
-from app.services.resource_pool_service import ResourcePoolService
+from app.services.resource_pool_service import (
+    ResourcePoolService,
+    queue_effective_priority,
+)
 
 
 class TestResourcePoolServiceParseMemory:
@@ -167,42 +171,36 @@ class TestResourcePoolServiceQueue:
         pos = await service.get_queue_position(str(q1.id))
         assert pos == 1
 
-    @pytest.mark.asyncio
-    async def test_get_next_in_queue_empty(self, db_session):
-        """Should return None when queue is empty."""
-        service = ResourcePoolService(db_session)
-        result = await service.get_next_in_queue()
-        assert result is None
+    def test_get_next_in_queue_removed_single_fit_implementation(self):
+        """The duplicate first-fit helper is gone; simulation/can_fit are the fit path."""
+        assert not hasattr(ResourcePoolService, "get_next_in_queue")
 
-    @pytest.mark.asyncio
-    async def test_get_next_in_queue_returns_entry(self, db_session, test_user):
-        """Should return next queue entry that fits."""
-        plan = ServerPlan(
-            name="Test", slug="q-next", cpu_limit=1, memory_limit="1g", disk_limit="10g"
-        )
-        db_session.add(plan)
-        await db_session.flush()
 
-        from app.models.environment_template import EnvironmentTemplate
+class TestQueueAgingPriority:
+    """Aging is opt-in, bounded, and a no-op (identical ordering) when off."""
 
-        env = EnvironmentTemplate(name="Env", slug="q-env2", image="img")
-        db_session.add(env)
-        await db_session.flush()
+    def test_disabled_preserves_stored_priority(self, monkeypatch):
+        monkeypatch.setattr(settings, "queue_aging_enabled", False)
+        now = utc_now()
+        from datetime import timedelta
 
-        q = ServerQueue(
-            user_id=test_user.id,
-            environment_id=env.id,
-            plan_id=plan.id,
-            status="pending",
-            server_name="srv1",
-            requested_cpu=1,
-            requested_memory="1g",
-            requested_disk="10g",
-        )
-        db_session.add(q)
-        await db_session.commit()
+        assert queue_effective_priority(3, now - timedelta(days=30), now=now) == 3
+        assert queue_effective_priority(0, now, now=now) == 0
+        assert queue_effective_priority(None, None, now=now) == 0
 
-        service = ResourcePoolService(db_session)
-        result = await service.get_next_in_queue()
-        assert result is not None
-        assert result.id == q.id
+    def test_enabled_promotes_long_waiting_entry_bounded(self, monkeypatch):
+        from datetime import timedelta
+
+        monkeypatch.setattr(settings, "queue_aging_enabled", True)
+        monkeypatch.setattr(settings, "queue_aging_interval_minutes", 60)
+        monkeypatch.setattr(settings, "queue_aging_bonus_per_interval", 1)
+        monkeypatch.setattr(settings, "queue_aging_max_bonus", 5)
+        now = utc_now()
+        # Two hours waiting: +2, enough to pass a fresh priority-1 entry.
+        assert queue_effective_priority(0, now - timedelta(hours=2), now=now) == 2
+        assert queue_effective_priority(1, now, now=now) == 1
+        # Very old entries stay bounded at the cap.
+        assert queue_effective_priority(0, now - timedelta(days=365), now=now) == 5
+        # Fresh / future / missing timestamps get no bonus.
+        assert queue_effective_priority(4, now + timedelta(hours=1), now=now) == 4
+        assert queue_effective_priority(4, None, now=now) == 4

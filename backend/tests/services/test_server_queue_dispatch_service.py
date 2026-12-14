@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 
+from app.config import settings
 from app.core.time_utils import utc_now
 from app.schemas.server_launch import NormalizedLaunchRequest
 from app.services.environment_revision_service import ConfigurationChanged, RevisionUnavailable
@@ -102,6 +103,31 @@ async def test_empty_scan_expires_pending_only_and_bounds_order(setup_dispatcher
     assert 20 in statement.compile().params.values()
     assert statement.get_execution_options()["populate_existing"]
     setup.launch.reserve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_aging_enabled_scan_orders_by_effective_priority(setup_dispatcher, monkeypatch):
+    setup = setup_dispatcher
+    monkeypatch.setattr(settings, "queue_aging_enabled", True)
+    monkeypatch.setattr(settings, "queue_aging_interval_minutes", 60)
+    monkeypatch.setattr(settings, "queue_aging_bonus_per_interval", 1)
+    monkeypatch.setattr(settings, "queue_aging_max_bonus", 5)
+    await setup.service.dispatch()
+    statement = setup.db.scalars.call_args.args[0]
+    sql = str(statement)
+    assert "least" in sql
+    assert "server_queue.requested_at ASC NULLS LAST, server_queue.id ASC" in sql
+
+
+@pytest.mark.asyncio
+async def test_aging_disabled_scan_is_stored_priority_only(setup_dispatcher, monkeypatch):
+    setup = setup_dispatcher
+    monkeypatch.setattr(settings, "queue_aging_enabled", False)
+    await setup.service.dispatch()
+    statement = setup.db.scalars.call_args.args[0]
+    sql = str(statement)
+    assert "least" not in sql
+    assert "coalesce(server_queue.priority" in sql
 
 
 @pytest.mark.asyncio

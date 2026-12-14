@@ -219,6 +219,13 @@ class Settings(BaseSettings):
     queue_timeout_seconds: int = Field(default=3600, gt=0)
     queue_max_pending_per_owner: int = Field(default=5, gt=0)
     queue_max_pending_total: int = Field(default=500, gt=0)
+    # Optional aging promotion for long-waiting queue entries, computed at
+    # scan/read time from requested_at (no persisted priority change). Disabled
+    # by default so dispatch ordering stays exactly FIFO within stored priority.
+    queue_aging_enabled: bool = False
+    queue_aging_interval_minutes: int = Field(default=60, gt=0)
+    queue_aging_bonus_per_interval: int = Field(default=1, ge=0)
+    queue_aging_max_bonus: int = Field(default=5, ge=0)
 
     # Single-run batch jobs. Submission is disabled by default until an operator
     # enables a pilot cohort; zero-cost plans always work.

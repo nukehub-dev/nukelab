@@ -41,7 +41,11 @@ from app.schemas.server_queue import (
     QueueRequestSummary,
     QueueResources,
 )
-from app.services.resource_pool_service import ResourcePoolService
+from app.services.resource_pool_service import (
+    QueueFitEstimate,
+    ResourcePoolService,
+    queue_effective_priority_expression,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -192,10 +196,33 @@ class ServerQueueService:
             raise QueueError("request_not_found", 404)
         return entry
 
-    async def describe(self, entry: ServerQueue) -> QueueEntryResponse:
+    async def describe(
+        self,
+        entry: ServerQueue,
+        *,
+        _estimates: dict[uuid.UUID, QueueFitEstimate] | None = None,
+    ) -> QueueEntryResponse:
+        """Describe one entry, simulating its fit when it is still pending.
+
+        ``_estimates`` lets list reads share one simulation pass instead of
+        replaying the whole pending set per row.
+        """
+        estimate: QueueFitEstimate | None = None
         position = None
         if entry.status == "pending":
-            position = await ResourcePoolService(self.db).get_queue_position(str(entry.id))
+            if _estimates is None:
+                try:
+                    _estimates = await ResourcePoolService(self.db).simulate_queue()
+                except Exception:
+                    _estimates = {}
+            estimate = _estimates.get(entry.id)
+            if estimate is not None:
+                position = estimate.position
+            else:
+                # Raced out of the simulated pending set (claimed/cancelled
+                # between reads) or beyond the simulation bound: keep the
+                # historical position lookup, but never invent an ETA.
+                position = await ResourcePoolService(self.db).get_queue_position(str(entry.id))
         reason_code = _safe_reason_code(entry.reason_code)
         return QueueEntryResponse(
             id=entry.id,
@@ -212,6 +239,13 @@ class ServerQueueService:
             ),
             status=entry.status,
             position=position,
+            eta_seconds=estimate.eta_seconds if estimate is not None else None,
+            blocking_reason=(
+                estimate.blocking_reason
+                if estimate is not None
+                else ("unknown" if entry.status == "pending" else "none")
+            ),
+            ahead_count=estimate.ahead_count if estimate is not None else None,
             reason_code=reason_code,
             message=_MESSAGES.get(
                 reason_code,
@@ -255,8 +289,14 @@ class ServerQueueService:
                 .limit(page_size)
             )
         ).all()
+        estimates: dict[uuid.UUID, QueueFitEstimate] = {}
+        if any(entry.status == "pending" for entry in entries):
+            try:
+                estimates = await ResourcePoolService(self.db).simulate_queue()
+            except Exception:
+                estimates = {}
         return QueuePageResponse(
-            items=[await self.describe(entry) for entry in entries],
+            items=[await self.describe(entry, _estimates=estimates) for entry in entries],
             total=total or 0,
             page=page,
             page_size=page_size,
@@ -271,8 +311,8 @@ class ServerQueueService:
                 select(ServerQueue.id)
                 .where(ServerQueue.status == "pending")
                 .order_by(
-                    ServerQueue.priority.desc(),
-                    ServerQueue.requested_at.asc(),
+                    queue_effective_priority_expression().desc(),
+                    ServerQueue.requested_at.asc().nulls_last(),
                     ServerQueue.id.asc(),
                 )
             )
