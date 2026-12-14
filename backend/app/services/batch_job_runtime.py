@@ -1710,6 +1710,7 @@ class BatchJobRuntimeService:
         )
 
     async def mark_recovery(self, snapshot: JobStateSnapshot, *, reason: str) -> RuntimeStartResult:
+        changed = False
         try:
             await self._clean_session()
             async with self.db.begin():
@@ -1722,11 +1723,42 @@ class BatchJobRuntimeService:
                         job.reason_code = reason
                         job.state_changed_at = now
                         job.updated_at = now
+                        changed = True
         except Exception as exc:
             logger.warning(
                 "Batch job recovery handoff deferred",
                 extra={"job_id": str(snapshot.job_id), "error_class": type(exc).__name__},
             )
+        if changed:
+            # Post-commit system webhook, best-effort (see emit helper).
+            try:
+                from app.services.system_webhook_service import (
+                    EVENT_JOB_RECOVERY_REQUIRED,
+                    emit_system_webhook,
+                )
+
+                safe_reason = (
+                    reason
+                    if isinstance(reason, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,99}\Z", reason)
+                    else "recovery_required"
+                )
+                await emit_system_webhook(
+                    self.db,
+                    EVENT_JOB_RECOVERY_REQUIRED,
+                    {
+                        "job_id": str(snapshot.job_id),
+                        "state": "recovery_required",
+                        "outcome_code": safe_reason,
+                    },
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Batch job recovery webhook deferred",
+                    extra={
+                        "job_id": str(snapshot.job_id),
+                        "error_class": type(exc).__name__,
+                    },
+                )
         return RuntimeStartResult(
             job_id=snapshot.job_id,
             action="recovery_required",

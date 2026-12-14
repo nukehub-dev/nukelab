@@ -16,6 +16,14 @@ section.
 
 ### Added
 
+- System webhooks: admins can configure platform webhook endpoints in Admin →
+  Settings (job/recovery/alert event families, enable/disable, one-time
+  signing secret with rotation, last-delivery status). Deliveries are signed
+  per endpoint from celery-worker after the originating commit, so a broken
+  receiver never changes a job, recovery, or alert result. Cloud-metadata
+  and link-local targets are blocked; private/internal receivers are
+  allowed. Alert rules' webhook URLs now actually deliver.
+
 - Queue start estimates: owner queue entries now report a fit-based estimate
   (`eta_seconds`, `blocking_reason`, `ahead_count`) simulated against currently
   available capacity/GPU/volumes. An estimate is only shown when the request

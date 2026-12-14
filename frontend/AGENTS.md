@@ -36,6 +36,7 @@ All files under `frontend/` except generated artifacts (`node_modules/`, `dist/`
 - The environment revisions panel supports loaded-page filters (All/Registry verified/Local only/Revoked) and search by revision ID/fingerprint/image/reference. Copy controls copy full IDs, fingerprints, and manifest digests without truncation.
 - Account recovery pages are unauthenticated file routes: `/forgot-password` requests a reset email, `/reset-password?token=…` sets a new password, and `/verify-email?token=…` confirms an email change. The login page links to `/forgot-password` only in local-auth mode.
 - Notification settings (`src/routes/settings.notifications.tsx`) mirror the backend catalogue: `defaultEvents` keys match `EVENT_KEYS` in `backend/app/services/notification_service.py`, new-event defaults are in-app-only (`DEFAULT_CHANNELS`), and saved events are merged over the current defaults by event key so added events appear, removed events drop, and saved channels for surviving events are preserved.
+- Admin → Settings hosts the system-webhooks section (`src/components/admin/system-webhooks-section.tsx`, `src/hooks/use-system-webhooks.ts`): list/create/enable-disable/revoke endpoints, rotate the one-time signing secret, queue a signed test, and show bounded last-delivery status/error. The plaintext secret is displayed only in the create/rotate response banner and never persisted client-side; account switches clear the owner-scoped query cache like the admin-jobs hook.
 
 ## Work Guidance
 

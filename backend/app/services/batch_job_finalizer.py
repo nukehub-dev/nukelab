@@ -299,6 +299,8 @@ class BatchJobFinalizer:
                 observed_runtime_identity=observed_runtime_identity,
             )
         if outcome.error is not None:
+            if outcome.error == "settlement_evidence_untrusted":
+                await self._notify_recovery_required(job_id)
             return outcome
 
         job = outcome.job
@@ -312,6 +314,7 @@ class BatchJobFinalizer:
                 owner_id=job.user_id,
                 job_name=job.name,
                 state=job_state,
+                outcome_code=job.outcome_code,
             )
         cleanup = None
         if job_state in _TERMINAL_STATES:
@@ -554,6 +557,7 @@ class BatchJobFinalizer:
         owner_id: uuid.UUID,
         job_name: str | None,
         state: str,
+        outcome_code: str | None = None,
     ) -> None:
         try:
             await self.notifier.notify_terminal(
@@ -571,6 +575,70 @@ class BatchJobFinalizer:
                     "error_class": type(exc).__name__,
                 },
             )
+        # Post-commit system webhook: independent of owner preferences and
+        # best-effort, so it runs even when the owner notification was
+        # suppressed, and never alters the committed terminal result.
+        try:
+            from app.services.system_webhook_service import (
+                EVENT_JOB_CANCELLED,
+                EVENT_JOB_COMPLETED,
+                emit_system_webhook,
+            )
+
+            await emit_system_webhook(
+                self.db,
+                EVENT_JOB_CANCELLED if state == "cancelled" else EVENT_JOB_COMPLETED,
+                {
+                    "job_id": str(job_id),
+                    "state": state,
+                    "outcome_code": outcome_code or state,
+                },
+            )
+        except Exception as exc:
+            logger.warning(
+                "Batch job system webhook deferred",
+                extra={"job_id": str(job_id), "error_class": type(exc).__name__},
+            )
+
+    async def _notify_recovery_required(self, job_id: uuid.UUID) -> None:
+        """Emit job.recovery_required after a settlement-evidence handoff.
+
+        The verified release committed ``recovery_required`` (retaining the
+        hold/guard/reservation) before returning the bounded error; re-read
+        the row and emit only when it really is in that state. Best-effort:
+        a failure never changes the retained protections.
+        """
+        try:
+            job = await self.db.scalar(
+                select(BatchJob)
+                .where(BatchJob.id == job_id)
+                .execution_options(populate_existing=True)
+            )
+            if job is None or job.state != "recovery_required":
+                return
+            from app.services.system_webhook_service import (
+                EVENT_JOB_RECOVERY_REQUIRED,
+                emit_system_webhook,
+            )
+
+            await emit_system_webhook(
+                self.db,
+                EVENT_JOB_RECOVERY_REQUIRED,
+                {
+                    "job_id": str(job_id),
+                    "state": "recovery_required",
+                    "outcome_code": job.reason_code or "recovery_required",
+                },
+            )
+        except Exception as exc:
+            logger.warning(
+                "Batch job recovery webhook deferred",
+                extra={"job_id": str(job_id), "error_class": type(exc).__name__},
+            )
+            try:
+                await self.db.rollback()
+            except Exception:
+                pass
 
     async def _is_terminal(self, job_id: uuid.UUID) -> bool:
         await self._clean_session()
