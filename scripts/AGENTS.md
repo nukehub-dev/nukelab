@@ -72,6 +72,22 @@ All files under `scripts/`, plus the top-level `nukelabctl` dispatcher.
   Scheduled backups are host units in `scripts/systemd/` (systemd
   service/timer plus a cron.d variant, operator-installed); they are never
   Celery tasks.
+- `upgrade` (in `scripts/manage.d/upgrade.sh`) is the shipped controller for
+  the pinned-upgrade runbook: phases preflight → stage → drain → barrier →
+  checkpoint → migrate → readiness → open, plus image-only `--rollback`, a
+  mutation-free `--dry-run`, `--status`, and agreement-checked `--resume`.
+  It runs detached (SSH-independent), holds a cross-phase flock, and keeps a
+  durable record (`state.env`, `job.log`, checkpoint + sha256; never secret
+  values) under `/var/backups/nukelab/upgrades/` by default
+  (`NUKELAB_UPGRADE_RECORD_DIR` overrides). It composes the existing
+  primitives (`update`, both doctors, `db-migrate --no-backup`) and the
+  canonical maintenance helpers in `scripts/lib.sh`
+  (`_nukelab_maintenance_persist`/`_clear`: `SettingService.save_maintenance`
+  via the private backend path, DB-verified, bounded recreate on clear);
+  it must not fork doctor logic. Resume refuses on any disagreement in
+  revision, checkpoint hash, or data-container IDs. The manual runbook in
+  `docs/operations/PRODUCTION-DEPLOYMENT.md` remains the fallback/reference
+  procedure and the source of the stop conditions.
 
 ## Verification
 

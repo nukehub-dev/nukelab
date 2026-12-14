@@ -47,6 +47,11 @@ The dev and production stacks use the same container names; only one may run at 
 ./nukelabctl build env base   # builds the auth sidecar, then base environment images
 ./nukelabctl update         # Pull images and rebuild/re-pull; run restart to apply
 ./nukelabctl update --cache # Reuse layer cache
+./nukelabctl upgrade --expected-version <target>  # Pinned upgrade controller (detached, resumable)
+./nukelabctl upgrade --dry-run --expected-version <target>  # Preview phases + preflight, no mutation
+./nukelabctl upgrade --status                     # Show active/last upgrade phase + log tail
+./nukelabctl upgrade --resume                     # Resume after agreement checks
+./nukelabctl upgrade --rollback                   # Image-only rollback on a compatible schema
 ./nukelabctl pull           # Pull base images used by compose services
 ./nukelabctl cache-toolchain <image>
 ```

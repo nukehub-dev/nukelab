@@ -16,6 +16,15 @@ section.
 
 ### Added
 
+- `./nukelabctl upgrade` is a shipped controller for pinned upgrades: it runs
+  the documented cutover phases (preflight, stage, drain, barrier, verified
+  checkpoint, migrate, local readiness, public open) as a detached,
+  SSH-independent job holding a cross-phase lock, with a durable record
+  (releases, image/container identities, revisions, checkpoint + SHA-256),
+  a mutation-free `--dry-run`, `--status`, agreement-checked `--resume`,
+  and image-only `--rollback`. It composes the existing `update`, `doctor`,
+  and `db-migrate` primitives; the manual runbook remains the reference and
+  fallback.
 - Shipped host-scheduled database backups: `scripts/systemd/` units (systemd
   service/timer and a cron.d variant) run `./nukelabctl backup
   --retention-days 30` daily. `backup` now verifies the plain-SQL dump header,

@@ -157,6 +157,16 @@ When neither variable is pinned, deploys keep the source-build behavior.
 
 ## Upgrade runbook
 
+**Preferred path:** `./nukelabctl upgrade --expected-version <target>` runs
+this procedure as a detached, resumable controller job (preflight → stage →
+drain → barrier → checkpoint → migrate → readiness → open) with a durable
+record under `/var/backups/nukelab/upgrades/`; `--dry-run` previews it
+without mutation, `--status` shows progress, `--resume` continues after
+agreement checks, and `--rollback` performs the image-only rollback below.
+The manual procedure that follows remains the reference for the exact
+guarantees, gates, and stop conditions the controller implements, and the
+fallback if the controller cannot run.
+
 Use this procedure for a pinned upgrade where the deployed and candidate
 images use the same Alembic head. Keep ingress closed until local readiness
 passes. For a release that changes the schema, use its reviewed migration
