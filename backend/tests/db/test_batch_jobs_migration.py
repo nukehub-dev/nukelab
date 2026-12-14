@@ -314,7 +314,7 @@ def test_batch_job_migration_upgrade_downgrade_and_reupgrade(migration_database)
 
     command.upgrade(config, "head")
     upgraded = asyncio.run(schema_state(database))
-    assert upgraded["revision"] == SCHEDULING_REVISION
+    assert upgraded["revision"] == ARTIFACTS_REVISION
     assert {"job_schedules", "schedule_run_history"} <= upgraded["tables"]
     assert {"scheduled_for", "activated_at"} <= upgraded["columns"]
     assert {"batch_jobs", "batch_job_logs", "credit_holds"} <= upgraded["tables"]
@@ -435,12 +435,12 @@ def test_batch_job_migration_upgrade_downgrade_and_reupgrade(migration_database)
 
     command.upgrade(config, "head")
     reupgraded = asyncio.run(schema_state(database))
-    assert reupgraded["revision"] == SCHEDULING_REVISION
+    assert reupgraded["revision"] == ARTIFACTS_REVISION
     assert {"batch_jobs", "batch_job_logs", "credit_holds"} <= reupgraded["tables"]
     assert REQUIRED_JOB_COLUMNS <= reupgraded["columns"]
     assert reupgraded["hold_columns"] == REQUIRED_HOLD_COLUMNS
 
-    # The scheduling revision alone downgrades cleanly back to account tokens.
+    # Scheduling + artifacts downgrade cleanly back to account tokens.
     command.downgrade(config, ACCOUNT_REVISION)
     scheduling_downgraded = asyncio.run(schema_state(database))
     assert scheduling_downgraded["revision"] == ACCOUNT_REVISION

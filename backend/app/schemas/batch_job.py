@@ -119,6 +119,15 @@ class BatchJobSubmitRequest(BaseModel):
     # converted to UTC. A future value creates a dormant queued job that
     # activates at that instant.
     scheduled_for: datetime | None = None
+    # Optional volume-relative paths (under /work) the job is expected to
+    # produce. Frozen at submission; the finalizer records exists/size
+    # evidence for each at the terminal transition.
+    outputs: list[str] = Field(default_factory=list, max_length=MAX_DECLARED_OUTPUTS)
+
+    @field_validator("outputs", mode="before")
+    @classmethod
+    def _validate_outputs(cls, value):
+        return validate_declared_outputs(value)
 
 
 class JobScheduleCreateRequest(BaseModel):
@@ -188,15 +197,6 @@ class ScheduleRunHistoryItem(BaseModel):
 
 class ScheduleRunHistoryResponse(BaseModel):
     items: list[ScheduleRunHistoryItem]
-    # Optional volume-relative paths (under /work) the job is expected to
-    # produce. Frozen at submission; the finalizer records exists/size
-    # evidence for each at the terminal transition.
-    outputs: list[str] = Field(default_factory=list, max_length=MAX_DECLARED_OUTPUTS)
-
-    @field_validator("outputs", mode="before")
-    @classmethod
-    def _validate_outputs(cls, value):
-        return validate_declared_outputs(value)
 
 
 class JobEnvironmentSummary(BaseModel):
