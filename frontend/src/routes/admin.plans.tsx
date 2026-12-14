@@ -33,6 +33,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useDiscoverUsers } from '../hooks/use-users'
 import { useWorkspaces } from '../hooks/use-workspaces'
 import { useDataTable } from '../hooks/use-data-table'
+import { useReasonDialog } from '../hooks/use-reason-dialog'
 import { useThemeStore } from '../stores/theme-store'
 import { useAuthStore, PERMISSIONS } from '../stores/auth-store'
 import { usePageGuard } from '../hooks/use-page-guard'
@@ -82,6 +83,7 @@ function PlansPage() {
   })
   const density = useThemeStore((state) => state.density)
   const { confirm, dialog } = useConfirmDialog()
+  const { prompt: promptReason, dialog: reasonDialog } = useReasonDialog()
   const canManagePlans = useAuthStore((state) => state.canManagePlans())
 
   const {
@@ -213,6 +215,24 @@ function PlansPage() {
   const openAccessDialog = (plan: Plan) => {
     setAccessPlan(plan)
     setAccessDialogOpen(true)
+  }
+
+  // Permanent deletion requires a bounded reason (8-500 chars) for the audit log.
+  const confirmPermanentDelete = async (plan: Plan) => {
+    const confirmed = await confirm({
+      title: 'Delete Plan',
+      description: `Are you sure you want to delete ${plan.name}?`,
+      confirmLabel: 'Delete',
+      cancelLabel: 'Cancel',
+      variant: 'danger',
+    })
+    if (!confirmed) return
+    const reason = await promptReason({
+      title: 'Reason Required',
+      description: `Provide a reason for permanently deleting ${plan.name} (8-500 characters). It is recorded in the audit log.`,
+      actionLabel: 'Delete',
+    })
+    if (reason) deletePlan.mutate({ planId: plan.id, reason })
   }
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -477,16 +497,7 @@ function PlansPage() {
                   )}
                   <Tooltip content="Delete">
                     <motion.button
-                      onClick={async () => {
-                        const confirmed = await confirm({
-                          title: 'Delete Plan',
-                          description: `Are you sure you want to delete ${plan.name}?`,
-                          confirmLabel: 'Delete',
-                          cancelLabel: 'Cancel',
-                          variant: 'danger',
-                        })
-                        if (confirmed) deletePlan.mutate(plan.id)
-                      }}
+                      onClick={() => confirmPermanentDelete(plan)}
                       disabled={deletePlan.isPending}
                       className="inline-flex p-1.5 rounded-lg hover:bg-destructive/10 text-destructive transition-colors"
                     >
@@ -644,16 +655,7 @@ function PlansPage() {
             )}
             <Tooltip content="Delete">
               <button
-                onClick={async () => {
-                  const confirmed = await confirm({
-                    title: 'Delete Plan',
-                    description: `Are you sure you want to delete ${plan.name}?`,
-                    confirmLabel: 'Delete',
-                    cancelLabel: 'Cancel',
-                    variant: 'danger',
-                  })
-                  if (confirmed) deletePlan.mutate(plan.id)
-                }}
+                onClick={() => confirmPermanentDelete(plan)}
                 disabled={deletePlan.isPending}
                 className="p-1.5 rounded-lg hover:bg-destructive/10 text-destructive transition-colors inline-flex"
               >
@@ -966,6 +968,7 @@ function PlansPage() {
         />
       )}
       {dialog}
+      {reasonDialog}
     </>
   )
 }

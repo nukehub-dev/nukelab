@@ -119,7 +119,10 @@ export function usePlanActions() {
   })
 
   const deletePlan = useMutation({
-    mutationFn: (planId: string) => api.delete<{ success: boolean }>(`/plans/${planId}/permanent`),
+    mutationFn: ({ planId, reason }: { planId: string; reason: string }) =>
+      api.delete<{ success: boolean }>(`/plans/${planId}/permanent`, undefined, {
+        body: { reason },
+      }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['plans'] })
       success('Plan deleted', 'Plan has been permanently deleted')

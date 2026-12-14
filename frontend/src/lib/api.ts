@@ -245,10 +245,15 @@ export const api = {
     })
   },
 
-  async delete<T>(path: string, queryParams?: Record<string, string>): Promise<T> {
+  async delete<T>(
+    path: string,
+    queryParams?: Record<string, string>,
+    options?: { body?: unknown }
+  ): Promise<T> {
     const queryString = queryParams ? '?' + new URLSearchParams(queryParams).toString() : ''
     return apiFetch<T>(path + queryString, {
       method: 'DELETE',
+      body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
     })
   },
 

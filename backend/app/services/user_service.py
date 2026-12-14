@@ -18,6 +18,7 @@ from app.core.permissions import Permission
 from app.core.roles import VALID_ROLES, get_role_level, is_valid_role
 from app.core.security import has_permission
 from app.models.user import User
+from app.services.activity_service import ActivityService
 from app.services.token_revocation_service import token_revocation_service
 
 
@@ -26,6 +27,52 @@ class UserService:
 
     def __init__(self, db: AsyncSession):
         self.db = db
+
+    @staticmethod
+    def _user_snapshot(user: User) -> dict[str, Any]:
+        """Bounded user state stored on explicit audit rows (no email/secrets)."""
+        return {
+            "id": str(user.id) if user.id else None,
+            "username": user.username,
+            "role": user.role,
+            "is_active": user.is_active,
+        }
+
+    async def _stage_audit(
+        self,
+        *,
+        action: str,
+        actor_id: str | None,
+        target_id: str,
+        details: dict[str, Any] | None = None,
+        before_state: dict[str, Any] | None = None,
+        after_state: dict[str, Any] | None = None,
+    ) -> None:
+        """Stage an explicit audit row in the caller's transaction (fail-closed).
+
+        The flush forces the audit insert before the caller commits, so an
+        unavailable audit trail blocks the admin mutation. Callers without an
+        actor (self-service/internal paths) skip the explicit row.
+        """
+        if actor_id is None:
+            return
+        try:
+            ActivityService(self.db).record(
+                action=action,
+                target_type="user",
+                target_id=target_id,
+                actor_id=str(actor_id),
+                details=details or {},
+                before_state=before_state or {},
+                after_state=after_state or {},
+            )
+            await self.db.flush()
+        except Exception:
+            await self.db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail={"code": "audit_unavailable"},
+            ) from None
 
     async def get_by_id(self, user_id: str) -> User | None:
         """Get user by ID"""
@@ -184,6 +231,14 @@ class UserService:
         )
 
         self.db.add(user)
+        await self.db.flush()
+        await self._stage_audit(
+            action="user.create",
+            actor_id=str(created_by.id) if created_by is not None else None,
+            target_id=str(user.id),
+            details={"username": user.username, "role": user.role},
+            after_state=self._user_snapshot(user),
+        )
         await self.db.commit()
         await self.db.refresh(user)
 
@@ -261,6 +316,11 @@ class UserService:
                         },
                     )
 
+        # Explicit role-change audit is staged just before the single commit
+        # below; only an actual role change by an identified actor is recorded.
+        role_before = user.role
+        role_after: str | None = None
+
         # Only users with users:update permission can update role
         if "role" in data and updated_by:
             if not has_permission(updated_by, Permission.USERS_UPDATE):
@@ -285,6 +345,8 @@ class UserService:
                 )
             if is_valid_role(data["role"]):
                 user.role = data["role"]
+                if data["role"] != role_before:
+                    role_after = data["role"]
             else:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid role")
 
@@ -391,13 +453,34 @@ class UserService:
                 setattr(user, field, data[field])
 
         user.updated_at = datetime.now(UTC).replace(tzinfo=None)
+        if role_after is not None and updated_by is not None:
+            await self._stage_audit(
+                action="user.role_change",
+                actor_id=str(updated_by.id),
+                target_id=str(user.id),
+                details={
+                    "previous_role": role_before,
+                    "new_role": role_after,
+                    "username": user.username,
+                },
+                before_state={"id": str(user.id), "username": user.username, "role": role_before},
+                after_state=self._user_snapshot(user),
+            )
         await self.db.commit()
         await self.db.refresh(user)
 
         return user
 
-    async def delete_user(self, user_id: str) -> None:
-        """Delete a user only after owned runtime resources and artifacts are cleaned up."""
+    async def delete_user(
+        self, user_id: str, *, actor_id: str | None = None, reason: str | None = None
+    ) -> None:
+        """Delete a user only after owned runtime resources and artifacts are cleaned up.
+
+        With ``actor_id`` the deletion is staged with an explicit
+        ``user.delete`` audit row in the same transaction; the row's
+        ``target_id`` has no FK, so it survives the user deletion. Avatar
+        files are removed only after the commit succeeds.
+        """
         import os
 
         from app.config import settings
@@ -405,18 +488,31 @@ class UserService:
         user = await self.get_by_id(user_id)
         if not user:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+        before_state = self._user_snapshot(user)
+        user_id_str = str(user.id)
 
         await self.prepare_user_deletion(user)
 
-        # Clean up local avatar files if any exist
+        await self.db.delete(user)
+        details: dict[str, Any] = {"username": before_state["username"]}
+        if reason is not None:
+            details["reason"] = reason
+        await self._stage_audit(
+            action="user.delete",
+            actor_id=actor_id,
+            target_id=user_id_str,
+            details=details,
+            before_state=before_state,
+            after_state={},
+        )
+        await self.db.commit()
+
+        # Clean up local avatar files only after the DB commit succeeds
         avatars_dir = os.path.join(settings.upload_dir, "avatars")
         if os.path.isdir(avatars_dir):
             for old_file in os.listdir(avatars_dir):
-                if old_file.startswith(str(user.id)):
+                if old_file.startswith(user_id_str):
                     os.remove(os.path.join(avatars_dir, old_file))
-
-        await self.db.delete(user)
-        await self.db.commit()
 
     async def prepare_user_deletion(self, user: User) -> None:
         """Reserve deletion under admission after checking physical resource cleanup."""
@@ -463,12 +559,18 @@ class UserService:
         )
 
     async def disable_user(
-        self, user_id: str, disabled: bool = True, reason: str | None = None
+        self,
+        user_id: str,
+        disabled: bool = True,
+        reason: str | None = None,
+        *,
+        actor_id: str | None = None,
     ) -> User:
-        """Enable or disable user"""
+        """Enable or disable user (audited as user.disable/user.enable with an actor)."""
         user = await self.get_by_id(user_id)
         if not user:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+        before_state = self._user_snapshot(user)
 
         user.is_active = not disabled
 
@@ -482,6 +584,17 @@ class UserService:
             security.pop("disabled_at", None)
 
         user.security = security
+        details: dict[str, Any] = {"disabled": disabled, "username": user.username}
+        if reason is not None:
+            details["reason"] = reason
+        await self._stage_audit(
+            action="user.disable" if disabled else "user.enable",
+            actor_id=actor_id,
+            target_id=str(user.id),
+            details=details,
+            before_state=before_state,
+            after_state=self._user_snapshot(user),
+        )
         await self.db.commit()
         await self.db.refresh(user)
 

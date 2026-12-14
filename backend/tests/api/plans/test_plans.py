@@ -657,9 +657,11 @@ class TestPlansExtended:
         """Admin should permanently delete a plan."""
         with mock.patch("app.api.plans.PlanService") as mock_svc:
             mock_svc.return_value.delete_plan = mock.AsyncMock(return_value=None)
-            response = await client.delete(
+            response = await client.request(
+                "DELETE",
                 f"/api/plans/{uuid_mod.uuid4()}/permanent",
                 headers={"Authorization": f"Bearer {admin_token}"},
+                json={"reason": "retiring the unused legacy plan"},
             )
         assert response.status_code == 200
 
