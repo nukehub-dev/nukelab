@@ -237,7 +237,7 @@ function AdminServersContent({ enableManagement }: { enableManagement: boolean }
           const status = row.getValue('status') as string
           return (
             <StatusBadge
-              status={status as 'running' | 'stopped' | 'pending' | 'error'}
+              status={status as 'running' | 'paused' | 'stopped' | 'pending' | 'error'}
               pulse={status === 'running'}
             />
           )
@@ -581,7 +581,7 @@ function AdminServersContent({ enableManagement }: { enableManagement: boolean }
         <div className="font-medium">{server.name}</div>
         <div className="flex items-center gap-2">
           <StatusBadge
-            status={server.status as 'running' | 'stopped' | 'pending' | 'error'}
+            status={server.status as 'running' | 'paused' | 'stopped' | 'pending' | 'error'}
             pulse={server.status === 'running'}
           />
           <StatusBadge

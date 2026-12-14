@@ -209,6 +209,10 @@ async def finalize_launch_success(
             }
     server.status = "running"
     server.status_reason = None
+    # A fresh generation starts a new billing clock; discard any pause
+    # accounting folded into the replaced generation.
+    server.paused_at = None
+    server.paused_seconds = 0.0
     server.started_at = server.last_activity = server.last_billed_at = utc_now()
     owner = await db.get(User, outcome.owner_id)
     prefs = (owner.preferences or {}) if owner is not None else {}

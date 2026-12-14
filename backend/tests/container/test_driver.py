@@ -112,6 +112,30 @@ class TestErrorMapping:
         container.show.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_pause_and_unpause_container_delegate_to_runtime(self):
+        driver = DockerDriver()
+        driver.client = mock.AsyncMock()
+        container = mock.AsyncMock()
+        driver.client.containers.get = mock.AsyncMock(return_value=container)
+
+        await driver.pause_container("cid")
+        container.pause.assert_awaited_once_with()
+
+        await driver.unpause_container("cid")
+        container.unpause.assert_awaited_once_with()
+
+    @pytest.mark.asyncio
+    async def test_pause_container_maps_docker_error(self):
+        driver = DockerDriver()
+        driver.client = mock.AsyncMock()
+        driver.client.containers.get = mock.AsyncMock(
+            side_effect=aiodocker.DockerError(status=500, data={"message": "daemon down"})
+        )
+        with pytest.raises(ContainerDriverError) as exc_info:
+            await driver.pause_container("cid")
+        assert exc_info.value.status == 500
+
+    @pytest.mark.asyncio
     async def test_start_container_maps_docker_error(self):
         driver = DockerDriver()
         driver.client = mock.AsyncMock()
@@ -195,6 +219,12 @@ class TestDriverWrapperMethods:
 
         mock_container.show = mock.AsyncMock(
             return_value={"State": {"Running": False, "Paused": True}}
+        )
+        assert await driver.get_container_status("cid") == "paused"
+
+        # Real paused containers report Running=True with Paused=True.
+        mock_container.show = mock.AsyncMock(
+            return_value={"State": {"Running": True, "Paused": True, "Status": "paused"}}
         )
         assert await driver.get_container_status("cid") == "paused"
 

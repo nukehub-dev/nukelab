@@ -313,10 +313,13 @@ class ScheduleService:
         outcome_reason: str | None = "not_needed"
         runtime = None
         try:
+            # Paused semantics: start resumes in place, stop stops and
+            # releases reservations, restart unpauses then restarts. The
+            # lifecycle/termination services own those transitions.
             needs_action = (
                 (action == "start" and original_status != "running")
                 or (action == "stop" and original_status != "stopped")
-                or (action == "restart" and original_status == "running")
+                or (action == "restart" and original_status in ("running", "paused"))
             )
             if needs_action:
                 outcome = OUTCOME_FIRED

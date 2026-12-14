@@ -566,6 +566,36 @@ class ServerSpawner:
             logger.exception("Error stopping container")
             return False
 
+    async def pause(self, container_id: str) -> bool:
+        """Freeze a server container. True when paused (or already paused)."""
+        container_client = await self._get_container_client()
+        try:
+            await container_client.pause_container(container_id)
+            return True
+        except ContainerDriverError as exc:
+            if exc.status == 304:
+                return True
+            logger.exception("Error pausing container")
+            return False
+        except Exception:
+            logger.exception("Error pausing container")
+            return False
+
+    async def unpause(self, container_id: str) -> bool:
+        """Thaw a paused server container. True when running (or already running)."""
+        container_client = await self._get_container_client()
+        try:
+            await container_client.unpause_container(container_id)
+            return True
+        except ContainerDriverError as exc:
+            if exc.status == 304:
+                return True
+            logger.exception("Error unpausing container")
+            return False
+        except Exception:
+            logger.exception("Error unpausing container")
+            return False
+
     async def delete(self, container_id: str) -> bool:
         """Delete a server container.
 

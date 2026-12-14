@@ -144,6 +144,16 @@ class VolumeRecoveryRuntime:
                 # as attached.
                 if self._platform_container(info):
                     continue
+                # A paused server's processes are frozen by the cgroup
+                # freezer, so they cannot write the volume while a snapshot
+                # backup captures it. Resuming is refused while a backup
+                # guard is active (see ServerPauseService), which closes the
+                # thaw-mid-capture race.
+                runtime_state = info.get("State")
+                if isinstance(runtime_state, dict) and (
+                    runtime_state.get("Paused") is True or runtime_state.get("Status") == "paused"
+                ):
+                    continue
                 mounts = info.get("Mounts")
                 if not isinstance(mounts, list):
                     raise ValueError("inspection unavailable")

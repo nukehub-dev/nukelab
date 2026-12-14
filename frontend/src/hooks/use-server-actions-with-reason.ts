@@ -93,6 +93,16 @@ export function useServerActionsWithReason() {
     [runWithReason, actions.restartServer]
   )
 
+  const pauseServer = useCallback(
+    (server: Server) => runWithReason(server, actions.pauseServer.mutate, 'pause'),
+    [runWithReason, actions.pauseServer]
+  )
+
+  const resumeServer = useCallback(
+    (server: Server) => runWithReason(server, actions.resumeServer.mutate, 'resume'),
+    [runWithReason, actions.resumeServer]
+  )
+
   const deleteServer = useCallback(
     (server: Server) => runWithReason(server, actions.deleteServer.mutate, 'delete'),
     [runWithReason, actions.deleteServer]
@@ -107,6 +117,8 @@ export function useServerActionsWithReason() {
     startServer,
     stopServer,
     restartServer,
+    pauseServer,
+    resumeServer,
     deleteServer,
     startServerAsync,
     promptAccessReason,

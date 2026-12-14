@@ -8,6 +8,7 @@ import {
   Cpu,
   MemoryStick,
   Play,
+  Pause,
   Square,
   RotateCcw,
   Trash2,
@@ -92,6 +93,8 @@ function ServersPage() {
     startServer,
     stopServer,
     restartServer,
+    pauseServer,
+    resumeServer,
     deleteServer,
     isOperationPending,
   } = useServerActions()
@@ -375,7 +378,7 @@ function ServersPage() {
           const status = row.getValue('status') as string
           return (
             <StatusBadge
-              status={status as 'running' | 'stopped' | 'pending' | 'error'}
+              status={status as 'running' | 'paused' | 'stopped' | 'pending' | 'error'}
               pulse={status === 'running'}
             />
           )
@@ -491,6 +494,21 @@ function ServersPage() {
               )}
               {server.status === 'running' && (
                 <>
+                  <Tooltip
+                    content={isOperationPending(server.id, 'pause') ? 'Pausing...' : 'Pause'}
+                  >
+                    <button
+                      onClick={() => pauseServer.mutate({ serverId: server.id })}
+                      disabled={isOperationPending(server.id, 'pause')}
+                      className="p-1.5 rounded-lg hover:bg-amber-500/10 text-amber-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
+                    >
+                      {isOperationPending(server.id, 'pause') ? (
+                        <RotateCcw className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Pause className="w-4 h-4" />
+                      )}
+                    </button>
+                  </Tooltip>
                   <Tooltip content={isOperationPending(server.id, 'stop') ? 'Stopping...' : 'Stop'}>
                     <button
                       onClick={() => stopServer.mutate({ serverId: server.id })}
@@ -516,6 +534,38 @@ function ServersPage() {
                         <RotateCcw className="w-4 h-4 animate-spin" />
                       ) : (
                         <RotateCcw className="w-4 h-4" />
+                      )}
+                    </button>
+                  </Tooltip>
+                </>
+              )}
+              {server.status === 'paused' && (
+                <>
+                  <Tooltip
+                    content={isOperationPending(server.id, 'resume') ? 'Resuming...' : 'Resume'}
+                  >
+                    <button
+                      onClick={() => resumeServer.mutate({ serverId: server.id })}
+                      disabled={isOperationPending(server.id, 'resume')}
+                      className="p-1.5 rounded-lg hover:bg-emerald-500/10 text-emerald-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
+                    >
+                      {isOperationPending(server.id, 'resume') ? (
+                        <RotateCcw className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Play className="w-4 h-4" />
+                      )}
+                    </button>
+                  </Tooltip>
+                  <Tooltip content={isOperationPending(server.id, 'stop') ? 'Stopping...' : 'Stop'}>
+                    <button
+                      onClick={() => stopServer.mutate({ serverId: server.id })}
+                      disabled={isOperationPending(server.id, 'stop')}
+                      className="p-1.5 rounded-lg hover:bg-amber-500/10 text-amber-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
+                    >
+                      {isOperationPending(server.id, 'stop') ? (
+                        <RotateCcw className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Square className="w-4 h-4" />
                       )}
                     </button>
                   </Tooltip>
@@ -554,6 +604,8 @@ function ServersPage() {
       startServer,
       stopServer,
       restartServer,
+      pauseServer,
+      resumeServer,
       deleteServer,
       confirm,
       openEditDialog,
@@ -668,6 +720,7 @@ function ServersPage() {
       label: 'Status',
       options: [
         { label: 'Running', value: 'running' },
+        { label: 'Paused', value: 'paused' },
         { label: 'Stopped', value: 'stopped' },
         { label: 'Pending', value: 'pending' },
         { label: 'Error', value: 'error' },
@@ -680,7 +733,7 @@ function ServersPage() {
       <div className="flex items-center justify-between">
         <div className="font-medium">{server.name}</div>
         <StatusBadge
-          status={server.status as 'running' | 'stopped' | 'pending' | 'error'}
+          status={server.status as 'running' | 'paused' | 'stopped' | 'pending' | 'error'}
           pulse={server.status === 'running'}
         />
       </div>
@@ -775,6 +828,19 @@ function ServersPage() {
           )}
           {server.status === 'running' && (
             <>
+              <Tooltip content={isOperationPending(server.id, 'pause') ? 'Pausing...' : 'Pause'}>
+                <button
+                  onClick={() => pauseServer.mutate({ serverId: server.id })}
+                  disabled={isOperationPending(server.id, 'pause')}
+                  className="p-1.5 rounded-lg hover:bg-amber-500/10 text-amber-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
+                >
+                  {isOperationPending(server.id, 'pause') ? (
+                    <RotateCcw className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Pause className="w-4 h-4" />
+                  )}
+                </button>
+              </Tooltip>
               <Tooltip content={isOperationPending(server.id, 'stop') ? 'Stopping...' : 'Stop'}>
                 <button
                   data-testid={`stop-server-${server.id}`}
@@ -801,6 +867,36 @@ function ServersPage() {
                     <RotateCcw className="w-4 h-4 animate-spin" />
                   ) : (
                     <RotateCcw className="w-4 h-4" />
+                  )}
+                </button>
+              </Tooltip>
+            </>
+          )}
+          {server.status === 'paused' && (
+            <>
+              <Tooltip content={isOperationPending(server.id, 'resume') ? 'Resuming...' : 'Resume'}>
+                <button
+                  onClick={() => resumeServer.mutate({ serverId: server.id })}
+                  disabled={isOperationPending(server.id, 'resume')}
+                  className="p-1.5 rounded-lg hover:bg-emerald-500/10 text-emerald-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
+                >
+                  {isOperationPending(server.id, 'resume') ? (
+                    <RotateCcw className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Play className="w-4 h-4" />
+                  )}
+                </button>
+              </Tooltip>
+              <Tooltip content={isOperationPending(server.id, 'stop') ? 'Stopping...' : 'Stop'}>
+                <button
+                  onClick={() => stopServer.mutate({ serverId: server.id })}
+                  disabled={isOperationPending(server.id, 'stop')}
+                  className="p-1.5 rounded-lg hover:bg-amber-500/10 text-amber-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
+                >
+                  {isOperationPending(server.id, 'stop') ? (
+                    <RotateCcw className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Square className="w-4 h-4" />
                   )}
                 </button>
               </Tooltip>

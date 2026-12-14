@@ -37,6 +37,7 @@ __all__ = [
     "ServerMetric",
     "ServerPlan",
     "ServerQueue",
+    "ServerSnapshot",
     "ScheduleRunHistory",
     "ServerSchedule",
     "ServerVolume",
@@ -94,6 +95,7 @@ from app.models.server_metric import ServerMetric as ServerMetric
 from app.models.server_plan import ServerPlan as ServerPlan
 from app.models.server_queue import ServerQueue as ServerQueue
 from app.models.server_schedule import ServerSchedule as ServerSchedule
+from app.models.server_snapshot import ServerSnapshot as ServerSnapshot
 from app.models.server_volume import ServerVolume as ServerVolume
 from app.models.shared_workspace import SharedWorkspace as SharedWorkspace
 from app.models.shared_workspace import WorkspaceMember as WorkspaceMember

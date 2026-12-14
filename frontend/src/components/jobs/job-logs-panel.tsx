@@ -6,11 +6,13 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronUp,
+  Download,
   FileText,
   RefreshCw,
   ScrollText,
 } from 'lucide-react'
-import { ApiError } from '../../lib/api'
+import { ApiError, api } from '../../lib/api'
+import { useToastStore } from '../../stores/toast-store'
 import { jobLogStateDescription, jobLogStateLabel } from '../../lib/batch-job'
 import { cn, formatBytes, formatDate } from '../../lib/utils'
 import type { JobLogState, JobLogSummary } from '../../types/batch-job'
@@ -120,6 +122,29 @@ export function JobLogsPanel({ jobId, summary }: { jobId: string; summary: JobLo
             </Button>
           )}
           {open && text && <CopyButton value={text} label="Copy job logs" />}
+          {open && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              aria-label="Download job logs"
+              onClick={async () => {
+                try {
+                  await api.download(`/jobs/${jobId}/logs/download`, `job-${jobId}-logs.txt`)
+                } catch (error) {
+                  useToastStore.getState().addToast({
+                    type: 'error',
+                    title: 'Log download failed',
+                    message: error instanceof Error ? error.message : 'Could not download logs.',
+                    duration: 8000,
+                  })
+                }
+              }}
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              Download
+            </Button>
+          )}
         </div>
       )}
 

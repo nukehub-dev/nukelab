@@ -16,6 +16,25 @@ section.
 
 ### Added
 
+- Server pause/resume: running servers can be paused in place and resumed
+  without losing their container, mounts or GPU devices. Paused servers are
+  not billed hourly compute credits (and paused time is excluded from final
+  billing reconciliation and from idle/max-runtime clocks), but their quota,
+  host-pool and GPU reservations are retained until they are resumed and
+  stopped or stopped directly. Schedules treat start as resume, stop as
+  stop-and-release and restart as unpause-then-restart on paused servers.
+  Externally paused containers are reported with the first-class `paused`
+  status.
+- Composed server snapshots: plans with snapshots enabled can capture a
+  stopped or paused server as verified launch provenance plus one offline
+  backup per mounted volume (`POST /servers/{id}/snapshots`), and restore a
+  ready snapshot to a new server from freshly restored volumes through the
+  approved recreation flow. Deleting a snapshot does not delete its volume
+  backups, which follow normal backup retention.
+- Log downloads: `GET /servers/{id}/logs/download` and
+  `GET /jobs/{id}/logs/download` stream bounded plain-text attachments with
+  the same ownership/scope rules as the JSON log endpoints; the server and
+  job log viewers now download through these endpoints.
 - System webhooks: admins can configure platform webhook endpoints in Admin →
   Settings (job/recovery/alert event families, enable/disable, one-time
   signing secret with rotation, last-delivery status). Deliveries are signed

@@ -316,6 +316,44 @@ def test_failed_billing_does_not_increment_cost_or_force_a_runtime_stop():
     terminate.assert_not_awaited()
 
 
+def test_billing_skips_paused_servers():
+    """Paused servers freeze hourly billing even if a stale scan lists them."""
+    row = server()
+    row.status = "paused"
+    plan = SimpleNamespace(id=uuid.uuid4(), cost_per_hour=10)
+    db = database(rows=[(row, plan)], objects={(Server, row.id): row, (ServerPlan, plan.id): plan})
+    credit = SimpleNamespace(
+        consume_credits=AsyncMock(),
+        get_spendable_balance=AsyncMock(return_value=100),
+    )
+    with (
+        worker_resources(db),
+        patch("app.services.credit_service.CreditService", return_value=credit),
+        patch("app.services.notification_service.NotificationService") as notify,
+        patch("app.tasks._stop_server_with_bookkeeping", new_callable=AsyncMock) as terminate,
+    ):
+        output = tasks.process_nuke_billing.run()
+    assert output == "Billed 0 servers, stopped 0 servers"
+    credit.consume_credits.assert_not_awaited()
+    credit.get_spendable_balance.assert_not_awaited()
+    notify.assert_not_called()
+    terminate.assert_not_awaited()
+
+
+def test_auto_stop_skips_paused_servers():
+    """Max-runtime enforcement must not stop a paused (frozen-clock) server."""
+    row = server()
+    row.status = "paused"
+    db = database(rows=[row], objects={(Server, row.id): row})
+    with (
+        worker_resources(db),
+        patch("app.tasks._stop_server_with_bookkeeping", new_callable=AsyncMock) as terminate,
+    ):
+        output = tasks.enforce_auto_stop.run()
+    assert output == "Stopped 0 servers"
+    terminate.assert_not_awaited()
+
+
 def test_queue_worker_uses_dispatcher_summary_without_upfront_credit_or_legacy_scan():
     summary = QueueDispatchResult(scanned=6, started=2, waiting=1, expired=3, recovery_required=1)
     with (
