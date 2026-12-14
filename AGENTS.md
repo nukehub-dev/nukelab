@@ -159,8 +159,8 @@ Notes:
 - Cut a release with `scripts/bump-version.sh X.Y.Z` — it syncs `VERSION`,
   `frontend/package.json`, `frontend/package-lock.json`, and `CHANGELOG.md`
   (the backend version is dynamic via `APP_VERSION`;
-  `backend/app/version.py` stays `0.0.0-dev`), then prints the commit/tag/push
-  commands (it never runs them).
+  `backend/app/version.py` stays `0.0.0-dev`), then prints the commit/signed-tag/push
+  commands (`git tag -s ...`, matching the SSH-signed v2.4.x tags; it never runs them).
 - Pushing a `v*.*.*` tag triggers two workflows: `CI/CD` builds and pushes the
   release images (backend, frontend, auth-sidecar, volume-helper, base,
   conda-base, workspace, dev), and `Release` creates a **draft** GitHub Release. The release body is
@@ -313,8 +313,9 @@ The security command supports optional supply-chain checks:
   `Security Gate`; branch protection must require `Security Gate` for merge
   blocking.
 - `./nukelabctl security --signed-commits` — fail if the current branch contains
-  unsigned commits. CI uses a range-scoped check and keeps it advisory until
-  maintainers can sign.
+  unsigned commits. CI uses a range-scoped check (PR base..head, push
+  before..after) and keeps it advisory until maintainers can sign, so legacy
+  unsigned history is excluded by ranging.
 - `./nukelabctl security --sbom` — generate ad-hoc CycloneDX SBOMs under
   `backend/reports/security/sbom/`. Tagged release CI uses the deterministic
   `scripts/security/generate-release-sbom.sh`, then publishes and verifies

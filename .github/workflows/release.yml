@@ -66,8 +66,8 @@ jobs:
             echo "### Attestations"
             echo ""
             echo "On a successful tagged CI/CD run, build provenance and CycloneDX SBOM attestations"
-            echo "are published for every image above. The release workflow then verifies all application"
-            echo "images and the environment base image with \`gh attestation verify\`. No SLSA level is claimed."
+            echo "are published for every image above. The release workflow then verifies every image above"
+            echo "(all applications and all environment images) with \`gh attestation verify\`. No SLSA level is claimed."
             echo ""
             echo '```bash'
             echo "gh attestation verify oci://ghcr.io/${{ github.repository_owner }}/nukelab-backend@sha256:<digest> --repo ${{ github.repository }}"
@@ -175,9 +175,10 @@ jobs:
             nukelab-backend \
             nukelab-frontend \
             nukelab-auth-sidecar \
-            nukelab-volume-helper; do
+            nukelab-volume-helper \
+            nukelab-environment-base \
+            nukelab-environment-conda-base \
+            nukelab-environment-workspace \
+            nukelab-environment-dev; do
             verify_image "$image"
           done
-
-          # One environment image is enough for the 2.3.0 release gate.
-          verify_image nukelab-environment-base

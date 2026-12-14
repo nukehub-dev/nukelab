@@ -14,6 +14,21 @@ section.
 
 ## [Unreleased]
 
+### Changed
+
+- Signed-commit CI now checks only the event range (pull-request base..head or
+  push before..after) instead of full branch history, so legacy unsigned
+  commits are excluded; the check remains advisory until PENT-NKL-007 signing
+  adoption and branch protection are enabled.
+- Release attestation verification now covers all eight published images,
+  including every environment image, and `scripts/bump-version.sh` prints a
+  signed tag command (`git tag -s`).
+
+### Added
+
+- Hermetic shell regressions cover the signed-commit, base-image pinning, and
+  base-image drift helpers.
+
 ## [2.4.1] - 2026-12-12
 
 ### Added
