@@ -348,7 +348,13 @@ The security command supports optional supply-chain checks:
 - `./nukelabctl security --sbom` — generate ad-hoc CycloneDX SBOMs under
   `backend/reports/security/sbom/`. Tagged release CI uses the deterministic
   `scripts/security/generate-release-sbom.sh`, then publishes and verifies
-  build-provenance and SBOM attestations for every release image.
+  build-provenance and SBOM attestations for every release image. Tagged
+  release CI also keyless-signs every image by digest with Cosign
+  (SHA-pinned `sigstore/cosign-installer`, GitHub OIDC, no secrets) in
+  `ci.yml` / the build-environment composite action, and the release
+  verification job fail-closed verifies those signatures
+  (`--certificate-identity-regexp` bound to `ci.yml` plus the GitHub
+  Actions issuer) alongside the `gh` attestations.
 
 The local command keeps these checks off by default because they require
 process or registry changes.

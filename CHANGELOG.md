@@ -66,6 +66,13 @@ section.
   events (`server.started`, `server.stopped`, `server.failed`) now emit to
   `notify_servers` endpoints after the lifecycle commit, with payloads
   bounded to the server id, state, and outcome code.
+- Cosign image signing: tagged release builds now keyless-sign all eight
+  GHCR images (backend, frontend, auth-sidecar, volume-helper, and the four
+  environment images) by digest with Cosign via GitHub OIDC (no secrets),
+  alongside the build-provenance/SBOM attestations. The release workflow
+  verifies every signature fail-closed, bound to this repo's CI workflow
+  identity and the GitHub Actions issuer. First live verification happens
+  on the next tagged release.
 - Scoped workload secrets pilot for batch jobs (disabled by default):
   owners can store named secrets (optionally scoped to one environment
   template) through JWT-only `POST/GET /workload-secrets` routes with
