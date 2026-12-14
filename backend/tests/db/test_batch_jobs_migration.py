@@ -23,7 +23,8 @@ PLAN_AVAILABILITY = "a3b8c1d4e5f6"
 HEAD_REVISION = "d42cf30ea917"
 ACCOUNT_REVISION = "b8c4a2f19d03"
 SCHEDULING_REVISION = "c7e5a9b2d814"
-ARTIFACTS_REVISION = "c3f9a8d2e517"
+DECLARED_OUTPUTS_REVISION = "c3f9a8d2e517"
+ARTIFACTS_REVISION = "d4e8f1a2b603"
 
 REQUIRED_JOB_COLUMNS = {
     "user_id",
@@ -308,7 +309,8 @@ def test_batch_job_migration_upgrade_downgrade_and_reupgrade(migration_database)
     assert script.get_revision(HEAD_REVISION).down_revision == PLAN_AVAILABILITY
     assert script.get_revision(ACCOUNT_REVISION).down_revision == HEAD_REVISION
     assert script.get_revision(SCHEDULING_REVISION).down_revision == ACCOUNT_REVISION
-    assert script.get_revision(ARTIFACTS_REVISION).down_revision == SCHEDULING_REVISION
+    assert script.get_revision(DECLARED_OUTPUTS_REVISION).down_revision == SCHEDULING_REVISION
+    assert script.get_revision(ARTIFACTS_REVISION).down_revision == DECLARED_OUTPUTS_REVISION
     assert script.get_revision(PLAN_AVAILABILITY).down_revision == BEFORE_PLAN_AVAILABILITY
     assert script.get_revision(BEFORE_PLAN_AVAILABILITY).down_revision == ADMISSION_REVISION
 

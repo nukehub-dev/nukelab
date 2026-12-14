@@ -35,6 +35,14 @@ from app.core.time_utils import utc_now
 from app.models.batch_job import ACTIVE_JOB_STATES, TERMINAL_JOB_STATES, BatchJob
 from app.models.volume import Volume
 from app.models.worker_heartbeat import WorkerHeartbeat
+from app.models.workload_secret import (
+    USE_AUTHORIZED,
+    USE_CLEANED,
+    USE_DELIVERED,
+    USE_FAILED,
+    USE_STAGED,
+    BatchJobSecretUse,
+)
 from app.services.admission_service import acquire_admission_lock
 from app.services.batch_job_admission_service import (
     BatchJobAdmissionService,
@@ -659,6 +667,23 @@ class BatchJobFinalizer:
             job.last_cleanup_at = now
             if outcome.complete:
                 job.cleanup_state = CLEANUP_COMPLETE
+                # The secret lived only inside the removed container, so a
+                # complete cleanup is the proof it is gone. Never-staged pins
+                # end failed (nothing was delivered); staged/delivered pins
+                # end cleaned. Cleanup failure leaves the row untouched.
+                secret_use = await self.db.scalar(
+                    select(BatchJobSecretUse)
+                    .where(BatchJobSecretUse.job_id == job_id)
+                    .execution_options(populate_existing=True)
+                )
+                if secret_use is not None:
+                    if secret_use.state in (USE_STAGED, USE_DELIVERED):
+                        secret_use.state = USE_CLEANED
+                    elif secret_use.state == USE_AUTHORIZED:
+                        secret_use.state = USE_FAILED
+                    if secret_use.state in (USE_CLEANED, USE_FAILED):
+                        secret_use.cleaned_at = now
+                        secret_use.updated_at = now
             job.updated_at = now
             if not outcome.complete:
                 logger.warning(

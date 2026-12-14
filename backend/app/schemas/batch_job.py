@@ -99,6 +99,8 @@ class BatchJobCloneRequest(BaseModel):
     max_runtime_seconds: int | None = None
     scheduled_for: datetime | None = None
     outputs: list[str] | None = None
+    # When set, the clone pins this secret instead of the source job's pin.
+    secret_id: UUID | None = None
 
     @field_validator("outputs", mode="before")
     @classmethod
@@ -123,6 +125,9 @@ class BatchJobSubmitRequest(BaseModel):
     # produce. Frozen at submission; the finalizer records exists/size
     # evidence for each at the terminal transition.
     outputs: list[str] = Field(default_factory=list, max_length=MAX_DECLARED_OUTPUTS)
+    # Optional owner-scoped workload secret. Only the logical id enters the
+    # request fingerprint; the resolved version is pinned server-side.
+    secret_id: UUID | None = None
 
     @field_validator("outputs", mode="before")
     @classmethod
@@ -277,6 +282,15 @@ class BatchJobListResponse(BaseModel):
     next_cursor: str | None = None
 
 
+class JobSecretSummary(BaseModel):
+    """Metadata-only reference to the secret pinned for one job."""
+
+    id: UUID
+    name: str
+    version: int
+    state: str
+
+
 class BatchJobDetail(BaseModel):
     id: UUID
     name: str
@@ -303,6 +317,7 @@ class BatchJobDetail(BaseModel):
     billing: JobBilling
     declared_outputs: list[str] = Field(default_factory=list)
     output_evidence: list[JobOutputEvidence] = Field(default_factory=list)
+    secret: JobSecretSummary | None = None
 
 
 class JobLogsResponse(BaseModel):

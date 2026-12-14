@@ -137,6 +137,13 @@ export interface JobOutputEvidence {
   size_bytes: number | null
 }
 
+export interface JobSecretSummary {
+  id: string
+  name: string
+  version: number
+  state: string
+}
+
 export interface JobDetail {
   id: string
   name: string
@@ -163,6 +170,7 @@ export interface JobDetail {
   billing: JobBilling
   declared_outputs: string[]
   output_evidence: JobOutputEvidence[]
+  secret: JobSecretSummary | null
 }
 
 export interface JobLogs {
@@ -200,6 +208,8 @@ export interface CreateJobRequest {
   /** ISO instant; omit/null submits immediately, a future value creates a dormant scheduled job. */
   scheduled_for?: string | null
   outputs?: string[]
+  /** Logical workload-secret id; the server pins the current version. */
+  secret_id?: string | null
 }
 
 export interface JobSchedule {
@@ -279,6 +289,7 @@ export type JobErrorCode =
   | 'runtime_unverifiable'
   | 'scheduled_for_in_past'
   | 'job_schedule_not_found'
+  | 'secret_unavailable'
 
 export type JobFormField =
   | 'name'
@@ -289,3 +300,4 @@ export type JobFormField =
   | 'max_runtime_seconds'
   | 'scheduled_for'
   | 'outputs'
+  | 'secret_id'

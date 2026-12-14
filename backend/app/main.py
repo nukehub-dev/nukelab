@@ -47,6 +47,7 @@ from app.api import (
     users,
     volume_backups,
     volumes,
+    workload_secrets,
     workspaces,
 )
 from app.core.shutdown import get_shutdown_coordinator
@@ -308,6 +309,7 @@ app.include_router(server_provenance.router, prefix="/servers", tags=["server-pr
 app.include_router(servers.router, prefix="/servers", tags=["servers"])
 app.include_router(server_queue.router, prefix="/server-queue", tags=["server-queue"])
 app.include_router(jobs.router, prefix="/jobs", tags=["jobs"])
+app.include_router(workload_secrets.router, prefix="/workload-secrets", tags=["workload-secrets"])
 app.include_router(tokens.router, prefix="/tokens", tags=["tokens"])
 app.include_router(credits.router, prefix="/credits", tags=["credits"])
 app.include_router(credit_requests.router, prefix="/credit-requests", tags=["credit-requests"])

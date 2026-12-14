@@ -38,6 +38,7 @@ from app.models.server_plan import ServerPlan
 from app.models.user import User
 from app.models.volume import Volume
 from app.models.volume_operation import VolumeOperation
+from app.models.workload_secret import USE_AUTHORIZED, USE_FAILED, BatchJobSecretUse
 from app.schemas.environment_manifest import ImageIdentity
 from app.services.admission_service import acquire_admission_lock
 from app.services.batch_job_evidence import ExecutionDisposition, JobExecutionEvidence
@@ -69,6 +70,10 @@ from app.services.volume_operation_service import (
     VolumeOperationError,
     acquire_volume_operations,
     transition_volume_operation,
+)
+from app.services.workload_secret_service import (
+    SecretPinUnavailable,
+    validate_pinned_secret,
 )
 
 _RESERVED_JOB_STATES = tuple(state for state in ACTIVE_JOB_STATES if state != "queued")
@@ -413,8 +418,21 @@ class BatchJobAdmissionService:
             job.billing_state = RELEASED
             job.charged_credits = 0
 
+    async def _mark_secret_use_terminal(self, job: BatchJob, now) -> None:
+        """A queued job failing before reservation never received its secret."""
+        use = await self.db.scalar(
+            select(BatchJobSecretUse)
+            .where(BatchJobSecretUse.job_id == job.id)
+            .execution_options(populate_existing=True)
+        )
+        if use is not None and use.state == USE_AUTHORIZED:
+            use.state = USE_FAILED
+            use.cleaned_at = now
+            use.updated_at = now
+
     async def _fail_job(self, job: BatchJob, reason: str, proof_class: str, now) -> None:
         await self._release_hold(job)
+        await self._mark_secret_use_terminal(job, now)
         job.state = "failed"
         job.outcome_code = "failed"
         job.reason_code = reason
@@ -427,6 +445,7 @@ class BatchJobAdmissionService:
 
     async def _expire_job(self, job: BatchJob, now) -> None:
         await self._release_hold(job)
+        await self._mark_secret_use_terminal(job, now)
         job.state = "expired"
         job.outcome_code = "expired"
         job.reason_code = "queue_expired"
@@ -597,6 +616,20 @@ class BatchJobAdmissionService:
                 or str(template.id) != str(snapshot_environment_id)
             ):
                 await self._fail_job(job, "revision_unavailable", _POLICY_PROOF, now)
+                return None
+
+            # Secret pin revalidation under the admission lock: a secret
+            # revoked/rotated or re-scoped since submission fails the queued
+            # job truthfully before any reservation or runtime exists.
+            try:
+                await validate_pinned_secret(
+                    self.db,
+                    job_id=job.id,
+                    owner_id=job.user_id,
+                    template_id=revision.template_id,
+                )
+            except SecretPinUnavailable:
+                await self._fail_job(job, "secret_unavailable", _POLICY_PROOF, now)
                 return None
 
             current_runtime = _parse_identity(revision.runtime_identity)

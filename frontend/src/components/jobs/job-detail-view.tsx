@@ -14,6 +14,7 @@ import {
   FolderOpen,
   HardDrive,
   Info,
+  KeyRound,
   Layers,
   MemoryStick,
   Play,
@@ -535,6 +536,28 @@ function OutputsSection({ job }: { job: JobDetail }) {
   )
 }
 
+function SecretSection({ job }: { job: JobDetail }) {
+  if (!job.secret) return null
+  return (
+    <DetailSection title="Workload secret" icon={KeyRound}>
+      <dl className="space-y-3">
+        <DetailField label="Secret">
+          <span className="font-medium">{job.secret.name}</span>{' '}
+          <span className="text-muted-foreground">version {job.secret.version}</span>
+        </DetailField>
+        <DetailField label="Delivery state">{job.secret.state}</DetailField>
+        <DetailField label="Delivered to" mono>
+          /tmp/.nukelab-secret/secret
+        </DetailField>
+      </dl>
+      <p className="mt-3 text-xs text-muted-foreground">
+        Only this metadata reference is recorded. The secret value was delivered inside the runtime
+        just before start and is removed with the container.
+      </p>
+    </DetailSection>
+  )
+}
+
 function CommandSection({ job }: { job: JobDetail }) {
   return (
     <DetailSection title="Command" icon={Terminal}>
@@ -800,6 +823,7 @@ export function JobDetailView({ jobId }: { jobId: string }) {
             <EnvironmentSection job={job.data} />
             <PlanSection job={job.data} />
             <VolumeSection job={job.data} />
+            <SecretSection job={job.data} />
             <OutputsSection job={job.data} />
             <TimelineSection job={job.data} />
           </div>
