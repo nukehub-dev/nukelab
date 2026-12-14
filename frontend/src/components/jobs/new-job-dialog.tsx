@@ -33,6 +33,8 @@ import {
   parseJobArgs,
   scheduledForError,
   scheduledForFromLocalInput,
+  parseDeclaredOutputs,
+  validateDeclaredOutputs,
   validateJobArgv,
   type JobRuntimeUnit,
 } from '../../lib/batch-job'
@@ -73,6 +75,7 @@ interface JobFormState {
   volumeId: string
   executable: string
   argsText: string
+  outputsText: string
   runtimeValue: string
   runtimeUnit: JobRuntimeUnit
   scheduledEnabled: boolean
@@ -94,6 +97,7 @@ function emptyForm(capabilities: JobCapabilities): JobFormState {
     volumeId: '',
     executable: '',
     argsText: '',
+    outputsText: '',
     runtimeValue: runtime.value,
     runtimeUnit: runtime.unit,
     scheduledEnabled: false,
@@ -115,6 +119,7 @@ function formFromInitialValues(initial: CreateJobRequest): JobFormState {
     volumeId: initial.volume_id ?? '',
     executable: argv[0] ?? '',
     argsText: argv.slice(1).join('\n'),
+    outputsText: (initial.outputs ?? []).join('\n'),
     runtimeValue: runtime.value,
     runtimeUnit: runtime.unit,
     scheduledEnabled: scheduledInFuture,
@@ -277,9 +282,11 @@ export function NewJobDialog({
                 ? 'argv'
                 : key === 'scheduledFor' || key === 'scheduledEnabled'
                   ? 'scheduled_for'
-                  : key === 'name'
-                    ? 'name'
-                    : null
+                  : key === 'outputsText'
+                    ? 'outputs'
+                    : key === 'name'
+                      ? 'name'
+                      : null
     if (!field) return
     setFieldErrors((current) => {
       if (!current[field]) return current
@@ -327,6 +334,10 @@ export function NewJobDialog({
       if (argvError) errors.argv = argvError
     }
 
+    const outputs = parseDeclaredOutputs(form.outputsText)
+    const outputsError = validateDeclaredOutputs(outputs)
+    if (outputsError) errors.outputs = outputsError
+
     if (!Number.isFinite(runtimeSeconds) || runtimeSeconds <= 0) {
       errors.max_runtime_seconds = 'Enter a positive duration.'
     } else if (runtimeSeconds < MIN_JOB_RUNTIME_SECONDS) {
@@ -352,6 +363,7 @@ export function NewJobDialog({
       argv,
       max_runtime_seconds: runtimeSeconds,
       scheduled_for: form.scheduledEnabled ? scheduledForFromLocalInput(form.scheduledFor) : null,
+      outputs,
     }
   }
 
@@ -691,6 +703,30 @@ export function NewJobDialog({
               One argument per line. Quoting, pipes, globs and variable expansion are not parsed.
             </p>
             <FieldMessage id={argvErrorId} message={fieldErrors.argv} />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label htmlFor="job-outputs">Declared outputs (optional)</Label>
+            <Textarea
+              id="job-outputs"
+              data-testid="job-outputs"
+              value={form.outputsText}
+              autoResize={false}
+              spellCheck={false}
+              rows={3}
+              placeholder={'results/out.json\nsummary.csv'}
+              className="min-h-20 font-mono text-xs"
+              aria-invalid={!!fieldErrors.outputs}
+              aria-describedby={fieldErrors.outputs ? 'job-outputs-error' : 'job-outputs-help'}
+              onChange={(event) => update('outputsText', event.target.value)}
+            />
+            <p id="job-outputs-help" className="text-xs text-muted-foreground">
+              One file per line, as a path relative to <code className="font-mono">/work</code> (for
+              example <code className="font-mono">results/out.json</code>). When the job finishes,
+              NukeLab records whether each declared file exists and its size, and links it from the
+              job page.
+            </p>
+            <FieldMessage id="job-outputs-error" message={fieldErrors.outputs} />
           </div>
 
           <div className="space-y-1.5">

@@ -52,6 +52,7 @@ from app.services.environment_revision_service import (
     RevisionUnavailable,
 )
 from app.services.environment_service import EnvironmentService
+from app.services.job_output_evidence import collect_output_evidence
 from app.services.plan_service import PlanService
 from app.services.quota_service import QuotaService
 from app.services.registry_artifact_service import RegistryArtifactService
@@ -918,6 +919,26 @@ class BatchJobAdmissionService:
                 executor_terminated=True,
             )
 
+    async def _record_output_evidence(self, job: BatchJob) -> None:
+        """Stat declared outputs while the job still holds the volume guard.
+
+        Called only on a proof-backed terminal transition, before the guard
+        is released, so the evidence describes the frozen volume. Rows that
+        stay in recovery or have rejected proof never reach this helper.
+        """
+        if getattr(job, "output_evidence", None) is not None:
+            return
+        declared = list(getattr(job, "declared_outputs", None) or [])
+        if not declared:
+            job.output_evidence = []
+            return
+        volume_name = None
+        if job.volume_id is not None:
+            volume_name = await self.db.scalar(
+                select(Volume.name).where(Volume.id == job.volume_id)
+            )
+        job.output_evidence = collect_output_evidence(volume_name, declared)
+
     async def _write_terminal_log(
         self,
         job: BatchJob,
@@ -1094,6 +1115,7 @@ class BatchJobAdmissionService:
             if job.state in _TERMINAL_JOB_STATES:
                 job.updated_at = utc_now()
                 await self._settle_billing(job, execution_evidence=execution_evidence)
+                await self._record_output_evidence(job)
                 await self._release_volume_guard(job, succeeded=job.outcome_code == "succeeded")
                 job.reservation_active = False
                 return job
@@ -1115,6 +1137,7 @@ class BatchJobAdmissionService:
             job.state_changed_at = now
             job.reservation_active = False
             job.updated_at = now
+            await self._record_output_evidence(job)
             await self._release_volume_guard(job, succeeded=state == "succeeded")
             await self._write_terminal_log(
                 job,

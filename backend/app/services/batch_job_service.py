@@ -56,6 +56,7 @@ from app.schemas.batch_job import (
     JobLimits,
     JobLogsResponse,
     JobLogSummary,
+    JobOutputEvidence,
     JobPlanSummary,
     JobResult,
     JobRuntimeLimits,
@@ -74,6 +75,7 @@ from app.services.environment_revision_service import (
     RevisionUnavailable,
 )
 from app.services.environment_service import EnvironmentService
+from app.services.job_output_evidence import validate_declared_outputs
 from app.services.plan_service import PlanService
 from app.services.resource_pool_service import ResourcePoolService
 from app.services.storage_capability_service import StorageCapabilityService
@@ -222,6 +224,7 @@ def _canonical_request_payload(
     argv: list[str],
     max_runtime_seconds: int,
     scheduled_for: datetime | None = None,
+    outputs: list[str] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "name": name,
@@ -230,6 +233,7 @@ def _canonical_request_payload(
         "volume_id": str(volume_id),
         "argv": list(argv),
         "max_runtime_seconds": max_runtime_seconds,
+        "outputs": list(outputs or []),
     }
     # Immediate submissions keep the historical fingerprint byte-for-byte, so
     # replays of pre-scheduling rows still match. Scheduled submissions
@@ -422,6 +426,7 @@ class BatchJobService:
         key = self._validate_idempotency_key(idempotency_key)
         name = self._validate_name(request.name)
         argv = self._validate_argv(request.argv)
+        outputs = self._validate_outputs(getattr(request, "outputs", None))
         max_runtime_seconds = self._validate_runtime(request.max_runtime_seconds)
         scheduled_for = _normalize_scheduled_for(request.scheduled_for)
         fingerprint = _request_fingerprint(
@@ -433,6 +438,7 @@ class BatchJobService:
                 argv=argv,
                 max_runtime_seconds=max_runtime_seconds,
                 scheduled_for=scheduled_for,
+                outputs=outputs,
             )
         )
         key_hash = _idempotency_key_hash(key)
@@ -473,6 +479,8 @@ class BatchJobService:
             plan_id=plan.id,
             volume_id=volume.id,
             argv=argv,
+            declared_outputs=outputs,
+            output_evidence=None,
             max_runtime_seconds=max_runtime_seconds,
             state="queued",
             # Dormant scheduled jobs carry no queue deadline and no credit
@@ -585,6 +593,12 @@ class BatchJobService:
         if value <= now:
             raise JobError("scheduled_for_in_past", 422, field="scheduled_for")
         return value
+
+    def _validate_outputs(self, value) -> list[str]:
+        try:
+            return validate_declared_outputs(value)
+        except ValueError as exc:
+            raise JobError("invalid_request", 422, field="outputs") from exc
 
     def _validate_runtime(self, value: int | None) -> int:
         if value is None:
@@ -912,6 +926,11 @@ class BatchJobService:
                 else source.max_runtime_seconds
             ),
             scheduled_for=overrides.scheduled_for,
+            outputs=(
+                list(overrides.outputs)
+                if overrides.outputs is not None
+                else list(getattr(source, "declared_outputs", None) or [])
+            ),
         )
         key = idempotency_key or f"clone-{uuid.uuid4()}"
         return await self.submit(user, key, submit_request)
@@ -1034,6 +1053,32 @@ def _effective_log_state(job: BatchJob, payload: BatchJobLog | None) -> str:
     return "pending"
 
 
+def _declared_outputs(job: BatchJob) -> list[str]:
+    raw = getattr(job, "declared_outputs", None)
+    if not isinstance(raw, list):
+        return []
+    return [entry for entry in raw if isinstance(entry, str)][:50]
+
+
+def _output_evidence(job: BatchJob) -> list[JobOutputEvidence]:
+    raw = getattr(job, "output_evidence", None)
+    if not isinstance(raw, list):
+        return []
+    evidence: list[JobOutputEvidence] = []
+    for entry in raw[:50]:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            continue
+        size = entry.get("size_bytes")
+        evidence.append(
+            JobOutputEvidence(
+                path=entry["path"],
+                exists=entry.get("exists") is True,
+                size_bytes=int(size) if isinstance(size, int) and size >= 0 else None,
+            )
+        )
+    return evidence
+
+
 def _result(job: BatchJob) -> JobResult | None:
     if job.state not in _TERMINAL_STATES or not job.outcome_code:
         return None
@@ -1129,6 +1174,8 @@ def _detail(
             state=job.billing_state or "none",
             unpaid=max(0, int(unpaid)),
         ),
+        declared_outputs=_declared_outputs(job),
+        output_evidence=_output_evidence(job),
     )
 
 

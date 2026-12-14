@@ -10,6 +10,8 @@ import {
   Clock,
   Copy as CopyIcon,
   Cpu,
+  Download,
+  FolderOpen,
   HardDrive,
   Info,
   Layers,
@@ -23,9 +25,11 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react'
-import { ApiError } from '../../lib/api'
+import { ApiError, api } from '../../lib/api'
 import {
   canCancelJob,
+  declaredOutputFileName,
+  declaredOutputFolder,
   formatJobCredits,
   jobErrorMessage,
   jobOutcomeLabel,
@@ -402,6 +406,13 @@ function VolumeSection({ job }: { job: JobDetail }) {
           {job.volume.available ? (
             <Link
               to="/volumes"
+              search={{
+                volume: job.volume.id,
+                path:
+                  (job.declared_outputs ?? []).length > 0
+                    ? declaredOutputFolder(job.declared_outputs[0]) || undefined
+                    : undefined,
+              }}
               className="inline-flex items-center gap-1.5 text-sm font-medium text-primary underline-offset-4 hover:underline"
             >
               Open output volume
@@ -416,6 +427,109 @@ function VolumeSection({ job }: { job: JobDetail }) {
         </div>
       ) : (
         <p className="text-sm text-muted-foreground">No output volume is recorded for this job.</p>
+      )}
+    </DetailSection>
+  )
+}
+
+function OutputsSection({ job }: { job: JobDetail }) {
+  const declared = job.declared_outputs ?? []
+  const evidenceByPath = new Map((job.output_evidence ?? []).map((item) => [item.path, item]))
+  const volumeId = job.volume?.id
+  const volumeAvailable = job.volume?.available === true && !!volumeId
+  const [downloadingPath, setDownloadingPath] = useState<string | null>(null)
+
+  const downloadOutput = async (path: string) => {
+    if (!volumeId) return
+    setDownloadingPath(path)
+    try {
+      await api.download(
+        `/volumes/${volumeId}/download?path=${encodeURIComponent(path)}`,
+        declaredOutputFileName(path)
+      )
+    } catch (error) {
+      useToastStore.getState().addToast({
+        type: 'error',
+        title: 'Download failed',
+        message: error instanceof Error ? error.message : 'Unknown error',
+        duration: 8000,
+      })
+    } finally {
+      setDownloadingPath(null)
+    }
+  }
+
+  return (
+    <DetailSection title="Declared outputs" icon={FolderOpen}>
+      {declared.length === 0 ? (
+        <p className="text-sm text-muted-foreground">
+          No outputs were declared for this job. Files under{' '}
+          <code className="font-mono">/work</code> are still on the output volume.
+        </p>
+      ) : (
+        <div className="space-y-2">
+          <p className="text-xs text-muted-foreground">
+            Paths are relative to <code className="font-mono">/work</code>. Existence and size are
+            recorded when the job reaches a proven terminal result.
+          </p>
+          <ul className="space-y-1.5" aria-label="Declared output files">
+            {declared.map((path) => {
+              const evidence = evidenceByPath.get(path)
+              const folder = declaredOutputFolder(path)
+              return (
+                <li
+                  key={path}
+                  className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-border/50 bg-surface/50 px-2.5 py-1.5"
+                >
+                  <code className="min-w-0 break-all font-mono text-xs">{path}</code>
+                  {evidence ? (
+                    evidence.exists ? (
+                      <span className="text-xs text-emerald-400">
+                        {evidence.size_bytes !== null
+                          ? formatBytes(evidence.size_bytes)
+                          : 'Present'}
+                      </span>
+                    ) : (
+                      <span role="status" className="text-xs text-amber-400">
+                        Missing
+                      </span>
+                    )
+                  ) : (
+                    <span className="text-xs text-muted-foreground">Not recorded yet</span>
+                  )}
+                  {volumeAvailable && evidence?.exists && (
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1 text-xs font-medium text-primary underline-offset-4 hover:underline disabled:opacity-50"
+                      disabled={downloadingPath === path}
+                      onClick={() => void downloadOutput(path)}
+                    >
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      Download
+                    </button>
+                  )}
+                  {volumeAvailable && (
+                    <Link
+                      to="/volumes"
+                      search={{ volume: volumeId, path: folder || undefined }}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-primary underline-offset-4 hover:underline"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                      Open in volume
+                      <span className="sr-only"> folder for {path}</span>
+                    </Link>
+                  )}
+                </li>
+              )
+            })}
+          </ul>
+          {!volumeAvailable && declared.length > 0 && (
+            <p role="status" className="text-xs text-amber-400">
+              The output volume is no longer available to this account, so these files cannot be
+              downloaded here.
+            </p>
+          )}
+        </div>
       )}
     </DetailSection>
   )
@@ -686,6 +800,7 @@ export function JobDetailView({ jobId }: { jobId: string }) {
             <EnvironmentSection job={job.data} />
             <PlanSection job={job.data} />
             <VolumeSection job={job.data} />
+            <OutputsSection job={job.data} />
             <TimelineSection job={job.data} />
           </div>
 

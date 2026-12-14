@@ -139,7 +139,11 @@ const JOB_FORM_FIELDS: readonly JobFormField[] = [
   'argv',
   'max_runtime_seconds',
   'scheduled_for',
+  'outputs',
 ]
+
+export const MAX_DECLARED_OUTPUTS = 50
+export const MAX_DECLARED_OUTPUT_PATH_BYTES = 1024
 
 const JOB_ERROR_COPY: Record<string, string> = {
   feature_disabled: 'Batch job submission is disabled on this deployment.',
@@ -284,6 +288,8 @@ export function jobFieldLabel(field: JobFormField): string {
       return 'Maximum runtime'
     case 'scheduled_for':
       return 'Start time'
+    case 'outputs':
+      return 'Declared outputs'
   }
 }
 
@@ -337,6 +343,7 @@ export function jobInitialValuesFromDetail(job: {
   volume: { id: string } | null
   argv: readonly string[]
   limits: { max_runtime_seconds: number }
+  declared_outputs?: readonly string[]
 }): CreateJobRequest {
   return {
     name: job.name,
@@ -345,6 +352,7 @@ export function jobInitialValuesFromDetail(job: {
     volume_id: job.volume?.id ?? '',
     argv: [...job.argv],
     max_runtime_seconds: job.limits.max_runtime_seconds,
+    outputs: [...(job.declared_outputs ?? [])],
   }
 }
 
@@ -360,6 +368,59 @@ export function jobPollInterval(
 /** Parse the argument textarea literally: one argument per line, no shell parsing. */
 export function parseJobArgs(text: string): string[] {
   return text.split(/\r\n|\n|\r/).filter((line) => line.trim().length > 0)
+}
+
+/** Parse declared output paths: one volume-relative path per line, trimmed. */
+export function parseDeclaredOutputs(text: string): string[] {
+  return text
+    .split(/\r\n|\n|\r/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+}
+
+/**
+ * Mirror of the backend declared-output contract: at most 50 relative POSIX
+ * file paths under /work, each at most 1024 UTF-8 bytes, with no empty,
+ * '.' or '..' components, backslashes, drive prefixes or control characters.
+ */
+export function validateDeclaredOutputs(outputs: readonly string[]): string | null {
+  if (outputs.length > MAX_DECLARED_OUTPUTS) {
+    return `Declare at most ${MAX_DECLARED_OUTPUTS} outputs.`
+  }
+  for (const output of outputs) {
+    if (!output || output !== output.trim()) {
+      return 'Each declared output must be a non-empty relative path.'
+    }
+    if (output.includes('\\') || output.includes('\0') || /^[A-Za-z]:/.test(output)) {
+      return 'Declared outputs must use relative paths with forward slashes.'
+    }
+    if (output.startsWith('/') || output.endsWith('/')) {
+      return 'Declare files relative to /work, without a leading or trailing slash.'
+    }
+    if (utf8ByteLength(output) > MAX_DECLARED_OUTPUT_PATH_BYTES) {
+      return 'A declared output path is too long.'
+    }
+    // Control characters other than the separators already split away.
+    if ([...output].some((char) => char.codePointAt(0)! < 32 || char.codePointAt(0) === 127)) {
+      return 'Declared output paths must not contain control characters.'
+    }
+    if (output.split('/').some((part) => part === '' || part === '.' || part === '..')) {
+      return 'Declared outputs must not contain empty, "." or ".." path parts.'
+    }
+  }
+  return null
+}
+
+/** Folder (volume-relative) containing a declared output path; '' for root files. */
+export function declaredOutputFolder(path: string): string {
+  const slash = path.lastIndexOf('/')
+  return slash >= 0 ? path.slice(0, slash) : ''
+}
+
+/** File name component of a declared output path. */
+export function declaredOutputFileName(path: string): string {
+  const slash = path.lastIndexOf('/')
+  return slash >= 0 ? path.slice(slash + 1) : path
 }
 
 export function utf8ByteLength(value: string): number {
@@ -407,6 +468,7 @@ export function jobRequestSignature(request: CreateJobRequest): string {
     argv: request.argv,
     max_runtime_seconds: request.max_runtime_seconds,
     scheduled_for: request.scheduled_for ?? null,
+    outputs: request.outputs ?? [],
   })
 }
 

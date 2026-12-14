@@ -681,6 +681,7 @@ function RecoveryHistory({
                           <div className="flex flex-wrap items-center gap-3 pl-5">
                             <Link
                               to="/volumes"
+                              search={{ volume: undefined, path: undefined }}
                               onClick={() => onOpenChange(false)}
                               className="text-xs font-medium text-primary hover:underline"
                             >

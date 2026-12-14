@@ -81,7 +81,11 @@ const faqs = [
       <>
         Files stored in volumes persist across server stops and restarts. You can manage volumes on
         the{' '}
-        <Link to="/volumes" className="text-primary hover:underline">
+        <Link
+          to="/volumes"
+          search={{ volume: undefined, path: undefined }}
+          className="text-primary hover:underline"
+        >
           Volumes
         </Link>{' '}
         page. Anything stored outside a volume may be lost when the server is removed.

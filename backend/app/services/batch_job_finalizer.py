@@ -448,6 +448,7 @@ class BatchJobFinalizer:
                 return _ReleaseOutcome(error=exc.code)
             if job.state in _TERMINAL_STATES:
                 job.updated_at = now
+                await self.admission._record_output_evidence(job)
                 await self.admission._release_volume_guard(
                     job, succeeded=job.outcome_code == "succeeded"
                 )
@@ -468,6 +469,7 @@ class BatchJobFinalizer:
             job.state_changed_at = now
             job.reservation_active = False
             job.updated_at = now
+            await self.admission._record_output_evidence(job)
             await self.admission._release_volume_guard(job, succeeded=state == "succeeded")
             await self.admission._write_terminal_log(
                 job,

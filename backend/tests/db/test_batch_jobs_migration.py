@@ -23,6 +23,7 @@ PLAN_AVAILABILITY = "a3b8c1d4e5f6"
 HEAD_REVISION = "d42cf30ea917"
 ACCOUNT_REVISION = "b8c4a2f19d03"
 SCHEDULING_REVISION = "c7e5a9b2d814"
+ARTIFACTS_REVISION = "c3f9a8d2e517"
 
 REQUIRED_JOB_COLUMNS = {
     "user_id",
@@ -33,6 +34,8 @@ REQUIRED_JOB_COLUMNS = {
     "plan_id",
     "volume_id",
     "argv",
+    "declared_outputs",
+    "output_evidence",
     "max_runtime_seconds",
     "state",
     "reason_code",
@@ -299,12 +302,13 @@ def test_plan_availability_migration_backfills_only_when_adding_flag(
 def test_batch_job_migration_upgrade_downgrade_and_reupgrade(migration_database):
     config, database = migration_database
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == [SCHEDULING_REVISION]
+    assert script.get_heads() == [ARTIFACTS_REVISION]
     assert script.get_revision(BATCH_REVISION).down_revision == PREVIOUS_REVISION
     assert script.get_revision(ADMISSION_REVISION).down_revision == BATCH_REVISION
     assert script.get_revision(HEAD_REVISION).down_revision == PLAN_AVAILABILITY
     assert script.get_revision(ACCOUNT_REVISION).down_revision == HEAD_REVISION
     assert script.get_revision(SCHEDULING_REVISION).down_revision == ACCOUNT_REVISION
+    assert script.get_revision(ARTIFACTS_REVISION).down_revision == SCHEDULING_REVISION
     assert script.get_revision(PLAN_AVAILABILITY).down_revision == BEFORE_PLAN_AVAILABILITY
     assert script.get_revision(BEFORE_PLAN_AVAILABILITY).down_revision == ADMISSION_REVISION
 
@@ -356,6 +360,8 @@ def test_batch_job_migration_upgrade_downgrade_and_reupgrade(migration_database)
 
     row, log, hold = asyncio.run(seed_rows(database))
     assert row["state"] == "queued"
+    assert row["declared_outputs"] in ([], "[]")
+    assert row["output_evidence"] is None
     assert row["billing_mode"] == "zero_cost"
     assert row["charged_credits"] == 0
     assert row["authorized_credits"] == 0
@@ -377,6 +383,7 @@ def test_batch_job_migration_upgrade_downgrade_and_reupgrade(migration_database)
 
     command.downgrade(config, PLAN_AVAILABILITY)
     before_checkpoints = asyncio.run(schema_state(database))
+    assert {"declared_outputs", "output_evidence"}.isdisjoint(before_checkpoints["columns"])
     assert {"prepare_requested_at", "prepared_at"}.isdisjoint(before_checkpoints["columns"])
     command.upgrade(config, "head")
     with_checkpoints = asyncio.run(schema_state(database))

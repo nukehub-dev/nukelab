@@ -184,6 +184,15 @@ class Settings(BaseSettings):
     # runtime's own credentials, not this file.
     registry_credentials_file: str = ""
 
+    # Volume file browser transfers. Uploads stream to a temporary file in
+    # the destination folder and are renamed into place, so a failed upload
+    # never leaves a partial file visible. Folder downloads are built as a
+    # bounded tar.gz snapshot before the response streams. The request-size
+    # middleware allows the upload route (only) up to the upload cap.
+    volume_file_upload_max_bytes: int = Field(default=100 * 1024 * 1024, gt=0)
+    volume_folder_download_max_entries: int = Field(default=10000, gt=0)
+    volume_folder_download_max_bytes: int = Field(default=512 * 1024 * 1024, gt=0)
+
     volume_backup_storage_path: str = ""
     volume_backup_host_path: str = ""
     volume_backup_helper_image: str = "nukelab-volume-helper:latest"

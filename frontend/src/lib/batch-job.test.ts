@@ -9,6 +9,8 @@ import {
   canCloneJob,
   convertJobRuntime,
   createJobIdempotencyKey,
+  declaredOutputFileName,
+  declaredOutputFolder,
   disabledJobCapabilities,
   formatJobCredits,
   isJobActive,
@@ -33,10 +35,12 @@ import {
   jobStateLabel,
   localInputValueFromIso,
   nowLocalInputValue,
+  parseDeclaredOutputs,
   parseJobArgs,
   scheduledForError,
   scheduledForFromLocalInput,
   parseJobListSearch,
+  validateDeclaredOutputs,
   validateJobArgv,
 } from './batch-job'
 import type { CreateJobRequest } from '../types/batch-job'
@@ -49,6 +53,7 @@ const request: CreateJobRequest = {
   volume_id: 'volume-1',
   argv: ['python', '/work/input.py'],
   max_runtime_seconds: 1800,
+  outputs: ['results/out.json'],
 }
 
 describe('job states', () => {
@@ -105,6 +110,7 @@ describe('clone / submit again', () => {
         volume: { id: 'volume-1' },
         argv: ['python', '/work/input.py'],
         limits: { max_runtime_seconds: 1800 },
+        declared_outputs: ['results/out.json'],
       })
     ).toEqual(request)
   })
@@ -188,6 +194,44 @@ describe('idempotency keys', () => {
     expect(jobRequestSignature(request)).not.toBe(
       jobRequestSignature({ ...request, max_runtime_seconds: 60 })
     )
+    expect(jobRequestSignature(request)).not.toBe(
+      jobRequestSignature({ ...request, outputs: ['other.json'] })
+    )
+    expect(jobRequestSignature({ ...request, outputs: undefined })).toBe(
+      jobRequestSignature({ ...request, outputs: [] })
+    )
+  })
+})
+
+describe('declared outputs', () => {
+  it('parses one trimmed path per line and ignores blank lines', () => {
+    expect(parseDeclaredOutputs(' results/out.json \n\nsummary.csv\r\n')).toEqual([
+      'results/out.json',
+      'summary.csv',
+    ])
+    expect(parseDeclaredOutputs('')).toEqual([])
+  })
+
+  it('rejects absolute, traversing and malformed paths', () => {
+    expect(validateDeclaredOutputs(['results/out.json', 'summary.csv'])).toBeNull()
+    expect(validateDeclaredOutputs([])).toBeNull()
+    expect(validateDeclaredOutputs(['/work/results/out.json'])).toContain('relative to /work')
+    expect(validateDeclaredOutputs(['../outside.json'])).toContain('".."')
+    expect(validateDeclaredOutputs(['results/../out.json'])).toContain('".."')
+    expect(validateDeclaredOutputs(['./out.json'])).toContain('"."')
+    expect(validateDeclaredOutputs(['results/'])).toContain('trailing slash')
+    expect(validateDeclaredOutputs(['a\\b.json'])).toContain('forward slashes')
+    expect(validateDeclaredOutputs(['x'.repeat(1025)])).toContain('too long')
+    expect(validateDeclaredOutputs(Array.from({ length: 51 }, (_, i) => `f${i}.txt`))).toContain(
+      'at most 50'
+    )
+  })
+
+  it('derives the containing folder and file name for deep links', () => {
+    expect(declaredOutputFolder('results/deep/out.json')).toBe('results/deep')
+    expect(declaredOutputFolder('out.json')).toBe('')
+    expect(declaredOutputFileName('results/deep/out.json')).toBe('out.json')
+    expect(declaredOutputFileName('out.json')).toBe('out.json')
   })
 })
 

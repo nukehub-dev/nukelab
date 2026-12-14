@@ -131,6 +131,12 @@ export interface JobBilling {
   unpaid: number
 }
 
+export interface JobOutputEvidence {
+  path: string
+  exists: boolean
+  size_bytes: number | null
+}
+
 export interface JobDetail {
   id: string
   name: string
@@ -155,6 +161,8 @@ export interface JobDetail {
   result: JobResult | null
   logs: JobLogSummary
   billing: JobBilling
+  declared_outputs: string[]
+  output_evidence: JobOutputEvidence[]
 }
 
 export interface JobLogs {
@@ -191,6 +199,7 @@ export interface CreateJobRequest {
   max_runtime_seconds: number
   /** ISO instant; omit/null submits immediately, a future value creates a dormant scheduled job. */
   scheduled_for?: string | null
+  outputs?: string[]
 }
 
 export interface JobSchedule {
@@ -279,3 +288,4 @@ export type JobFormField =
   | 'argv'
   | 'max_runtime_seconds'
   | 'scheduled_for'
+  | 'outputs'
