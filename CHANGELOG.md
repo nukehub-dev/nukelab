@@ -133,6 +133,13 @@ section.
   keeping the image-only fallback only for matching heads. `restore` now
   resolves PostgreSQL through the active Compose project and can stamp from
   a one-off backend when the application is stopped.
+- The upgrade rehearsal can inject controller faults inside the strict
+  forward phase (`REHEARSAL_INJECT=writer-failure,migration-kill,session-loss`):
+  a poisoned candidate backend must fail the migrate gate closed with the
+  checkpoint intact, a SIGKILLed Alembic migration must terminate failed
+  without starting candidate writers and resume to the candidate head
+  exactly once, and a detached controller must survive SIGHUP to its
+  launcher session (SSH loss) and finish `--status`-visible and complete.
 
 ### Fixed
 

@@ -763,7 +763,22 @@ the rehearsal work directory) through its preflight, stage, drain, barrier,
 checkpoint, migrate, readiness and open phases, and a skip, fallback to the
 hand-stepped path, or failure fails the rehearsal. The harness pre-stages the
 pinned local images, so the controller's stage pull/build is skipped while
-its local candidate verification still runs. It checks that the live-work
+its local candidate verification still runs. Optional controller fault
+injections (`REHEARSAL_INJECT=session-loss,migration-kill,writer-failure`,
+strict mode only) run as bounded attempts inside the forward phase before
+the one successful completion: `writer-failure` recreates the candidate
+backend with a missing user-auth private-key path (so production startup
+validation fails after recreate) and requires the migrate gate to
+fail closed with ingress still closed and the checkpoint hash intact (the
+fallback later boots the previous release as the recovery proof);
+`migration-kill` SIGKILLs the in-container Alembic upgrade mid-migration
+and requires the record to terminate failed at the previous or candidate
+revision with no candidate writers started, then an agreement-checked
+resume to reach the candidate head exactly once with fixture counts
+unchanged; `session-loss` launches the controller detached (as production
+does), SIGHUPs the launcher session to simulate SSH disconnect, and
+requires the job to survive, keep advancing its record, answer `--status`,
+and complete (or finish via `--resume`). It checks that the live-work
 guard blocks the busy fixture before drain, that the checkpoint is verified
 before a candidate writer starts, and that the candidate starts cold with
 persisted maintenance and ingress closed, passes local verification, clears

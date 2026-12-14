@@ -76,6 +76,15 @@ done
 for input in REHEARSAL_PROJECT REHEARSAL_INJECT REHEARSAL_PREVIOUS_HEAD REHEARSAL_EXPECTED_HEAD REHEARSAL_UPGRADE_TIMEOUT_SECONDS REHEARSAL_STRICT REHEARSAL_FORCE_DB_MIGRATE_FAILURE REHEARSAL_INJECT_STOP_FAILURE REHEARSAL_INJECT_CHECKPOINT_FAILURE REHEARSAL_INJECT_HISTORICAL_HEARTBEAT COMPOSE; do
     assert_contains "$TMP_ROOT/help.txt" "$input" "help documents ${input}"
 done
+for injection_name in session-loss migration-kill writer-failure; do
+    assert_contains "$TMP_ROOT/help.txt" "$injection_name" "help documents injection ${injection_name}"
+done
+run_expect_failure "unknown injection value" \
+    env REHEARSAL_PROJECT="nukelab-rehearsal-bogus" \
+    REHEARSAL_WORK_DIR="$TMP_ROOT/bogus-inject" \
+    REHEARSAL_DRY_RUN=true \
+    REHEARSAL_INJECT=bogus-injection \
+    "$REHEARSAL" prepare
 run_expect_failure "unknown subcommand" "$REHEARSAL" nonsense
 
 # ── Project isolation refusal ──────────────────────────────────────────────
@@ -95,7 +104,7 @@ PROJECT="nukelab-rehearsal-contract"
 REHEARSAL_PROJECT="$PROJECT" \
     REHEARSAL_WORK_DIR="$WORK" \
     REHEARSAL_DRY_RUN=true \
-    REHEARSAL_INJECT=failed-startup,interrupted \
+    REHEARSAL_INJECT=failed-startup,interrupted,session-loss,migration-kill,writer-failure \
     "$REHEARSAL" prepare > "$TMP_ROOT/prepare.log"
 
 assert_file "$WORK/compose.rehearsal.yml"
@@ -126,6 +135,7 @@ assert_contains "$WORK/summary.env" "REHEARSAL_EXPECTED_HEAD=23fd1dfbcab5" "cand
 assert_contains "$WORK/summary.env" "REHEARSAL_UPGRADE_RECORD_DIR=${WORK}/upgrade-record" "upgrade record dir evidence"
 assert_contains "$WORK/summary.env" "REHEARSAL_CTL_ISOLATION=" "capability record"
 assert_contains "$WORK/summary.env" "REHEARSAL_STRICT=true" "strict mode default"
+assert_contains "$WORK/summary.env" "REHEARSAL_INJECT=failed-startup,interrupted,session-loss,migration-kill,writer-failure" "injection list recorded"
 
 # ── One resolved Compose command ───────────────────────────────────────────
 
@@ -444,6 +454,81 @@ assert_contains "$TMP_ROOT/expected-failure.log" \
     "image-only fallback recorded for differing heads" \
     "differing-head image-only fallback reported"
 
+# Controller fault-injection evidence for the new injections verifies
+# only when bounded, verifier and recovered keys all pass with the
+# injection-specific fields present.
+cp -R "$SCHEMA_FORWARDED" "$TMP_ROOT/injection-forwarded"
+sed -i "s|^REHEARSAL_WORK_DIR=.*|REHEARSAL_WORK_DIR=${TMP_ROOT}/injection-forwarded|" \
+    "$TMP_ROOT/injection-forwarded/summary.env"
+sed -i "s|^REHEARSAL_UPGRADE_RECORD_DIR=.*|REHEARSAL_UPGRADE_RECORD_DIR=${TMP_ROOT}/injection-forwarded/upgrade-record|" \
+    "$TMP_ROOT/injection-forwarded/summary.env"
+cat >> "$TMP_ROOT/injection-forwarded/summary.env" << 'EOF'
+REHEARSAL_INJECT=session-loss,migration-kill,writer-failure
+REHEARSAL_INJECTION_SESSION_LOSS_BOUNDED=pass
+REHEARSAL_INJECTION_SESSION_LOSS_VERIFIER=pass
+REHEARSAL_INJECTION_SESSION_LOSS_RECOVERED=pass
+REHEARSAL_INJECTION_SESSION_LOSS_JOB_PID=4242
+REHEARSAL_INJECTION_SESSION_LOSS_LAUNCHER_PID=4241
+REHEARSAL_INJECTION_SESSION_LOSS_PHASE_BEFORE_HUP=preflight
+REHEARSAL_INJECTION_MIGRATION_KILL_BOUNDED=pass
+REHEARSAL_INJECTION_MIGRATION_KILL_VERIFIER=pass
+REHEARSAL_INJECTION_MIGRATION_KILL_RECOVERED=pass
+REHEARSAL_INJECTION_MIGRATION_KILL_REVISION_AFTER_KILL=d42cf30ea917
+REHEARSAL_INJECTION_MIGRATION_KILL_FIXTURE_COUNTS_MATCH=pass
+REHEARSAL_INJECTION_MIGRATION_KILL_KILL_RESULT=alembic-sigkill
+REHEARSAL_INJECTION_WRITER_FAILURE_BOUNDED=pass
+REHEARSAL_INJECTION_WRITER_FAILURE_VERIFIER=pass
+REHEARSAL_INJECTION_WRITER_FAILURE_RECOVERED=pass
+REHEARSAL_INJECTION_WRITER_FAILURE_PHASE_AT_FAILURE=migrate
+REHEARSAL_INJECTION_WRITER_FAILURE_REVISION_AFTER_FAILURE=d42cf30ea917
+EOF
+python3 "$REPO_ROOT/scripts/ci/fixtures/summary_to_json.py" \
+    "$TMP_ROOT/injection-forwarded/summary.env" "$TMP_ROOT/injection-forwarded/summary.json"
+REHEARSAL_PROJECT="$PROJECT" \
+    REHEARSAL_WORK_DIR="$TMP_ROOT/injection-forwarded" \
+    REHEARSAL_INJECT=session-loss,migration-kill,writer-failure \
+    REHEARSAL_VERIFY_FILES_ONLY=true \
+    "$REHEARSAL" verify > "$TMP_ROOT/verify-injection-forwarded.log"
+pass "controller injection evidence verifies"
+
+cp -R "$TMP_ROOT/injection-forwarded" "$TMP_ROOT/injection-unrecovered"
+sed -i 's/^REHEARSAL_INJECTION_MIGRATION_KILL_RECOVERED=.*/REHEARSAL_INJECTION_MIGRATION_KILL_RECOVERED=fail/' \
+    "$TMP_ROOT/injection-unrecovered/summary.env"
+sed -i "s|^REHEARSAL_WORK_DIR=.*|REHEARSAL_WORK_DIR=${TMP_ROOT}/injection-unrecovered|" \
+    "$TMP_ROOT/injection-unrecovered/summary.env"
+sed -i "s|^REHEARSAL_UPGRADE_RECORD_DIR=.*|REHEARSAL_UPGRADE_RECORD_DIR=${TMP_ROOT}/injection-unrecovered/upgrade-record|" \
+    "$TMP_ROOT/injection-unrecovered/summary.env"
+python3 "$REPO_ROOT/scripts/ci/fixtures/summary_to_json.py" \
+    "$TMP_ROOT/injection-unrecovered/summary.env" "$TMP_ROOT/injection-unrecovered/summary.json"
+run_expect_failure "unrecovered migration-kill injection" \
+    env REHEARSAL_PROJECT="$PROJECT" \
+    REHEARSAL_WORK_DIR="$TMP_ROOT/injection-unrecovered" \
+    REHEARSAL_INJECT=session-loss,migration-kill,writer-failure \
+    REHEARSAL_VERIFY_FILES_ONLY=true \
+    "$REHEARSAL" verify
+assert_contains "$TMP_ROOT/expected-failure.log" \
+    "injection migration-kill recovered" \
+    "unrecovered migration-kill reported"
+
+cp -R "$TMP_ROOT/injection-forwarded" "$TMP_ROOT/injection-wrong-writer-phase"
+sed -i 's/^REHEARSAL_INJECTION_WRITER_FAILURE_PHASE_AT_FAILURE=.*/REHEARSAL_INJECTION_WRITER_FAILURE_PHASE_AT_FAILURE=preflight/' \
+    "$TMP_ROOT/injection-wrong-writer-phase/summary.env"
+sed -i "s|^REHEARSAL_WORK_DIR=.*|REHEARSAL_WORK_DIR=${TMP_ROOT}/injection-wrong-writer-phase|" \
+    "$TMP_ROOT/injection-wrong-writer-phase/summary.env"
+sed -i "s|^REHEARSAL_UPGRADE_RECORD_DIR=.*|REHEARSAL_UPGRADE_RECORD_DIR=${TMP_ROOT}/injection-wrong-writer-phase/upgrade-record|" \
+    "$TMP_ROOT/injection-wrong-writer-phase/summary.env"
+python3 "$REPO_ROOT/scripts/ci/fixtures/summary_to_json.py" \
+    "$TMP_ROOT/injection-wrong-writer-phase/summary.env" "$TMP_ROOT/injection-wrong-writer-phase/summary.json"
+run_expect_failure "writer failure at the wrong phase" \
+    env REHEARSAL_PROJECT="$PROJECT" \
+    REHEARSAL_WORK_DIR="$TMP_ROOT/injection-wrong-writer-phase" \
+    REHEARSAL_INJECT=session-loss,migration-kill,writer-failure \
+    REHEARSAL_VERIFY_FILES_ONLY=true \
+    "$REHEARSAL" verify
+assert_contains "$TMP_ROOT/expected-failure.log" \
+    "writer-failure phase at failure" \
+    "wrong writer-failure phase reported"
+
 # ── Sourced harness contracts ──────────────────────────────────────────────
 
 # The script exposes its helpers when sourced and does not dispatch phases.
@@ -725,6 +810,57 @@ assert_contains "$TMP_ROOT/upgrade-unavailable.env" \
     "REHEARSAL_UPGRADE_CONTROLLER_MODE=nukelabctl-upgrade-unavailable" \
     "unavailable controller recorded without fallback"
 
+UPGRADE_RESUME_LOG="$TMP_ROOT/upgrade-resume-args.log"
+UPGRADE_RESUME_SUMMARY="$TMP_ROOT/upgrade-resume.env"
+: > "$UPGRADE_RESUME_LOG"
+: > "$UPGRADE_RESUME_SUMMARY"
+(
+    SUMMARY_ENV="$UPGRADE_RESUME_SUMMARY"
+    PROJECT="nukelab-rehearsal-contract"
+    UPGRADE_RECORD_DIR="$TMP_ROOT/work/upgrade-record"
+    REHEARSAL_CANDIDATE_VERSION=2.5.0
+    REHEARSAL_PREVIOUS_VERSION=2.4.1
+    REHEARSAL_EXPECTED_HEAD=23fd1dfbcab5
+    REHEARSAL_UPGRADE_TIMEOUT_SECONDS=456
+    REHEARSAL_UPGRADE_SKIP_STAGE_UPDATE=false
+    _ctl_enabled() { return 0; }
+    _ctl_upgrade_supported() { return 0; }
+    _run_ctl_bounded() {
+        {
+            printf '%s\n' "$*"
+            printf 'skip=%s\n' "$REHEARSAL_UPGRADE_SKIP_STAGE_UPDATE"
+            printf 'seconds=%s\n' "$1"
+        } >> "$UPGRADE_RESUME_LOG"
+    }
+    _run_upgrade_controller_resume
+    [ "$REHEARSAL_UPGRADE_SKIP_STAGE_UPDATE" = "false" ] \
+        || {
+            echo "resume stage-skip seam was not restored" >&2
+            exit 1
+        }
+) || fail "shipped upgrade controller resume invocation failed with stubs"
+assert_contains "$UPGRADE_RESUME_LOG" \
+    "upgrade --foreground --resume --record-dir ${TMP_ROOT}/work/upgrade-record --target-version 2.5.0 --previous-version 2.4.1 --target-image-tag rehearsal-nukelab-rehearsal-contract-candidate --expected-revision 23fd1dfbcab5" \
+    "controller resume invocation shape"
+assert_contains "$UPGRADE_RESUME_LOG" "skip=true" "resume stage-skip seam passed"
+assert_contains "$UPGRADE_RESUME_LOG" "seconds=456" "resume timeout passed"
+
+if (
+    REHEARSAL_STRICT=false
+    REHEARSAL_INJECT=session-loss
+    SUMMARY_ENV="$TMP_ROOT/diagnostic-session.env"
+    : > "$SUMMARY_ENV"
+    _require_strict_for_controller_injections
+); then
+    fail "session-loss accepted on the diagnostic path"
+fi
+pass "controller injections require the strict path"
+(
+    REHEARSAL_STRICT=true
+    REHEARSAL_INJECT=writer-failure,migration-kill,session-loss
+    _require_strict_for_controller_injections
+) || fail "strict controller injections were refused"
+
 if (
     REHEARSAL_STRICT=true
     REHEARSAL_CTL_MODE=auto
@@ -999,6 +1135,263 @@ UNINTERRUPTED_SUMMARY="$TMP_ROOT/uninterrupted-summary.env"
 )
 assert_contains "$UNINTERRUPTED_SUMMARY" "REHEARSAL_INJECTION_INTERRUPTED_BOUNDED=fail" "a completed waiter cannot satisfy interruption"
 assert_contains "$UNINTERRUPTED_SUMMARY" "REHEARSAL_INJECTION_INTERRUPTED_VERIFIER=fail" "retry alone does not prove interruption"
+
+# ── Controller fault-injection attempts (stubbed) ──────────────────────────
+
+FAKE_ENGINE="$TMP_ROOT/fake-engine"
+cat > "$FAKE_ENGINE" << 'EOF'
+#!/bin/bash
+printf '%s\n' "${FAKE_ALEMBIC_OUT:-}"
+EOF
+chmod +x "$FAKE_ENGINE"
+
+(
+    export FAKE_ALEMBIC_OUT=4242
+    ENGINE="$FAKE_ENGINE"
+    PROJECT="nukelab-rehearsal-contract"
+    _container_running() { return 0; }
+    _kill_backend_alembic
+) || fail "alembic killer did not report a killed process"
+pass "alembic killer matches a live upgrade process"
+if (
+    export FAKE_ALEMBIC_OUT=
+    ENGINE="$FAKE_ENGINE"
+    PROJECT="nukelab-rehearsal-contract"
+    _container_running() { return 0; }
+    _kill_backend_alembic
+); then
+    fail "alembic killer matched when no upgrade process exists"
+fi
+pass "alembic killer waits when no upgrade process exists"
+if grep -Fq '"$ENGINE" exec -T' "$REHEARSAL"; then
+    fail "plain engine exec must not use the compose-only -T flag"
+fi
+pass "plain engine exec avoids the compose-only -T flag"
+
+WRITER_RECORD="$TMP_ROOT/writer-record"
+mkdir -p "$WRITER_RECORD"
+printf 'writer checkpoint fixture\n' > "$WRITER_RECORD/checkpoint-test.dump"
+WRITER_CHECKPOINT_HASH="$(sha256sum "$WRITER_RECORD/checkpoint-test.dump" | awk '{ print $1 }')"
+WRITER_SUMMARY="$TMP_ROOT/writer-failure.env"
+WRITER_OVERLAY="$TMP_ROOT/writer-failure-overlay.yml"
+: > "$WRITER_SUMMARY"
+(
+    SUMMARY_ENV="$WRITER_SUMMARY"
+    EVIDENCE_DIR="$TMP_ROOT/writer-evidence"
+    mkdir -p "$EVIDENCE_DIR"
+    PROJECT="nukelab-rehearsal-contract"
+    UPGRADE_RECORD_DIR="$WRITER_RECORD"
+    WRITER_FAILURE_OVERLAY="$WRITER_OVERLAY"
+    printf 'PHASE=migrate\nSTATUS=failed\nCHECKPOINT_PATH=%s\nCHECKPOINT_SHA256=%s\n' \
+        "$WRITER_RECORD/checkpoint-test.dump" "$WRITER_CHECKPOINT_HASH" > "$WRITER_RECORD/state.env"
+    _run_logged() {
+        local log="$1"
+        shift
+        "$@" >> "$log" 2>&1
+    }
+    _run_upgrade_controller() { return 1; }
+    _db_revision() { printf 'd42cf30ea917\n'; }
+    _container_running() { return 1; }
+    _writer_failure_attempt d42cf30ea917
+    [ "$WRITER_POISON_ACTIVE" = "false" ] \
+        || {
+            echo "writer poison was not deactivated" >&2
+            exit 1
+        }
+) || fail "writer-failure attempt failed with stubbed gates"
+assert_contains "$WRITER_SUMMARY" "REHEARSAL_INJECTION_WRITER_FAILURE_BOUNDED=pass" "writer failure bounded"
+assert_contains "$WRITER_SUMMARY" "REHEARSAL_INJECTION_WRITER_FAILURE_VERIFIER=pass" "writer failure verifier"
+assert_contains "$WRITER_SUMMARY" "REHEARSAL_INJECTION_WRITER_FAILURE_PHASE_AT_FAILURE=migrate" "writer failure phase"
+assert_contains "$WRITER_OVERLAY" "rehearsal-writer-missing-private.pem" "writer poison overlay"
+
+WRITER_FAIL_SUMMARY="$TMP_ROOT/writer-failure-open.env"
+: > "$WRITER_FAIL_SUMMARY"
+if (
+    SUMMARY_ENV="$WRITER_FAIL_SUMMARY"
+    EVIDENCE_DIR="$TMP_ROOT/writer-open-evidence"
+    mkdir -p "$EVIDENCE_DIR"
+    PROJECT="nukelab-rehearsal-contract"
+    UPGRADE_RECORD_DIR="$WRITER_RECORD"
+    WRITER_FAILURE_OVERLAY="$WRITER_OVERLAY"
+    _run_logged() {
+        local log="$1"
+        shift
+        "$@" >> "$log" 2>&1
+    }
+    _run_upgrade_controller() { return 1; }
+    _db_revision() { printf 'd42cf30ea917\n'; }
+    _container_running() { return 0; }
+    _writer_failure_attempt d42cf30ea917
+); then
+    fail "writer-failure passed with ingress still running"
+fi
+assert_contains "$WRITER_FAIL_SUMMARY" "REHEARSAL_INJECTION_WRITER_FAILURE_VERIFIER=fail" "writer failure open-ingress gates"
+
+MIGRATION_RECORD="$TMP_ROOT/migration-kill-record"
+mkdir -p "$MIGRATION_RECORD"
+printf 'migration checkpoint fixture\n' > "$MIGRATION_RECORD/checkpoint-test.dump"
+MIGRATION_CHECKPOINT_HASH="$(sha256sum "$MIGRATION_RECORD/checkpoint-test.dump" | awk '{ print $1 }')"
+MIGRATION_SUMMARY="$TMP_ROOT/migration-kill.env"
+MIGRATION_LAUNCH_LOG="$TMP_ROOT/migration-launch.log"
+MIGRATION_KILL_MARKER="$TMP_ROOT/migration-killed.marker"
+: > "$MIGRATION_SUMMARY"
+: > "$MIGRATION_LAUNCH_LOG"
+(
+    SUMMARY_ENV="$MIGRATION_SUMMARY"
+    EVIDENCE_DIR="$TMP_ROOT/migration-evidence"
+    mkdir -p "$EVIDENCE_DIR"
+    PROJECT="nukelab-rehearsal-contract"
+    UPGRADE_RECORD_DIR="$MIGRATION_RECORD"
+    REHEARSAL_EXPECTED_HEAD=23fd1dfbcab5
+    REHEARSAL_UPGRADE_TIMEOUT_SECONDS=60
+    _run_logged() {
+        local log="$1"
+        shift
+        "$@" >> "$log" 2>&1
+    }
+    _run_ctl() {
+        printf '%s\n' "$*" >> "$MIGRATION_LAUNCH_LOG"
+        sleep 30 &
+        local job_pid=$!
+        printf '%s\n' "$job_pid" > "$UPGRADE_RECORD_DIR/job.pid"
+        printf 'PHASE=migrate\nSTATUS=running\nPID=%s\nCHECKPOINT_PATH=%s\nCHECKPOINT_SHA256=%s\n' \
+            "$job_pid" "$MIGRATION_RECORD/checkpoint-test.dump" "$MIGRATION_CHECKPOINT_HASH" \
+            > "$UPGRADE_RECORD_DIR/state.env"
+    }
+    _kill_backend_alembic() { return 1; }
+    _backend_container_id() { printf 'fake-cid\n'; }
+    _start_alembic_killer() {
+        touch "$MIGRATION_KILL_MARKER"
+        sed -i 's/^STATUS=.*/STATUS=failed/' "$UPGRADE_RECORD_DIR/state.env"
+        return 0
+    }
+    _migration_kill_marker() { printf '4242'; }
+    _db_revision() { printf 'd42cf30ea917\n'; }
+    _container_running() { [ "$1" = "nukelab-rehearsal-contract-backend" ]; }
+    _migration_kill_attempt resume d42cf30ea917
+    kill "$(cat "$UPGRADE_RECORD_DIR/job.pid")" 2> /dev/null || true
+) || fail "migration-kill attempt failed with stubbed gates"
+assert_contains "$MIGRATION_LAUNCH_LOG" "upgrade --resume --record-dir" "migration-kill resume launch"
+[ -e "$MIGRATION_KILL_MARKER" ] || fail "migration-kill never invoked the alembic killer"
+assert_contains "$MIGRATION_SUMMARY" "REHEARSAL_INJECTION_MIGRATION_KILL_BOUNDED=pass" "migration-kill bounded"
+assert_contains "$MIGRATION_SUMMARY" "REHEARSAL_INJECTION_MIGRATION_KILL_VERIFIER=pass" "migration-kill verifier"
+assert_contains "$MIGRATION_SUMMARY" "REHEARSAL_INJECTION_MIGRATION_KILL_REVISION_AFTER_KILL=d42cf30ea917" "migration-kill revision"
+assert_contains "$MIGRATION_SUMMARY" "REHEARSAL_INJECTION_MIGRATION_KILL_KILLED_PID=4242" "migration-kill killed pid marker"
+
+MIGRATION_FAIL_SUMMARY="$TMP_ROOT/migration-kill-fail.env"
+: > "$MIGRATION_FAIL_SUMMARY"
+if (
+    SUMMARY_ENV="$MIGRATION_FAIL_SUMMARY"
+    EVIDENCE_DIR="$TMP_ROOT/migration-fail-evidence"
+    mkdir -p "$EVIDENCE_DIR"
+    PROJECT="nukelab-rehearsal-contract"
+    UPGRADE_RECORD_DIR="$MIGRATION_RECORD"
+    REHEARSAL_EXPECTED_HEAD=23fd1dfbcab5
+    REHEARSAL_UPGRADE_TIMEOUT_SECONDS=60
+    _run_logged() {
+        local log="$1"
+        shift
+        "$@" >> "$log" 2>&1
+    }
+    _run_ctl() {
+        sleep 30 &
+        local job_pid=$!
+        printf '%s\n' "$job_pid" > "$UPGRADE_RECORD_DIR/job.pid"
+        printf 'PHASE=migrate\nSTATUS=running\nPID=%s\nCHECKPOINT_PATH=%s\nCHECKPOINT_SHA256=%s\n' \
+            "$job_pid" "$MIGRATION_RECORD/checkpoint-test.dump" "$MIGRATION_CHECKPOINT_HASH" \
+            > "$UPGRADE_RECORD_DIR/state.env"
+        (
+            sleep 0.5
+            sed -i 's/^STATUS=.*/STATUS=failed/' "$UPGRADE_RECORD_DIR/state.env"
+        ) &
+    }
+    _kill_backend_alembic() { return 1; }
+    _db_revision() { printf 'd42cf30ea917\n'; }
+    _container_running() { return 1; }
+    _migration_kill_attempt fresh d42cf30ea917
+    rc=$?
+    kill "$(cat "$UPGRADE_RECORD_DIR/job.pid" 2> /dev/null)" 2> /dev/null || true
+    return "$rc"
+); then
+    fail "migration-kill bounded passed without a kill"
+fi
+assert_contains "$MIGRATION_FAIL_SUMMARY" "REHEARSAL_INJECTION_MIGRATION_KILL_BOUNDED=fail" "migration-kill no-kill gates"
+
+SESSION_CMD_LOG="$TMP_ROOT/session-command.log"
+(
+    COMPOSE_CMD="docker compose"
+    COMPOSE_ARGV=(docker compose)
+    ENGINE=docker
+    ENV_FILE="$TMP_ROOT/session.env"
+    PROJECT="nukelab-rehearsal-contract"
+    STATE_FILE="$TMP_ROOT/session-state.sh"
+    REHEARSAL_HTTP_PORT=18080
+    REHEARSAL_PUBLIC_TIMEOUT_SECONDS=10
+    REHEARSAL_PROBE_RETRIES=1
+    REHEARSAL_PROBE_DELAY_SECONDS=1
+    BASE_OVERLAY="$TMP_ROOT/base.yml"
+    IMAGES_OVERLAY="$TMP_ROOT/images.yml"
+    PGBOUNCER_ENABLED=false
+    COMPAT_ACTIVE=false
+    WRITER_POISON_ACTIVE=false
+    UPGRADE_RECORD_DIR="$TMP_ROOT/work/upgrade-record"
+    REHEARSAL_CANDIDATE_VERSION=2.5.0
+    REHEARSAL_PREVIOUS_VERSION=2.4.1
+    REHEARSAL_EXPECTED_HEAD=23fd1dfbcab5
+    _session_loss_launch_command resume "$TMP_ROOT/launcher.log" "$TMP_ROOT/launcher.ids" \
+        > "$SESSION_CMD_LOG"
+) || fail "session-loss launch command builder failed"
+assert_contains "$SESSION_CMD_LOG" "./nukelabctl upgrade --resume" "session launcher executable and mode"
+assert_contains "$SESSION_CMD_LOG" "--record-dir ${TMP_ROOT}/work/upgrade-record" "session launcher record dir"
+assert_contains "$SESSION_CMD_LOG" "NUKELAB_UPGRADE_SKIP_STAGE_UPDATE=true" "session launcher stage-skip seam"
+assert_contains "$SESSION_CMD_LOG" "sleep 3600" "session launcher lingers like an SSH shell"
+
+SESSION_RECORD="$TMP_ROOT/session-record"
+mkdir -p "$SESSION_RECORD"
+: > "$SESSION_RECORD/job.log"
+SESSION_SUMMARY="$TMP_ROOT/session-loss.env"
+SESSION_RESUME_MARKER="$TMP_ROOT/session-resume.marker"
+: > "$SESSION_SUMMARY"
+(
+    SUMMARY_ENV="$SESSION_SUMMARY"
+    EVIDENCE_DIR="$TMP_ROOT/session-evidence"
+    mkdir -p "$EVIDENCE_DIR"
+    PROJECT="nukelab-rehearsal-contract"
+    UPGRADE_RECORD_DIR="$SESSION_RECORD"
+    REHEARSAL_UPGRADE_TIMEOUT_SECONDS=120
+    _session_loss_launch() {
+        setsid sleep 3600 &
+        SESSION_LAUNCHER_PID=$!
+        SESSION_LAUNCHER_PGID=$!
+        sleep 60 &
+        local job_pid=$!
+        printf '%s\n' "$job_pid" > "$UPGRADE_RECORD_DIR/job.pid"
+        printf 'PHASE=preflight\nSTATUS=running\nPID=%s\nUPDATED_UTC=one\n' \
+            "$job_pid" > "$UPGRADE_RECORD_DIR/state.env"
+        (
+            sleep 1
+            printf 'PHASE=stage\nSTATUS=running\nPID=%s\nUPDATED_UTC=two\n' \
+                "$job_pid" > "$UPGRADE_RECORD_DIR/state.env"
+            sleep 3
+            printf 'PHASE=complete\nSTATUS=complete\nPID=%s\nUPDATED_UTC=three\n' \
+                "$job_pid" > "$UPGRADE_RECORD_DIR/state.env"
+            kill "$job_pid" 2> /dev/null || true
+        ) &
+    }
+    _run_ctl_bounded() {
+        printf 'Phase: stage\nStatus: running\n'
+    }
+    _run_upgrade_controller_resume() { touch "$SESSION_RESUME_MARKER"; }
+    _session_loss_attempt fresh
+) || fail "session-loss attempt failed with stubbed gates"
+[ ! -e "$SESSION_RESUME_MARKER" ] || fail "session-loss resumed even though the detached job completed"
+assert_contains "$SESSION_SUMMARY" "REHEARSAL_INJECTION_SESSION_LOSS_BOUNDED=pass" "session-loss job survived HUP"
+assert_contains "$SESSION_SUMMARY" "REHEARSAL_INJECTION_SESSION_LOSS_VERIFIER=pass" "session-loss progress verifier"
+assert_contains "$SESSION_SUMMARY" "REHEARSAL_INJECTION_SESSION_LOSS_RECOVERED=pass" "session-loss recovered"
+if ! grep -Eq '^REHEARSAL_INJECTION_SESSION_LOSS_JOB_PID=[0-9]+$' "$SESSION_SUMMARY"; then
+    fail "session-loss job pid was not recorded"
+fi
+pass "session-loss job pid recorded"
 
 # ── Rendered overlay guard ─────────────────────────────────────────────────
 

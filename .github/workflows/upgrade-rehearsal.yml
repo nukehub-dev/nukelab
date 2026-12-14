@@ -22,7 +22,7 @@ on:
       inject:
         description: 'Comma-separated failure injections (optional)'
         type: string
-        default: 'transient-ingress,missing-home,interrupted,failed-startup'
+        default: 'transient-ingress,missing-home,interrupted,failed-startup,session-loss,migration-kill,writer-failure'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
