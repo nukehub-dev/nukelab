@@ -14,7 +14,7 @@ from __future__ import annotations
 import copy
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -251,7 +251,7 @@ class BatchJobAdmissionService:
         await self._clean_session()
         try:
             result = await self.db.execute(
-                select(ServerPlan, Volume)
+                select(ServerPlan, Volume, BatchJob.scheduled_for, BatchJob.activated_at)
                 .select_from(BatchJob)
                 .outerjoin(ServerPlan, ServerPlan.id == BatchJob.plan_id)
                 .outerjoin(Volume, Volume.id == BatchJob.volume_id)
@@ -261,7 +261,9 @@ class BatchJobAdmissionService:
             row = result.one_or_none()
             if row is None:
                 return None
-            plan, volume = row
+            plan, volume, scheduled_for, activated_at = row
+            if scheduled_for is not None and activated_at is None and scheduled_for > utc_now():
+                return None
             if plan is None:
                 raise _ProofFailure("plan_unavailable", _POLICY_PROOF)
             if volume is None:
@@ -284,6 +286,10 @@ class BatchJobAdmissionService:
             select(BatchJob).where(BatchJob.id == job_id).execution_options(populate_existing=True)
         )
         if job is None or job.state != "queued":
+            await self.db.rollback()
+            return None
+        if self._is_dormant(job, utc_now()):
+            # Not yet due: leave the dormant row queued and unexpired.
             await self.db.rollback()
             return None
         if self._queue_deadline_passed(job, utc_now()):
@@ -400,7 +406,9 @@ class BatchJobAdmissionService:
     async def _release_hold(self, job: BatchJob) -> None:
         """Release an active hold without charging; safe to repeat."""
         released = await CreditHoldService.release(self.db, job.id)
-        if released or job.billing_state == HELD or job.billing_mode == "paid":
+        # A dormant scheduled paid job that fails before its deferred hold was
+        # created keeps billing_state "none": no hold ever existed to release.
+        if released or job.billing_state == HELD:
             job.billing_state = RELEASED
             job.charged_credits = 0
 
@@ -429,7 +437,20 @@ class BatchJobAdmissionService:
         job.updated_at = now
 
     @staticmethod
+    def _is_dormant(job: BatchJob, now: datetime) -> bool:
+        """A scheduled job that has not reached its activation instant yet."""
+        return (
+            getattr(job, "scheduled_for", None) is not None
+            and getattr(job, "activated_at", None) is None
+            and job.scheduled_for > now
+        )
+
+    @staticmethod
     def _queue_deadline_passed(job: BatchJob, now: datetime) -> bool:
+        # Dormant scheduled jobs never expire: their queue deadline is only
+        # stamped at activation.
+        if BatchJobAdmissionService._is_dormant(job, now):
+            return False
         return job.queue_expires_at is not None and job.queue_expires_at <= now
 
     async def _update_queued(
@@ -443,6 +464,8 @@ class BatchJobAdmissionService:
             if job is None or job.state != "queued":
                 return False
             now = utc_now()
+            if self._is_dormant(job, now):
+                return False
             if self._queue_deadline_passed(job, now):
                 await self._expire_job(job, now)
             elif reason is None:
@@ -512,6 +535,16 @@ class BatchJobAdmissionService:
                 return None
 
             now = utc_now()
+            if self._is_dormant(job, now):
+                return None
+            # Activation: the queue deadline (and, for paid jobs, the credit
+            # hold below) starts at the first locked admission attempt at or
+            # after scheduled_for — never at submission time.
+            if getattr(job, "scheduled_for", None) is not None and job.activated_at is None:
+                job.activated_at = now
+                job.queue_expires_at = now + timedelta(
+                    seconds=settings.batch_jobs_queue_ttl_seconds
+                )
             if self._queue_deadline_passed(job, now):
                 await self._expire_job(job, now)
                 return None
@@ -616,9 +649,36 @@ class BatchJobAdmissionService:
                 if not (settings.batch_jobs_allow_paid_plans and settings.credits_enabled):
                     await self._fail_job(job, "paid_plan_unsupported", _POLICY_PROOF, now)
                     return None
-                if job.billing_mode != "paid" or job.billing_state != HELD:
+                if job.billing_mode != "paid":
                     await self._fail_job(job, "billing_unavailable", _POLICY_PROOF, now)
                     return None
+                if job.billing_state != HELD:
+                    # Deferred activation hold: scheduled submissions create
+                    # no hold at submit time, so the first admission attempt
+                    # creates (and balance-proves) it now, under the same
+                    # admission -> user -> hold lock order as submission.
+                    # Immediate jobs without a hold keep failing closed.
+                    if getattr(job, "scheduled_for", None) is None:
+                        await self._fail_job(job, "billing_unavailable", _POLICY_PROOF, now)
+                        return None
+                    try:
+                        await CreditHoldService.create_hold(
+                            self.db,
+                            user_id=job.user_id,
+                            job_id=job.id,
+                            amount=int(job.authorized_credits or 0),
+                        )
+                    except CreditHoldError as exc:
+                        await self._fail_job(
+                            job,
+                            "insufficient_credits"
+                            if exc.code == "insufficient_credits"
+                            else "billing_unavailable",
+                            _POLICY_PROOF,
+                            now,
+                        )
+                        return None
+                    job.billing_state = HELD
                 hold = await self.db.scalar(
                     select(CreditHold)
                     .where(CreditHold.job_id == job.id)

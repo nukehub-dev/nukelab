@@ -21,6 +21,8 @@ ADMISSION_REVISION = "e2c7a9f4d6b1"
 BEFORE_PLAN_AVAILABILITY = "f1a2b3c4d5e6"
 PLAN_AVAILABILITY = "a3b8c1d4e5f6"
 HEAD_REVISION = "d42cf30ea917"
+ACCOUNT_REVISION = "b8c4a2f19d03"
+SCHEDULING_REVISION = "c7e5a9b2d814"
 
 REQUIRED_JOB_COLUMNS = {
     "user_id",
@@ -297,16 +299,20 @@ def test_plan_availability_migration_backfills_only_when_adding_flag(
 def test_batch_job_migration_upgrade_downgrade_and_reupgrade(migration_database):
     config, database = migration_database
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == [HEAD_REVISION]
+    assert script.get_heads() == [SCHEDULING_REVISION]
     assert script.get_revision(BATCH_REVISION).down_revision == PREVIOUS_REVISION
     assert script.get_revision(ADMISSION_REVISION).down_revision == BATCH_REVISION
     assert script.get_revision(HEAD_REVISION).down_revision == PLAN_AVAILABILITY
+    assert script.get_revision(ACCOUNT_REVISION).down_revision == HEAD_REVISION
+    assert script.get_revision(SCHEDULING_REVISION).down_revision == ACCOUNT_REVISION
     assert script.get_revision(PLAN_AVAILABILITY).down_revision == BEFORE_PLAN_AVAILABILITY
     assert script.get_revision(BEFORE_PLAN_AVAILABILITY).down_revision == ADMISSION_REVISION
 
     command.upgrade(config, "head")
     upgraded = asyncio.run(schema_state(database))
-    assert upgraded["revision"] == HEAD_REVISION
+    assert upgraded["revision"] == SCHEDULING_REVISION
+    assert {"job_schedules", "schedule_run_history"} <= upgraded["tables"]
+    assert {"scheduled_for", "activated_at"} <= upgraded["columns"]
     assert {"batch_jobs", "batch_job_logs", "credit_holds"} <= upgraded["tables"]
     assert REQUIRED_JOB_COLUMNS <= upgraded["columns"]
     assert upgraded["hold_columns"] == REQUIRED_HOLD_COLUMNS
@@ -422,7 +428,17 @@ def test_batch_job_migration_upgrade_downgrade_and_reupgrade(migration_database)
 
     command.upgrade(config, "head")
     reupgraded = asyncio.run(schema_state(database))
-    assert reupgraded["revision"] == HEAD_REVISION
+    assert reupgraded["revision"] == SCHEDULING_REVISION
     assert {"batch_jobs", "batch_job_logs", "credit_holds"} <= reupgraded["tables"]
     assert REQUIRED_JOB_COLUMNS <= reupgraded["columns"]
     assert reupgraded["hold_columns"] == REQUIRED_HOLD_COLUMNS
+
+    # The scheduling revision alone downgrades cleanly back to account tokens.
+    command.downgrade(config, ACCOUNT_REVISION)
+    scheduling_downgraded = asyncio.run(schema_state(database))
+    assert scheduling_downgraded["revision"] == ACCOUNT_REVISION
+    assert "job_schedules" not in scheduling_downgraded["tables"]
+    assert "schedule_run_history" not in scheduling_downgraded["tables"]
+    assert {"scheduled_for", "activated_at", "missed_count"}.isdisjoint(
+        scheduling_downgraded["columns"]
+    )

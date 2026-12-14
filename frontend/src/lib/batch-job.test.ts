@@ -31,7 +31,11 @@ import {
   jobRuntimeSeconds,
   jobStateDescription,
   jobStateLabel,
+  localInputValueFromIso,
+  nowLocalInputValue,
   parseJobArgs,
+  scheduledForError,
+  scheduledForFromLocalInput,
   parseJobListSearch,
   validateJobArgv,
 } from './batch-job'
@@ -275,5 +279,42 @@ describe('paging, polling and cost', () => {
     expect(capabilities.enabled).toBe(false)
     expect(capabilities.can_submit).toBe(false)
     expect(capabilities.limits.max_runtime_seconds).toBe(7200)
+  })
+})
+
+describe('scheduled start', () => {
+  const now = new Date(2026, 0, 15, 10, 0, 0)
+
+  it('converts a local datetime-local value to the UTC instant', () => {
+    const local = '2026-01-15T12:30'
+    expect(scheduledForFromLocalInput(local)).toBe(new Date(local).toISOString())
+    expect(scheduledForFromLocalInput('')).toBeNull()
+    expect(scheduledForFromLocalInput('not-a-date')).toBeNull()
+  })
+
+  it('round-trips server naive-UTC timestamps into local input values', () => {
+    const iso = '2026-01-15T12:30:00'
+    const local = localInputValueFromIso(iso)
+    expect(scheduledForFromLocalInput(local)).toBe(new Date('2026-01-15T12:30:00Z').toISOString())
+    expect(localInputValueFromIso(null)).toBe('')
+    expect(localInputValueFromIso('garbage')).toBe('')
+    expect(nowLocalInputValue(now)).toMatch(/^2026-01-15T10:00$/)
+  })
+
+  it('requires a future start when scheduling is enabled', () => {
+    expect(scheduledForError('', now)).toContain('Choose a start time')
+    expect(scheduledForError('2026-01-15T09:59', now)).toContain('future')
+    expect(scheduledForError('2026-01-15T10:00', now)).toContain('future')
+    expect(scheduledForError('2026-01-15T10:01', now)).toBeNull()
+    expect(scheduledForError('not-a-date', now)).toContain('valid')
+  })
+
+  it('includes the scheduled start in the request signature', () => {
+    const scheduled = { ...request, scheduled_for: '2026-01-16T03:00:00.000Z' }
+    expect(jobRequestSignature(scheduled)).not.toBe(jobRequestSignature(request))
+    expect(jobRequestSignature(scheduled)).toBe(jobRequestSignature({ ...scheduled }))
+    expect(jobErrorField('scheduled_for_in_past')).toBe('scheduled_for')
+    expect(jobErrorMessage('scheduled_for_in_past', 'fallback')).toContain('future')
+    expect(jobReasonCopy('scheduled')).toContain('Scheduled for a future time')
   })
 })

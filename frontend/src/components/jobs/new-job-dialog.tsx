@@ -28,11 +28,15 @@ import {
   jobRequestSignature,
   jobRuntimeDisplay,
   jobRuntimeSeconds,
+  localInputValueFromIso,
+  nowLocalInputValue,
   parseJobArgs,
+  scheduledForError,
+  scheduledForFromLocalInput,
   validateJobArgv,
   type JobRuntimeUnit,
 } from '../../lib/batch-job'
-import { cn, formatBytes, formatDuration, parseMemoryString } from '../../lib/utils'
+import { cn, formatBytes, formatDate, formatDuration, parseMemoryString } from '../../lib/utils'
 import { isBatchJobPlan } from '../../lib/plan-availability'
 import { usePlans } from '../../hooks/use-plans'
 import { useEligibleJobRevisions, useCreateJob } from '../../hooks/use-jobs'
@@ -71,6 +75,8 @@ interface JobFormState {
   argsText: string
   runtimeValue: string
   runtimeUnit: JobRuntimeUnit
+  scheduledEnabled: boolean
+  scheduledFor: string
 }
 
 const RUNTIME_UNIT_FACTOR: Record<JobRuntimeUnit, number> = {
@@ -90,12 +96,18 @@ function emptyForm(capabilities: JobCapabilities): JobFormState {
     argsText: '',
     runtimeValue: runtime.value,
     runtimeUnit: runtime.unit,
+    scheduledEnabled: false,
+    scheduledFor: '',
   }
 }
 
 function formFromInitialValues(initial: CreateJobRequest): JobFormState {
   const runtime = jobRuntimeDisplay(initial.max_runtime_seconds)
   const argv = initial.argv ?? []
+  const scheduledIso = scheduledForFromLocalInput(
+    localInputValueFromIso(initial.scheduled_for ?? null)
+  )
+  const scheduledInFuture = scheduledIso !== null && new Date(scheduledIso).getTime() > Date.now()
   return {
     name: initial.name ?? '',
     revisionId: initial.revision_id ?? '',
@@ -105,6 +117,8 @@ function formFromInitialValues(initial: CreateJobRequest): JobFormState {
     argsText: argv.slice(1).join('\n'),
     runtimeValue: runtime.value,
     runtimeUnit: runtime.unit,
+    scheduledEnabled: scheduledInFuture,
+    scheduledFor: scheduledInFuture ? localInputValueFromIso(initial.scheduled_for ?? null) : '',
   }
 }
 
@@ -236,6 +250,7 @@ export function NewJobDialog({
       ? jobMaximumCost(selectedPlan.cost_per_hour, runtimeSeconds, capabilities.billing_mode)
       : 0
   const submissionDisabled = !capabilities.can_submit || !canWrite
+  const scheduledIso = form.scheduledEnabled ? scheduledForFromLocalInput(form.scheduledFor) : null
 
   useEffect(() => {
     if (!open) return
@@ -260,9 +275,11 @@ export function NewJobDialog({
               ? 'max_runtime_seconds'
               : key === 'executable' || key === 'argsText'
                 ? 'argv'
-                : key === 'name'
-                  ? 'name'
-                  : null
+                : key === 'scheduledFor' || key === 'scheduledEnabled'
+                  ? 'scheduled_for'
+                  : key === 'name'
+                    ? 'name'
+                    : null
     if (!field) return
     setFieldErrors((current) => {
       if (!current[field]) return current
@@ -320,6 +337,11 @@ export function NewJobDialog({
       )}.`
     }
 
+    if (form.scheduledEnabled) {
+      const scheduledError = scheduledForError(form.scheduledFor)
+      if (scheduledError) errors.scheduled_for = scheduledError
+    }
+
     setFieldErrors(errors)
     if (Object.keys(errors).length > 0) return null
     return {
@@ -329,6 +351,7 @@ export function NewJobDialog({
       volume_id: form.volumeId,
       argv,
       max_runtime_seconds: runtimeSeconds,
+      scheduled_for: form.scheduledEnabled ? scheduledForFromLocalInput(form.scheduledFor) : null,
     }
   }
 
@@ -725,6 +748,41 @@ export function NewJobDialog({
             <FieldMessage id={runtimeErrorId} message={fieldErrors.max_runtime_seconds} />
           </div>
 
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-2">
+              <input
+                id="job-schedule-toggle"
+                data-testid="job-schedule-toggle"
+                type="checkbox"
+                checked={form.scheduledEnabled}
+                onChange={(event) => update('scheduledEnabled', event.target.checked)}
+                className="h-4 w-4 rounded border-input accent-primary"
+              />
+              <Label htmlFor="job-schedule-toggle">Schedule for later</Label>
+            </div>
+            <Input
+              id="job-scheduled-for"
+              data-testid="job-scheduled-for"
+              type="datetime-local"
+              value={form.scheduledFor}
+              min={nowLocalInputValue()}
+              disabled={!form.scheduledEnabled}
+              aria-invalid={!!fieldErrors.scheduled_for}
+              aria-describedby={
+                fieldErrors.scheduled_for ? 'job-scheduled-for-error' : 'job-scheduled-for-help'
+              }
+              onChange={(event) => update('scheduledFor', event.target.value)}
+            />
+            <p id="job-scheduled-for-help" className="text-xs text-muted-foreground">
+              {form.scheduledEnabled
+                ? capabilities.billing_mode === 'paid'
+                  ? 'The job stays dormant until this time — no queue deadline runs and no credit hold is taken until it activates. Choices and balance are rechecked then.'
+                  : 'The job stays dormant until this time — no queue deadline runs while it waits. Choices are rechecked when it activates.'
+                : 'Leave off to run as soon as capacity allows.'}
+            </p>
+            <FieldMessage id="job-scheduled-for-error" message={fieldErrors.scheduled_for} />
+          </div>
+
           <div className="rounded-xl border border-border/50 bg-surface/50 p-4">
             <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
               <Info className="h-3.5 w-3.5" aria-hidden="true" />
@@ -748,6 +806,12 @@ export function NewJobDialog({
                 </dd>
               </div>
               <div>
+                <dt className="text-muted-foreground">Starts</dt>
+                <dd className="mt-0.5 break-words text-foreground">
+                  {scheduledIso ? formatDate(scheduledIso) : 'As soon as capacity allows'}
+                </dd>
+              </div>
+              <div>
                 <dt className="text-muted-foreground">
                   {capabilities.billing_mode === 'paid' ? 'Maximum hold' : 'Maximum cost'}
                 </dt>
@@ -768,8 +832,9 @@ export function NewJobDialog({
                     data-testid="job-hold-refund-note"
                     className="mt-1 text-[11px] leading-relaxed text-muted-foreground"
                   >
-                    Held until the job finishes. Unused credits are refunded after the terminal
-                    result.
+                    {form.scheduledEnabled
+                      ? 'No hold is taken while the job waits. The maximum hold is created when the scheduled start arrives, and unused credits are refunded after the terminal result.'
+                      : 'Held until the job finishes. Unused credits are refunded after the terminal result.'}
                   </p>
                 )}
               </div>

@@ -22,6 +22,7 @@ __all__ = [
     "VolumeOperation",
     "GpuAllocation",
     "HealthCheck",
+    "JobSchedule",
     "LoginEvent",
     "MaintenanceWindow",
     "Notification",
@@ -36,6 +37,7 @@ __all__ = [
     "ServerMetric",
     "ServerPlan",
     "ServerQueue",
+    "ScheduleRunHistory",
     "ServerSchedule",
     "ServerVolume",
     "SharedWorkspace",
@@ -67,6 +69,7 @@ from app.models.environment_revision import EnvironmentRevision as EnvironmentRe
 from app.models.environment_template import EnvironmentTemplate as EnvironmentTemplate
 from app.models.gpu_allocation import GpuAllocation as GpuAllocation
 from app.models.health_check import HealthCheck as HealthCheck
+from app.models.job_schedule import JobSchedule as JobSchedule
 from app.models.login_event import LoginEvent as LoginEvent
 from app.models.maintenance_window import MaintenanceWindow as MaintenanceWindow
 from app.models.notification import Notification as Notification
@@ -76,6 +79,7 @@ from app.models.push_subscription import PushSubscription as PushSubscription
 from app.models.refresh_token import RefreshToken as RefreshToken
 from app.models.request_metric import RequestMetric as RequestMetric
 from app.models.resource_quota import ResourceQuota as ResourceQuota
+from app.models.schedule_run_history import ScheduleRunHistory as ScheduleRunHistory
 from app.models.server import Server as Server
 from app.models.server_access_token import ServerAccessToken as ServerAccessToken
 from app.models.server_launch_intent import ServerLaunchIntent as ServerLaunchIntent

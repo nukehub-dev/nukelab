@@ -70,6 +70,7 @@ export interface JobSummary {
   reason_code: string | null
   environment_name: string
   created_at: string
+  scheduled_for: string | null
   started_at: string | null
   finished_at: string | null
   can_cancel: boolean
@@ -138,6 +139,8 @@ export interface JobDetail {
   reason_message: string | null
   created_at: string
   updated_at: string | null
+  scheduled_for: string | null
+  activated_at: string | null
   queue_expires_at: string | null
   started_at: string | null
   finished_at: string | null
@@ -186,6 +189,65 @@ export interface CreateJobRequest {
   volume_id: string
   argv: string[]
   max_runtime_seconds: number
+  /** ISO instant; omit/null submits immediately, a future value creates a dormant scheduled job. */
+  scheduled_for?: string | null
+}
+
+export interface JobSchedule {
+  id: string
+  user_id: string
+  name: string
+  cron_expression: string
+  timezone: string | null
+  is_active: boolean
+  revision_id: string | null
+  plan_id: string | null
+  volume_id: string | null
+  argv: string[]
+  max_runtime_seconds: number
+  last_run_at: string | null
+  next_run_at: string | null
+  run_count: number
+  missed_count: number
+  consecutive_failures: number
+  last_error: string | null
+  last_outcome: string | null
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface CreateJobScheduleRequest {
+  name: string
+  cron_expression: string
+  timezone: string
+  is_active?: boolean
+  revision_id: string
+  plan_id: string
+  volume_id: string
+  argv: string[]
+  max_runtime_seconds?: number
+}
+
+export interface JobScheduleList {
+  items: JobSchedule[]
+}
+
+export interface ScheduleRunHistoryItem {
+  id: string
+  schedule_kind: string
+  schedule_id: string
+  outcome: string
+  reason_code: string | null
+  detail: string | null
+  occurrence_at: string | null
+  evaluated_at: string | null
+  missed_count: number
+  result_id: string | null
+  created_at: string | null
+}
+
+export interface ScheduleRunHistoryList {
+  items: ScheduleRunHistoryItem[]
 }
 
 export type JobErrorCode =
@@ -206,6 +268,14 @@ export type JobErrorCode =
   | 'job_not_cancellable'
   | 'recovery_required'
   | 'runtime_unverifiable'
+  | 'scheduled_for_in_past'
+  | 'job_schedule_not_found'
 
 export type JobFormField =
-  'name' | 'revision_id' | 'plan_id' | 'volume_id' | 'argv' | 'max_runtime_seconds'
+  | 'name'
+  | 'revision_id'
+  | 'plan_id'
+  | 'volume_id'
+  | 'argv'
+  | 'max_runtime_seconds'
+  | 'scheduled_for'

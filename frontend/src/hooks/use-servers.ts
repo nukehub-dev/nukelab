@@ -354,7 +354,38 @@ export interface ServerSchedule {
   last_run_at?: string
   next_run_at?: string
   run_count: number
+  missed_count?: number
+  consecutive_failures?: number
+  last_error?: string | null
+  last_outcome?: string | null
   created_at?: string
+}
+
+export interface ServerScheduleRun {
+  id: string
+  schedule_kind: string
+  schedule_id: string
+  outcome: string
+  reason_code: string | null
+  detail: string | null
+  occurrence_at: string | null
+  evaluated_at: string | null
+  missed_count: number
+  result_id: string | null
+  created_at: string | null
+}
+
+export function useServerScheduleRuns(serverId: string, scheduleId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ['server-schedules', serverId, scheduleId, 'runs'],
+    queryFn: async () => {
+      const response = await api.get<{ runs: ServerScheduleRun[] }>(
+        `/schedules/servers/${serverId}/schedules/${scheduleId}/runs`
+      )
+      return response.runs
+    },
+    enabled: !!serverId && !!scheduleId && enabled,
+  })
 }
 
 export function useServerSchedules(serverId: string) {

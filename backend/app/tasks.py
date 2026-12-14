@@ -800,12 +800,14 @@ def evaluate_schedules(self):
             service = ScheduleService(resources.db)
             schedules = await service.get_due_schedules()
             candidates = [(inspect(schedule).identity[0], schedule) for schedule in schedules]
-            executed = failed = 0
+            executed = failed = skipped = 0
             for schedule_id, schedule in candidates:
                 try:
                     result = await service.execute_schedule(schedule)
                     if result.get("success"):
                         executed += 1
+                    elif result.get("skipped"):
+                        skipped += 1
                     else:
                         failed += 1
                         logger.error("Schedule %s failed: %s", schedule_id, result.get("error"))
@@ -813,7 +815,51 @@ def evaluate_schedules(self):
                     await resources.db.rollback()
                     failed += 1
                     logger.exception("Error executing schedule %s", schedule_id)
-            return f"Executed {executed} schedules, {failed} failed"
+
+            # Recurring job schedules fire through the same beat tick. Their
+            # evaluation is isolated: a failure here never masks the server
+            # schedule results above.
+            job_fired = job_failed = job_skipped = 0
+            try:
+                from app.services.job_schedule_service import JobScheduleService
+
+                job_service = JobScheduleService(resources.db)
+                due_jobs = await job_service.get_due_schedules()
+                job_candidates = [
+                    (inspect(schedule).identity[0], schedule) for schedule in due_jobs
+                ]
+                for job_schedule_id, job_schedule in job_candidates:
+                    try:
+                        result = await job_service.execute_schedule(job_schedule)
+                        if result.get("success"):
+                            job_fired += 1
+                        elif result.get("skipped"):
+                            job_skipped += 1
+                        else:
+                            job_failed += 1
+                            logger.error(
+                                "Job schedule %s failed: %s",
+                                job_schedule_id,
+                                result.get("error"),
+                            )
+                    except Exception:
+                        await resources.db.rollback()
+                        job_failed += 1
+                        logger.exception("Error executing job schedule %s", job_schedule_id)
+            except Exception:
+                # The operation-owned session is discarded when this tick
+                # ends; per-schedule failures above already rolled back.
+                logger.warning("Job schedule evaluation deferred", exc_info=True)
+
+            summary = f"Executed {executed} schedules, {failed} failed"
+            if skipped:
+                summary += f", {skipped} skipped"
+            if job_fired or job_failed or job_skipped:
+                summary += (
+                    f"; job schedules: {job_fired} fired, {job_failed} failed, "
+                    f"{job_skipped} skipped"
+                )
+            return summary
 
     try:
         return run_operation(evaluate, timeout_seconds=settings.server_launch_timeout_seconds)

@@ -31,8 +31,15 @@ from app.schemas.batch_job import (
     EligibleRevisionsResponse,
     JobCapabilitiesResponse,
     JobLogsResponse,
+    JobScheduleCreateRequest,
+    JobScheduleDetail,
+    JobScheduleListResponse,
+    JobScheduleUpdateRequest,
+    ScheduleRunHistoryItem,
+    ScheduleRunHistoryResponse,
 )
 from app.services.batch_job_service import BatchJobService, JobError
+from app.services.job_schedule_service import JobScheduleService
 
 router = APIRouter()
 
@@ -83,6 +90,93 @@ async def eligible_revisions(
     db: db_session,
 ) -> EligibleRevisionsResponse:
     return await BatchJobService(db).eligible_revisions(current_user)
+
+
+# Recurring job schedules. These routes must stay above ``/{job_id}`` so the
+# literal "schedules" segment is never parsed as a job identifier.
+@router.get("/schedules", response_model=JobScheduleListResponse, dependencies=[read_scope])
+async def list_job_schedules(
+    current_user: read_user,
+    db: db_session,
+) -> JobScheduleListResponse:
+    schedules = await JobScheduleService(db).list_schedules(current_user)
+    return JobScheduleListResponse(items=[JobScheduleDetail(**s.to_dict()) for s in schedules])
+
+
+@router.post(
+    "/schedules",
+    response_model=JobScheduleDetail,
+    status_code=201,
+    dependencies=[submit_scope],
+)
+async def create_job_schedule(
+    request: JobScheduleCreateRequest,
+    current_user: write_user,
+    db: db_session,
+) -> JobScheduleDetail:
+    try:
+        schedule = await JobScheduleService(db).create_schedule(current_user, request)
+    except JobError as exc:
+        raise _http_error(exc) from exc
+    return JobScheduleDetail(**schedule.to_dict())
+
+
+@router.get("/schedules/{schedule_id}", response_model=JobScheduleDetail, dependencies=[read_scope])
+async def get_job_schedule(
+    schedule_id: uuid.UUID,
+    current_user: read_user,
+    db: db_session,
+) -> JobScheduleDetail:
+    try:
+        schedule = await JobScheduleService(db).get_schedule(current_user, schedule_id)
+    except JobError as exc:
+        raise _http_error(exc) from exc
+    return JobScheduleDetail(**schedule.to_dict())
+
+
+@router.put(
+    "/schedules/{schedule_id}", response_model=JobScheduleDetail, dependencies=[submit_scope]
+)
+async def update_job_schedule(
+    schedule_id: uuid.UUID,
+    request: JobScheduleUpdateRequest,
+    current_user: write_user,
+    db: db_session,
+) -> JobScheduleDetail:
+    try:
+        schedule = await JobScheduleService(db).update_schedule(current_user, schedule_id, request)
+    except JobError as exc:
+        raise _http_error(exc) from exc
+    return JobScheduleDetail(**schedule.to_dict())
+
+
+@router.delete("/schedules/{schedule_id}", dependencies=[submit_scope])
+async def delete_job_schedule(
+    schedule_id: uuid.UUID,
+    current_user: write_user,
+    db: db_session,
+) -> dict[str, str]:
+    deleted = await JobScheduleService(db).delete_schedule(current_user, schedule_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail={"code": "job_schedule_not_found"})
+    return {"message": "Job schedule deleted", "schedule_id": str(schedule_id)}
+
+
+@router.get(
+    "/schedules/{schedule_id}/runs",
+    response_model=ScheduleRunHistoryResponse,
+    dependencies=[read_scope],
+)
+async def list_job_schedule_runs(
+    schedule_id: uuid.UUID,
+    current_user: read_user,
+    db: db_session,
+) -> ScheduleRunHistoryResponse:
+    try:
+        runs = await JobScheduleService(db).list_run_history(current_user, schedule_id)
+    except JobError as exc:
+        raise _http_error(exc) from exc
+    return ScheduleRunHistoryResponse(items=[ScheduleRunHistoryItem(**run) for run in runs])
 
 
 @router.post("", response_model=BatchJobDetail, status_code=202, dependencies=[submit_scope])

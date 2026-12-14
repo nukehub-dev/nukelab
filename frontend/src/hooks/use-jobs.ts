@@ -18,6 +18,7 @@ import {
 import { PERMISSIONS, useAuthStore } from '../stores/auth-store'
 import type {
   CreateJobRequest,
+  CreateJobScheduleRequest,
   EligibleJobRevisionList,
   JobBulkCancelResponse,
   JobCapabilities,
@@ -25,6 +26,9 @@ import type {
   JobListFilter,
   JobLogs,
   JobPage,
+  JobSchedule,
+  JobScheduleList,
+  ScheduleRunHistoryList,
 } from '../types/batch-job'
 
 export const jobKeys = {
@@ -39,6 +43,9 @@ export const jobKeys = {
     ['batch-jobs', ownerId, 'detail', id] as const,
   logs: (ownerId: string | undefined, id: string | undefined) =>
     ['batch-jobs', ownerId, 'logs', id] as const,
+  schedules: (ownerId: string | undefined) => ['batch-jobs', ownerId, 'schedules'] as const,
+  scheduleRuns: (ownerId: string | undefined, id: string | undefined) =>
+    ['batch-jobs', ownerId, 'schedule-runs', id] as const,
 }
 
 // The subscription outlives route mounts, including logout while another page is open.
@@ -234,6 +241,67 @@ export function useCancelJob() {
       if (!context?.ownerId || useAuthStore.getState().user?.id !== context.ownerId) return
       void client.invalidateQueries({ queryKey: jobKeys.detail(context.ownerId, job.id) })
       void client.invalidateQueries({ queryKey: jobKeys.lists(context.ownerId) })
+    },
+  })
+}
+
+export function useJobSchedules(enabled: boolean) {
+  const ownerId = useAuthStore((state) => state.user?.id)
+  const canRead = useCanReadJobs()
+  return useQuery<JobScheduleList>({
+    queryKey: jobKeys.schedules(ownerId),
+    queryFn: () => api.get<JobScheduleList>('/jobs/schedules'),
+    enabled: !!ownerId && canRead && enabled,
+    retry: false,
+    staleTime: 30_000,
+  })
+}
+
+export function useJobScheduleRuns(scheduleId: string | undefined, enabled: boolean) {
+  const ownerId = useAuthStore((state) => state.user?.id)
+  const canRead = useCanReadJobs()
+  return useQuery<ScheduleRunHistoryList>({
+    queryKey: jobKeys.scheduleRuns(ownerId, scheduleId),
+    queryFn: () => api.get<ScheduleRunHistoryList>(`/jobs/schedules/${scheduleId}/runs`),
+    enabled: !!ownerId && !!scheduleId && canRead && enabled,
+    retry: false,
+    staleTime: 30_000,
+  })
+}
+
+export function useCreateJobSchedule() {
+  const ownerId = useAuthStore((state) => state.user?.id)
+  const client = useQueryClient()
+  return useMutation<JobSchedule, Error, CreateJobScheduleRequest, { ownerId?: string }>({
+    mutationFn: (request) => {
+      if (useAuthStore.getState().user?.id !== ownerId) {
+        return Promise.reject(new Error('Account changed. Refresh the page.'))
+      }
+      return api.post<JobSchedule>('/jobs/schedules', request)
+    },
+    onMutate: () => ({ ownerId: useAuthStore.getState().user?.id }),
+    onSettled: (_data, _error, _request, context) => {
+      if (!context?.ownerId || useAuthStore.getState().user?.id !== context.ownerId) return
+      void client.invalidateQueries({ queryKey: jobKeys.schedules(context.ownerId) })
+    },
+  })
+}
+
+export function useDeleteJobSchedule() {
+  const ownerId = useAuthStore((state) => state.user?.id)
+  const client = useQueryClient()
+  return useMutation<unknown, Error, string, { ownerId?: string }>({
+    mutationFn: (scheduleId) => {
+      if (useAuthStore.getState().user?.id !== ownerId) {
+        return Promise.reject(new Error('Account changed. Refresh the page.'))
+      }
+      return api.delete(`/jobs/schedules/${scheduleId}`)
+    },
+    onMutate: () => ({ ownerId: useAuthStore.getState().user?.id }),
+    onSettled: (_data, _error, scheduleId, context) => {
+      if (!context?.ownerId || useAuthStore.getState().user?.id !== context.ownerId) return
+      void client.invalidateQueries({ queryKey: jobKeys.schedules(context.ownerId) })
+      void client.invalidateQueries({ queryKey: jobKeys.scheduleRuns(context.ownerId, scheduleId) })
     },
   })
 }

@@ -214,6 +214,11 @@ High-level layout; see the Child NAD Index below for domain-specific details.
   interval and cohort values consistent across `backend`, `celery-worker` and
   `celery-beat`; a missing worker or Beat value changes admission, scheduling,
   or leaves jobs uninspected.
+- **`evaluate_schedules` also fires recurring job schedules.** The beat task
+  submits frozen job payloads from `celery-worker` and records each
+  fired/skipped/failed outcome in `schedule_run_history`; keep the
+  `BATCH_JOBS_*` worker/Beat values consistent (below) so recurring firings
+  admit, bill, and cap exactly like interactive submissions.
 - **`BATCH_JOBS_SUBMISSION_ENABLED=false` blocks new submissions only.**
   Existing queued and admitted jobs continue dispatch, monitoring, cleanup and
   cancellation, and owner/admin history stays readable. Drain a pilot by

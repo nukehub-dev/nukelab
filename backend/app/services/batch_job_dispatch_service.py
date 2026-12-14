@@ -114,9 +114,18 @@ class BatchJobDispatchService:
             .execution_options(populate_existing=True)
         )
         cursor = _decode_cursor(setting.value if setting is not None else None)
+        now = utc_now()
+        # Dormant scheduled jobs (scheduled_for in the future, not yet
+        # activated) are invisible to dispatch until due; admission makes
+        # them visible again through the normal path.
+        due = or_(
+            BatchJob.scheduled_for.is_(None),
+            BatchJob.scheduled_for <= now,
+            BatchJob.activated_at.is_not(None),
+        )
         base = (
             select(BatchJob.id)
-            .where(BatchJob.state == "queued")
+            .where(BatchJob.state == "queued", due)
             .order_by(BatchJob.created_at.asc(), BatchJob.id.asc())
             .limit(limit)
         )

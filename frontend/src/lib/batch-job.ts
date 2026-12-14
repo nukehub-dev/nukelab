@@ -128,6 +128,7 @@ const JOB_REASON_COPY: Record<string, string> = {
   recovery_required:
     'The outcome needs operator verification. No retry is available until it is reconciled.',
   feature_disabled: 'Batch job submission is disabled on this deployment.',
+  scheduled: 'Scheduled for a future time. It activates at the chosen start time.',
 }
 
 const JOB_FORM_FIELDS: readonly JobFormField[] = [
@@ -137,6 +138,7 @@ const JOB_FORM_FIELDS: readonly JobFormField[] = [
   'volume_id',
   'argv',
   'max_runtime_seconds',
+  'scheduled_for',
 ]
 
 const JOB_ERROR_COPY: Record<string, string> = {
@@ -168,6 +170,8 @@ const JOB_ERROR_COPY: Record<string, string> = {
   queue_expired: 'The job waited past the queue limit and expired before it could start.',
   request_cancelled: 'The job was cancelled before it started.',
   cancellation_requested: 'A stop was requested for this job.',
+  scheduled_for_in_past: 'Choose a start time in the future.',
+  job_schedule_not_found: 'This recurring job schedule is unavailable or no longer exists.',
 }
 
 const JOB_ERROR_FIELDS: Record<string, JobFormField> = {
@@ -178,6 +182,7 @@ const JOB_ERROR_FIELDS: Record<string, JobFormField> = {
   paid_plan_unsupported: 'plan_id',
   volume_unavailable: 'volume_id',
   volume_busy: 'volume_id',
+  scheduled_for_in_past: 'scheduled_for',
 }
 
 const JOB_LOG_LABELS: Record<JobLogState, string> = {
@@ -277,6 +282,8 @@ export function jobFieldLabel(field: JobFormField): string {
       return 'Command'
     case 'max_runtime_seconds':
       return 'Maximum runtime'
+    case 'scheduled_for':
+      return 'Start time'
   }
 }
 
@@ -399,7 +406,45 @@ export function jobRequestSignature(request: CreateJobRequest): string {
     volume_id: request.volume_id,
     argv: request.argv,
     max_runtime_seconds: request.max_runtime_seconds,
+    scheduled_for: request.scheduled_for ?? null,
   })
+}
+
+/** Format a Date as a local ``datetime-local`` input value (minute precision). */
+export function toLocalInputValue(date: Date): string {
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
+    date.getHours()
+  )}:${pad(date.getMinutes())}`
+}
+
+/** Current local time as a ``datetime-local`` value, for use as an input minimum. */
+export function nowLocalInputValue(now: Date = new Date()): string {
+  return toLocalInputValue(now)
+}
+
+/** Convert a ``datetime-local`` value (browser-local) to the UTC ISO instant the API stores. */
+export function scheduledForFromLocalInput(value: string): string | null {
+  if (!value) return null
+  const parsed = new Date(value)
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString()
+}
+
+/** Convert a server timestamp (naive UTC or offset ISO) to a local ``datetime-local`` value. */
+export function localInputValueFromIso(iso: string | null | undefined): string {
+  if (!iso) return ''
+  const hasOffset = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(iso)
+  const parsed = new Date(hasOffset ? iso : `${iso}Z`)
+  return Number.isNaN(parsed.getTime()) ? '' : toLocalInputValue(parsed)
+}
+
+/** Validate a scheduled start: empty is immediate; a set value must be a future instant. */
+export function scheduledForError(value: string, now: Date = new Date()): string | null {
+  if (!value) return 'Choose a start time, or turn scheduling off to run now.'
+  const parsed = new Date(value)
+  if (Number.isNaN(parsed.getTime())) return 'Choose a valid start time.'
+  if (parsed.getTime() <= now.getTime()) return 'Choose a start time in the future.'
+  return null
 }
 
 /**

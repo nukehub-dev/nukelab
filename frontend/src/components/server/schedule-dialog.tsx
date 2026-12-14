@@ -2,14 +2,31 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 import { useState } from 'react'
-import { Calendar, Plus, Play, Square, RotateCcw, Trash2, Clock, X } from 'lucide-react'
+import {
+  Calendar,
+  Plus,
+  Play,
+  Square,
+  RotateCcw,
+  Trash2,
+  Clock,
+  X,
+  ChevronDown,
+  ChevronRight,
+} from 'lucide-react'
 import { cn, formatDate } from '../../lib/utils'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogClose } from '../ui/dialog'
 import { Select, SelectItem } from '../ui/select'
 import { Input } from '../ui/input'
 import { CronBuilder } from '../cron-builder'
 import { humanizeSchedule, parseCron } from '../../lib/cron-utils'
-import { useServerSchedules, useCreateSchedule, useDeleteSchedule } from '../../hooks/use-servers'
+import {
+  useServerSchedules,
+  useCreateSchedule,
+  useDeleteSchedule,
+  useServerScheduleRuns,
+  type ServerSchedule,
+} from '../../hooks/use-servers'
 import { useConfirmDialog } from '../ui/confirm-dialog'
 
 interface ScheduleDialogProps {
@@ -47,6 +64,123 @@ function actionMeta(action: string) {
   }
 }
 
+function ScheduleRow({ serverId, schedule }: { serverId: string; schedule: ServerSchedule }) {
+  const [expanded, setExpanded] = useState(false)
+  const runs = useServerScheduleRuns(serverId, schedule.id, expanded)
+  const deleteSchedule = useDeleteSchedule()
+  const { confirm, dialog } = useConfirmDialog()
+  const meta = actionMeta(schedule.action)
+  const ActionIcon = meta.icon
+  const parsed = parseCron(schedule.cron_expression)
+  const humanCron = humanizeSchedule(parsed.minute, parsed.hour, parsed.days)
+  return (
+    <div className="p-3 rounded-xl bg-surface/50 border border-border/50">
+      <div className="flex items-center gap-3">
+        <div className={cn('p-2.5 rounded-xl flex-shrink-0', meta.iconBg)}>
+          <ActionIcon className={cn('w-4 h-4', meta.text)} />
+        </div>
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center gap-2">
+            <span className="text-sm font-medium capitalize">{meta.label}</span>
+            <span
+              className={cn(
+                'text-xs px-2 py-0.5 rounded-full font-medium',
+                schedule.is_active
+                  ? 'bg-emerald-500/10 text-emerald-400'
+                  : 'bg-muted text-muted-foreground'
+              )}
+            >
+              {schedule.is_active ? 'Active' : 'Inactive'}
+            </span>
+            {(schedule.missed_count ?? 0) > 0 && (
+              <span className="text-xs px-2 py-0.5 rounded-full font-medium bg-amber-500/10 text-amber-400">
+                {schedule.missed_count} missed
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 mt-0.5">
+            <Clock className="w-3 h-3 text-muted-foreground flex-shrink-0" />
+            <span className="text-xs text-muted-foreground">
+              {humanCron} · {schedule.timezone || 'UTC'}
+            </span>
+          </div>
+          {schedule.next_run_at && (
+            <p className="text-xs text-muted-foreground/70 mt-0.5">
+              Next: {formatDate(schedule.next_run_at)}
+            </p>
+          )}
+          {schedule.last_error && (
+            <p className="text-xs text-red-400 mt-0.5">Last failure: {schedule.last_error}</p>
+          )}
+        </div>
+        <button
+          onClick={() => setExpanded((value) => !value)}
+          aria-expanded={expanded}
+          className="p-2 rounded-lg hover:bg-muted text-muted-foreground hover:text-foreground transition-colors flex-shrink-0"
+        >
+          {expanded ? (
+            <ChevronDown className="w-3.5 h-3.5" />
+          ) : (
+            <ChevronRight className="w-3.5 h-3.5" />
+          )}
+        </button>
+        <button
+          onClick={async () => {
+            const confirmed = await confirm({
+              title: 'Delete Schedule',
+              description: 'Are you sure you want to delete this schedule?',
+              confirmLabel: 'Delete',
+              cancelLabel: 'Cancel',
+              variant: 'danger',
+            })
+            if (confirmed) deleteSchedule.mutate({ serverId, scheduleId: schedule.id })
+          }}
+          className="p-2 rounded-lg hover:bg-destructive/10 text-muted-foreground hover:text-destructive transition-colors flex-shrink-0"
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+        </button>
+      </div>
+      {expanded && (
+        <div className="mt-3 border-t border-border/40 pt-2">
+          {runs.isPending && <p className="text-xs text-muted-foreground">Loading run history…</p>}
+          {runs.isError && <p className="text-xs text-red-400">Run history could not be loaded.</p>}
+          {runs.data && runs.data.length === 0 && (
+            <p className="text-xs text-muted-foreground">No runs recorded yet.</p>
+          )}
+          {runs.data && runs.data.length > 0 && (
+            <ul className="space-y-1">
+              {runs.data.map((run) => (
+                <li key={run.id} className="flex flex-wrap items-center gap-2 text-xs">
+                  <span
+                    className={cn(
+                      'font-medium capitalize',
+                      run.outcome === 'fired' && 'text-emerald-400',
+                      run.outcome === 'skipped' && 'text-amber-400',
+                      run.outcome === 'failed' && 'text-red-400'
+                    )}
+                  >
+                    {run.outcome}
+                  </span>
+                  {(run.reason_code || run.detail) && (
+                    <span className="text-muted-foreground">{run.detail || run.reason_code}</span>
+                  )}
+                  {run.missed_count > 0 && (
+                    <span className="text-amber-400">{run.missed_count} missed</span>
+                  )}
+                  <span className="text-muted-foreground/70">
+                    {run.occurrence_at ? formatDate(run.occurrence_at) : ''}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+      {dialog}
+    </div>
+  )
+}
+
 export function ScheduleDialog({ open, onOpenChange, serverId }: ScheduleDialogProps) {
   const [showForm, setShowForm] = useState(false)
   const [newSchedule, setNewSchedule] = useState<{
@@ -57,8 +191,6 @@ export function ScheduleDialog({ open, onOpenChange, serverId }: ScheduleDialogP
   }>({ action: 'start', cron_expression: '0 9 * * *', timezone: 'UTC', is_active: true })
   const { data: schedules = [] } = useServerSchedules(serverId || '')
   const createSchedule = useCreateSchedule()
-  const deleteSchedule = useDeleteSchedule()
-  const { confirm, dialog } = useConfirmDialog()
 
   if (!serverId) return null
 
@@ -165,65 +297,12 @@ export function ScheduleDialog({ open, onOpenChange, serverId }: ScheduleDialogP
             </div>
           ) : (
             <div className="space-y-2 max-h-[400px] overflow-y-auto">
-              {schedules.map((schedule) => {
-                const meta = actionMeta(schedule.action)
-                const ActionIcon = meta.icon
-                const parsed = parseCron(schedule.cron_expression)
-                const humanCron = humanizeSchedule(parsed.minute, parsed.hour, parsed.days)
-                return (
-                  <div
-                    key={schedule.id}
-                    className="flex items-center gap-3 p-3 rounded-xl bg-surface/50 border border-border/50"
-                  >
-                    <div className={cn('p-2.5 rounded-xl flex-shrink-0', meta.iconBg)}>
-                      <ActionIcon className={cn('w-4 h-4', meta.text)} />
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-medium capitalize">{meta.label}</span>
-                        <span
-                          className={cn(
-                            'text-xs px-2 py-0.5 rounded-full font-medium',
-                            schedule.is_active
-                              ? 'bg-emerald-500/10 text-emerald-400'
-                              : 'bg-muted text-muted-foreground'
-                          )}
-                        >
-                          {schedule.is_active ? 'Active' : 'Inactive'}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-1.5 mt-0.5">
-                        <Clock className="w-3 h-3 text-muted-foreground flex-shrink-0" />
-                        <span className="text-xs text-muted-foreground">{humanCron}</span>
-                      </div>
-                      {schedule.next_run_at && (
-                        <p className="text-xs text-muted-foreground/70 mt-0.5">
-                          Next: {formatDate(schedule.next_run_at)}
-                        </p>
-                      )}
-                    </div>
-                    <button
-                      onClick={async () => {
-                        const confirmed = await confirm({
-                          title: 'Delete Schedule',
-                          description: 'Are you sure you want to delete this schedule?',
-                          confirmLabel: 'Delete',
-                          cancelLabel: 'Cancel',
-                          variant: 'danger',
-                        })
-                        if (confirmed) deleteSchedule.mutate({ serverId, scheduleId: schedule.id })
-                      }}
-                      className="p-2 rounded-lg hover:bg-destructive/10 text-muted-foreground hover:text-destructive transition-colors flex-shrink-0"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                )
-              })}
+              {schedules.map((schedule) => (
+                <ScheduleRow key={schedule.id} serverId={serverId} schedule={schedule} />
+              ))}
             </div>
           )}
         </div>
-        {dialog}
       </DialogContent>
     </Dialog>
   )
