@@ -15,6 +15,11 @@ depends_on = None
 
 
 def upgrade() -> None:
+    # Guarded for databases previously created by SQLAlchemy `create_all`
+    # (dev/test), where the table already exists from the model.
+    inspector = sa.inspect(op.get_bind())
+    if "system_webhook_endpoints" in inspector.get_table_names():
+        return
     op.create_table(
         "system_webhook_endpoints",
         sa.Column("id", sa.UUID(), nullable=False),
@@ -38,4 +43,6 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_table("system_webhook_endpoints")
+    inspector = sa.inspect(op.get_bind())
+    if "system_webhook_endpoints" in inspector.get_table_names():
+        op.drop_table("system_webhook_endpoints")
