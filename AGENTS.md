@@ -207,7 +207,8 @@ High-level layout; see the Child NAD Index below for domain-specific details.
 - **Queue, schedule and health tasks also spawn servers from `celery-worker`.**
   Pass runtime/security settings there too, not just to `backend`:
   `CONTAINER_HARDENING_ENABLED`, `CONTAINER_RUNTIME`, `SERVER_AUTH_*`,
-  `APP_URL`/`PUBLIC_URL`, `DEV_MODE`/`APP_ENV`, GPU and resource-pool settings.
+  `APP_URL`/`PUBLIC_URL`, `DEV_MODE`/`APP_ENV`, GPU, resource-pool and
+  `QUEUE_AGING_*` settings.
   A missing value changes behavior only on background-admitted launches.
 - **Batch jobs execute from `celery-worker`, with `celery-beat` scheduling
   dispatch, monitoring and recovery.** Keep the `BATCH_JOBS_*` runtime, limit,

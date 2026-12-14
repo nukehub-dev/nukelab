@@ -220,6 +220,10 @@ services:
             - QUEUE_TIMEOUT_SECONDS=${QUEUE_TIMEOUT_SECONDS:-3600}
             - QUEUE_MAX_PENDING_PER_OWNER=${QUEUE_MAX_PENDING_PER_OWNER:-5}
             - QUEUE_MAX_PENDING_TOTAL=${QUEUE_MAX_PENDING_TOTAL:-500}
+            - QUEUE_AGING_ENABLED=${QUEUE_AGING_ENABLED:-false}
+            - QUEUE_AGING_INTERVAL_MINUTES=${QUEUE_AGING_INTERVAL_MINUTES:-60}
+            - QUEUE_AGING_BONUS_PER_INTERVAL=${QUEUE_AGING_BONUS_PER_INTERVAL:-1}
+            - QUEUE_AGING_MAX_BONUS=${QUEUE_AGING_MAX_BONUS:-5}
             # Single-run batch jobs: the API owns submission capabilities and
             # the worker must read the same rollout/limit values at dispatch.
             - BATCH_JOBS_SUBMISSION_ENABLED=${BATCH_JOBS_SUBMISSION_ENABLED:-false}
@@ -537,6 +541,10 @@ services:
             - QUEUE_TIMEOUT_SECONDS=${QUEUE_TIMEOUT_SECONDS:-3600}
             - QUEUE_MAX_PENDING_PER_OWNER=${QUEUE_MAX_PENDING_PER_OWNER:-5}
             - QUEUE_MAX_PENDING_TOTAL=${QUEUE_MAX_PENDING_TOTAL:-500}
+            - QUEUE_AGING_ENABLED=${QUEUE_AGING_ENABLED:-false}
+            - QUEUE_AGING_INTERVAL_MINUTES=${QUEUE_AGING_INTERVAL_MINUTES:-60}
+            - QUEUE_AGING_BONUS_PER_INTERVAL=${QUEUE_AGING_BONUS_PER_INTERVAL:-1}
+            - QUEUE_AGING_MAX_BONUS=${QUEUE_AGING_MAX_BONUS:-5}
             # Single-run batch jobs: keep rollout/limit values identical to the
             # API container so background admission applies the same policy.
             - BATCH_JOBS_SUBMISSION_ENABLED=${BATCH_JOBS_SUBMISSION_ENABLED:-false}

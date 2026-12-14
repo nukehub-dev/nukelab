@@ -162,13 +162,12 @@ class TestServerActionErrors:
 
     @pytest.mark.asyncio
     async def test_get_server_queue_status_not_found(self, client, user_token):
-        """Getting queue status for non-existent server."""
+        """The legacy queue-status endpoint was removed."""
         response = await client.get(
             "/api/servers/00000000-0000-0000-0000-000000000000/queue-status",
             headers={"Authorization": f"Bearer {user_token}"},
         )
-        # Endpoint may return 200 with not_queued or 404
-        assert response.status_code in [200, 404]
+        assert response.status_code == 404
 
     @pytest.mark.asyncio
     async def test_get_server_access_token_not_found(self, client, user_token):

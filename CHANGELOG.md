@@ -16,6 +16,12 @@ section.
 
 ### Added
 
+- Queue start estimates: owner queue entries now report a fit-based estimate
+  (`eta_seconds`, `blocking_reason`, `ahead_count`) simulated against currently
+  available capacity/GPU/volumes. An estimate is only shown when the request
+  fits the current pool; otherwise the UI reports the estimate as unknown with
+  the blocking reason. Optional aging promotion (`QUEUE_AGING_*`, off by
+  default) can promote long-waiting entries at dispatch time.
 - Password recovery and email verification: enumeration-safe reset requests
   with hashed, single-use, expiring tokens delivered by the celery worker;
   reset confirmation revokes existing sessions; admins can issue a reset for
@@ -63,6 +69,8 @@ section.
 
 ### Changed
 
+- Removed the legacy `GET /api/servers/{id}/queue-status` endpoint; queue
+  discovery is served by the owner-scoped `/api/server-queue` routes.
 - Signed-commit CI now checks only the event range (pull-request base..head or
   push before..after) instead of full branch history, so legacy unsigned
   commits are excluded; the check remains advisory until PENT-NKL-007 signing

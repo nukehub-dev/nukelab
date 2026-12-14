@@ -1035,49 +1035,6 @@ async def ping_server_activity(
     }
 
 
-@router.get("/{server_id}/queue-status")
-async def get_server_queue_status(
-    server_id: str,
-    current_user: User = Depends(get_current_user),
-    _=Depends(require_permissions(Permission.SERVERS_READ_OWN, Permission.SERVERS_READ_ALL)),
-    db: AsyncSession = Depends(get_db),
-):
-    """Get queue status for a server that is waiting in queue."""
-    from app.models.server_queue import ServerQueue
-    from app.services.resource_pool_service import ResourcePoolService
-
-    result = await db.execute(
-        select(ServerQueue)
-        .where(ServerQueue.user_id == current_user.id, ServerQueue.status == "pending")
-        .order_by(ServerQueue.requested_at.desc())
-    )
-    entries = result.scalars().all()
-
-    if not entries:
-        return {"queued": False, "entries": []}
-
-    resource_pool = ResourcePoolService(db)
-
-    queue_data = []
-    for entry in entries:
-        position = await resource_pool.get_queue_position(str(entry.id))
-        queue_data.append(
-            {
-                "id": str(entry.id),
-                "server_name": entry.server_name,
-                "status": entry.status,
-                "priority": entry.priority,
-                "position": position,
-                "requested_at": entry.requested_at.isoformat() if entry.requested_at else None,
-            }
-        )
-
-    return {
-        "queued": True,
-        "entries": queue_data,
-    }
-
-
 @router.get("/{server_id}/logs")
 async def get_server_logs(
     server_id: str,
