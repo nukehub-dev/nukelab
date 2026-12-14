@@ -359,6 +359,30 @@ class ScheduleService:
                     action_url=f"/servers/{server_id}",
                     event_key="schedule_run",
                 )
+                # Bounded server-family system event for the committed
+                # scheduled transition (best-effort; never raises).
+                from app.services.system_webhook_service import (
+                    EVENT_SERVER_STARTED,
+                    EVENT_SERVER_STOPPED,
+                    emit_server_system_webhook,
+                )
+
+                if action == "stop":
+                    await emit_server_system_webhook(
+                        self.db,
+                        EVENT_SERVER_STOPPED,
+                        server_id=str(server_id),
+                        state="stopped",
+                        outcome_code="scheduled_stop",
+                    )
+                else:
+                    await emit_server_system_webhook(
+                        self.db,
+                        EVENT_SERVER_STARTED,
+                        server_id=str(server_id),
+                        state=status,
+                        outcome_code="restarted" if action == "restart" else "scheduled_start",
+                    )
                 await broadcast_server_status_change(
                     owner_id,
                     str(server_id),

@@ -57,12 +57,15 @@ section.
   the same ownership/scope rules as the JSON log endpoints; the server and
   job log viewers now download through these endpoints.
 - System webhooks: admins can configure platform webhook endpoints in Admin →
-  Settings (job/recovery/alert event families, enable/disable, one-time
+  Settings (job/server/recovery/alert event families, enable/disable, one-time
   signing secret with rotation, last-delivery status). Deliveries are signed
   per endpoint from celery-worker after the originating commit, so a broken
   receiver never changes a job, recovery, or alert result. Cloud-metadata
   and link-local targets are blocked; private/internal receivers are
-  allowed. Alert rules' webhook URLs now actually deliver.
+  allowed. Alert rules' webhook URLs now actually deliver. Server lifecycle
+  events (`server.started`, `server.stopped`, `server.failed`) now emit to
+  `notify_servers` endpoints after the lifecycle commit, with payloads
+  bounded to the server id, state, and outcome code.
 - Scoped workload secrets pilot for batch jobs (disabled by default):
   owners can store named secrets (optionally scoped to one environment
   template) through JWT-only `POST/GET /workload-secrets` routes with

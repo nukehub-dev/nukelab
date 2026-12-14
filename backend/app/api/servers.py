@@ -726,7 +726,10 @@ async def _perform_server_start(
     except _LAUNCH_ERRORS as error:
         raise _launch_http_error(error) from error
     await NotificationService(db).server_started(
-        user_id=owner_id, server_name=name, action_url=f"/servers/{server_id}"
+        user_id=owner_id,
+        server_name=name,
+        action_url=f"/servers/{server_id}",
+        server_id=server_id,
     )
     await broadcast_server_status_change(owner_id, server_id, result.status)
     return {"message": "Server started", "server_id": server_id, "status": result.status}
@@ -749,7 +752,10 @@ async def _perform_server_stop(server: Server, db: AsyncSession, server_id: str)
             await CreditService(db).reconcile_server_billing(result, plan)
             await db.commit()
     await NotificationService(db).server_stopped(
-        user_id=owner_id, server_name=name, action_url=f"/servers/{server_id}"
+        user_id=owner_id,
+        server_name=name,
+        action_url=f"/servers/{server_id}",
+        server_id=server_id,
     )
     await broadcast_server_status_change(owner_id, server_id, "stopped")
     return {"message": "Server stopped", "server_id": server_id, "status": "stopped"}
@@ -765,6 +771,20 @@ async def _perform_server_restart(
         result = await ServerLifecycleService(db, await get_driver()).restart(uuid.UUID(server_id))
     except _LAUNCH_ERRORS as error:
         raise _launch_http_error(error) from error
+    # No owner-notification helper exists for restarts; the lifecycle has
+    # committed, so emit the bounded server.started system event directly.
+    from app.services.system_webhook_service import (
+        EVENT_SERVER_STARTED,
+        emit_server_system_webhook,
+    )
+
+    await emit_server_system_webhook(
+        db,
+        EVENT_SERVER_STARTED,
+        server_id=server_id,
+        state=result.status,
+        outcome_code="restarted",
+    )
     await broadcast_server_status_change(owner_id, server_id, result.status)
     return {"message": "Server restarted", "server_id": server_id, "status": result.status}
 

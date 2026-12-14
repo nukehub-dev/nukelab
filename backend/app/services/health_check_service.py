@@ -244,7 +244,10 @@ class HealthCheckService:
             )
             await self.db.commit()
             await NotificationService(self.db).server_restarted(
-                user_id=owner_id, server_name=server_name, action_url=f"/servers/{server_id}"
+                user_id=owner_id,
+                server_name=server_name,
+                action_url=f"/servers/{server_id}",
+                server_id=str(server_id),
             )
             logger.info("Server %s: auto-restart successful", server_id)
         except Exception as error:

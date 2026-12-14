@@ -27,6 +27,7 @@ from app.services.alert_service import AlertService
 from app.services.system_webhook_service import (
     SystemWebhookService,
     decrypt_secret,
+    emit_server_system_webhook,
     emit_system_webhook,
 )
 from app.services.webhook_service import WebhookService, WebhookUrlError, validate_webhook_url
@@ -260,6 +261,10 @@ def _endpoint_row(**kwargs):
         ({"notify_recovery": True}, "recovery.attention", True),
         ({"notify_alerts": True}, "alert.fired", True),
         ({"notify_servers": True}, "server.started", True),
+        ({"notify_servers": True}, "server.stopped", True),
+        ({"notify_servers": True}, "server.failed", True),
+        ({"notify_servers": True}, "job.completed", False),
+        ({"notify_jobs": True}, "server.started", False),
         ({"notify_jobs": True}, "webhook.test", False),
     ],
 )
@@ -409,6 +414,262 @@ async def test_finalizer_terminal_emits_system_webhook_despite_owner_failure(
         "state": "cancelled",
         "outcome_code": "cancelled",
     }
+
+
+# ─── Server lifecycle events ───
+
+
+def _assert_bounded_server_payload(payload, test_user):
+    assert set(payload) == {"server_id", "state", "outcome_code"}
+    assert str(test_user.id) not in payload.values()
+    assert test_user.email not in str(payload)
+    for forbidden in ("argv", "env", "email", "user_id", "owner", "name", "error", "token"):
+        assert forbidden not in payload
+
+
+@pytest.mark.asyncio
+async def test_notification_helpers_emit_bounded_server_events(db_session, admin_user, test_user):
+    from app.services.notification_service import NotificationService
+
+    service = SystemWebhookService(db_session)
+    endpoint, _ = await service.create_endpoint(
+        name="servers",
+        url=PUBLIC_IP_URL,
+        notify_servers=True,
+        actor_id=str(admin_user.id),
+        created_by=admin_user.id,
+    )
+    server_id = uuid.uuid4()
+    delays = []
+    fake_task = MagicMock()
+    fake_task.delay = MagicMock(side_effect=lambda *args: delays.append(args))
+    notifier = NotificationService(db_session)
+
+    with patch("app.tasks.deliver_system_webhook", fake_task):
+        assert (
+            await notifier.server_started(
+                user_id=test_user.id,
+                server_name="argv --secret-token name",
+                server_id=str(server_id),
+            )
+        ) is not None
+        assert delays == [
+            (
+                str(endpoint.id),
+                "server.started",
+                {"server_id": str(server_id), "state": "running", "outcome_code": "running"},
+            )
+        ]
+
+        delays.clear()
+        assert (
+            await notifier.server_ready(
+                user_id=test_user.id, server_name="svc", server_id=str(server_id)
+            )
+        ) is not None
+        assert delays[0][1] == "server.started"
+        assert delays[0][2] == {
+            "server_id": str(server_id),
+            "state": "running",
+            "outcome_code": "ready",
+        }
+
+        delays.clear()
+        assert (
+            await notifier.server_stopped(
+                user_id=test_user.id,
+                server_name="svc",
+                reason="maintenance window announced",
+                server_id=str(server_id),
+            )
+        ) is not None
+        # Free-text reasons are sanitized to the event fallback.
+        assert delays[0][1] == "server.stopped"
+        assert delays[0][2] == {
+            "server_id": str(server_id),
+            "state": "stopped",
+            "outcome_code": "stopped",
+        }
+
+        delays.clear()
+        assert (
+            await notifier.server_failed(
+                user_id=test_user.id,
+                server_name="svc",
+                error="Out of memory token=abc123",
+                server_id=str(server_id),
+            )
+        ) is not None
+        assert delays[0][1] == "server.failed"
+        assert delays[0][2] == {
+            "server_id": str(server_id),
+            "state": "error",
+            "outcome_code": "failed",
+        }
+        _assert_bounded_server_payload(delays[0][2], test_user)
+        assert "abc123" not in str(delays[0][2])
+        assert "argv" not in str(delays[0][2])
+
+
+@pytest.mark.asyncio
+async def test_emit_server_system_webhook_family_and_sanitization(db_session, admin_user):
+    service = SystemWebhookService(db_session)
+    jobs_ep, _ = await service.create_endpoint(
+        name="jobs",
+        url=PUBLIC_IP_URL,
+        notify_jobs=True,
+        actor_id=str(admin_user.id),
+        created_by=admin_user.id,
+    )
+    servers_ep, _ = await service.create_endpoint(
+        name="servers",
+        url=PUBLIC_IP_URL,
+        notify_servers=True,
+        actor_id=str(admin_user.id),
+        created_by=admin_user.id,
+    )
+
+    delays = []
+    fake_task = MagicMock()
+    fake_task.delay = MagicMock(side_effect=lambda *args: delays.append(args))
+    server_id = uuid.uuid4()
+
+    with patch("app.tasks.deliver_system_webhook", fake_task):
+        enqueued = await emit_server_system_webhook(
+            db_session,
+            "server.failed",
+            server_id=server_id,
+            state="weird state",
+            outcome_code="Bad Code!",
+        )
+        assert enqueued == 1
+        assert delays == [
+            (
+                str(servers_ep.id),
+                "server.failed",
+                {"server_id": str(server_id), "state": "error", "outcome_code": "failed"},
+            )
+        ]
+        assert str(jobs_ep.id) not in [call[0] for call in delays]
+
+        delays.clear()
+        # Unidentifiable servers and unregistered server events emit nothing.
+        assert await emit_server_system_webhook(db_session, "server.started", server_id=None) == 0
+        assert (
+            await emit_server_system_webhook(db_session, "server.deleted", server_id=server_id) == 0
+        )
+        assert delays == []
+
+
+@pytest.mark.asyncio
+async def test_server_webhook_failure_never_breaks_notification(db_session, admin_user, test_user):
+    """Emit raising at either layer still returns the owner notification."""
+    from app.services.notification_service import NotificationService
+
+    service = SystemWebhookService(db_session)
+    await service.create_endpoint(
+        name="servers",
+        url=PUBLIC_IP_URL,
+        notify_servers=True,
+        actor_id=str(admin_user.id),
+        created_by=admin_user.id,
+    )
+    notifier = NotificationService(db_session)
+    server_id = str(uuid.uuid4())
+
+    with patch(
+        "app.services.system_webhook_service.emit_system_webhook",
+        AsyncMock(side_effect=RuntimeError("broker down")),
+    ):
+        notif = await notifier.server_started(
+            user_id=test_user.id, server_name="svc", server_id=server_id
+        )
+    assert notif is not None
+
+    with patch(
+        "app.services.system_webhook_service.emit_server_system_webhook",
+        AsyncMock(side_effect=RuntimeError("broker down")),
+    ):
+        notif = await notifier.server_stopped(
+            user_id=test_user.id, server_name="svc", server_id=server_id
+        )
+    assert notif is not None
+
+
+@pytest.mark.asyncio
+async def test_recovery_launch_finalize_emits_server_events(db_session, admin_user, test_user):
+    """Recovery finalize paths emit server.failed / server.started once."""
+    from app.services.operation_reconciliation import (
+        Liveness,
+        OperationKind,
+        ReconcileDecision,
+        RuntimeState,
+        TerminalState,
+    )
+    from app.services.recovery_notifications import RecoveryNotifier
+    from tests.services.test_operation_reconciler import add_minimal_launch
+
+    service = SystemWebhookService(db_session)
+    endpoint, _ = await service.create_endpoint(
+        name="servers-and-recovery",
+        url=PUBLIC_IP_URL,
+        notify_servers=True,
+        notify_recovery=True,
+        actor_id=str(admin_user.id),
+        created_by=admin_user.id,
+    )
+    fixture = await add_minimal_launch(db_session, test_user, state="failed", action="create")
+    fixture.operation.reason_code = "runtime_absent"
+    await db_session.commit()
+
+    delays = []
+    fake_task = MagicMock()
+    fake_task.delay = MagicMock(side_effect=lambda *args: delays.append(args))
+    notifier = RecoveryNotifier(db_session)
+
+    def _decision(terminal):
+        return ReconcileDecision(
+            kind=OperationKind.LAUNCH,
+            operation_id=fixture.operation.id,
+            liveness=Liveness.STOPPED,
+            proof_source="graceful_marker",
+            runtime_state=RuntimeState.ABSENT,
+            terminal_state=terminal,
+            reason_code="runtime_absent",
+        )
+
+    with patch("app.tasks.deliver_system_webhook", fake_task):
+        assert (
+            await notifier.notify_applied(_decision(TerminalState.FAILED), applied_state="failed")
+            is True
+        )
+        assert [call[1] for call in delays] == ["recovery.attention", "server.failed"]
+        failed_payload = delays[1][2]
+        assert failed_payload == {
+            "server_id": str(fixture.server.id),
+            "state": "error",
+            "outcome_code": "runtime_absent",
+        }
+        _assert_bounded_server_payload(failed_payload, test_user)
+
+        delays.clear()
+        fixture.operation.state = "succeeded"
+        fixture.operation.reason_code = None
+        await db_session.commit()
+        assert (
+            await notifier.notify_applied(
+                _decision(TerminalState.SUCCEEDED), applied_state="succeeded"
+            )
+            is True
+        )
+        assert [call[1] for call in delays] == ["recovery.completed", "server.started"]
+        assert delays[1][0] == str(endpoint.id)
+        assert delays[1][2] == {
+            "server_id": str(fixture.server.id),
+            "state": "running",
+            "outcome_code": "succeeded",
+        }
+        _assert_bounded_server_payload(delays[1][2], test_user)
 
 
 # ─── Alert rule webhook stub now sends ───
