@@ -820,7 +820,7 @@ UPGRADE_RESUME_SUMMARY="$TMP_ROOT/upgrade-resume.env"
     UPGRADE_RECORD_DIR="$TMP_ROOT/work/upgrade-record"
     REHEARSAL_CANDIDATE_VERSION=2.5.0
     REHEARSAL_PREVIOUS_VERSION=2.4.1
-    REHEARSAL_EXPECTED_HEAD=23fd1dfbcab5
+    REHEARSAL_EXPECTED_HEAD=7c9e2a4b6d81
     REHEARSAL_UPGRADE_TIMEOUT_SECONDS=456
     REHEARSAL_UPGRADE_SKIP_STAGE_UPDATE=false
     _ctl_enabled() { return 0; }
@@ -840,7 +840,7 @@ UPGRADE_RESUME_SUMMARY="$TMP_ROOT/upgrade-resume.env"
         }
 ) || fail "shipped upgrade controller resume invocation failed with stubs"
 assert_contains "$UPGRADE_RESUME_LOG" \
-    "upgrade --foreground --resume --record-dir ${TMP_ROOT}/work/upgrade-record --target-version 2.5.0 --previous-version 2.4.1 --target-image-tag rehearsal-nukelab-rehearsal-contract-candidate --expected-revision 23fd1dfbcab5" \
+    "upgrade --foreground --resume --record-dir ${TMP_ROOT}/work/upgrade-record --target-version 2.5.0 --previous-version 2.4.1 --target-image-tag rehearsal-nukelab-rehearsal-contract-candidate --expected-revision 7c9e2a4b6d81" \
     "controller resume invocation shape"
 assert_contains "$UPGRADE_RESUME_LOG" "skip=true" "resume stage-skip seam passed"
 assert_contains "$UPGRADE_RESUME_LOG" "seconds=456" "resume timeout passed"
@@ -1242,7 +1242,7 @@ MIGRATION_KILL_MARKER="$TMP_ROOT/migration-killed.marker"
     mkdir -p "$EVIDENCE_DIR"
     PROJECT="nukelab-rehearsal-contract"
     UPGRADE_RECORD_DIR="$MIGRATION_RECORD"
-    REHEARSAL_EXPECTED_HEAD=23fd1dfbcab5
+    REHEARSAL_EXPECTED_HEAD=7c9e2a4b6d81
     REHEARSAL_UPGRADE_TIMEOUT_SECONDS=60
     _run_logged() {
         local log="$1"
@@ -1286,7 +1286,7 @@ if (
     mkdir -p "$EVIDENCE_DIR"
     PROJECT="nukelab-rehearsal-contract"
     UPGRADE_RECORD_DIR="$MIGRATION_RECORD"
-    REHEARSAL_EXPECTED_HEAD=23fd1dfbcab5
+    REHEARSAL_EXPECTED_HEAD=7c9e2a4b6d81
     REHEARSAL_UPGRADE_TIMEOUT_SECONDS=60
     _run_logged() {
         local log="$1"
@@ -1337,7 +1337,7 @@ SESSION_CMD_LOG="$TMP_ROOT/session-command.log"
     UPGRADE_RECORD_DIR="$TMP_ROOT/work/upgrade-record"
     REHEARSAL_CANDIDATE_VERSION=2.5.0
     REHEARSAL_PREVIOUS_VERSION=2.4.1
-    REHEARSAL_EXPECTED_HEAD=23fd1dfbcab5
+    REHEARSAL_EXPECTED_HEAD=7c9e2a4b6d81
     _session_loss_launch_command resume "$TMP_ROOT/launcher.log" "$TMP_ROOT/launcher.ids" \
         > "$SESSION_CMD_LOG"
 ) || fail "session-loss launch command builder failed"
