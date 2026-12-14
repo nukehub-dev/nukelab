@@ -227,6 +227,10 @@ def _entry(
         cleanup_attempts=min(max(int(job.cleanup_attempts or 0), 0), _MAX_CLEANUP_ATTEMPTS),
         can_reconcile=can_manage and state == "recovery_required",
         can_cancel=can_manage and state in _CANCELLABLE_STATES,
+        attempt_number=int(getattr(job, "attempt_number", 1) or 1),
+        parent_id=getattr(job, "parent_id", None),
+        root_id=getattr(job, "root_id", None),
+        group_id=getattr(job, "group_id", None),
     )
 
 

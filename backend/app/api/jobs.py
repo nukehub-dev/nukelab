@@ -26,8 +26,12 @@ from app.schemas.batch_job import (
     BatchJobBulkCancelResponse,
     BatchJobCloneRequest,
     BatchJobDetail,
+    BatchJobGroupCancelResponse,
+    BatchJobGroupDetail,
+    BatchJobGroupListResponse,
     BatchJobListResponse,
     BatchJobSubmitRequest,
+    BatchJobSweepRequest,
     EligibleRevisionsResponse,
     JobCapabilitiesResponse,
     JobLogsResponse,
@@ -177,6 +181,66 @@ async def list_job_schedule_runs(
     except JobError as exc:
         raise _http_error(exc) from exc
     return ScheduleRunHistoryResponse(items=[ScheduleRunHistoryItem(**run) for run in runs])
+
+
+# Parameter sweeps. These literal routes must stay above ``/{job_id}`` for
+# the same reason as the schedules routes.
+@router.post(
+    "/sweep",
+    response_model=BatchJobGroupDetail,
+    status_code=202,
+    dependencies=[submit_scope],
+)
+async def submit_sweep(
+    request: BatchJobSweepRequest,
+    response: Response,
+    current_user: write_user,
+    db: db_session,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> BatchJobGroupDetail:
+    try:
+        group = await BatchJobService(db).submit_sweep(current_user, idempotency_key, request)
+    except JobError as exc:
+        raise _http_error(exc) from exc
+    if group.replayed:
+        response.status_code = 200
+    return group
+
+
+@router.get("/groups", response_model=BatchJobGroupListResponse, dependencies=[read_scope])
+async def list_job_groups(
+    current_user: read_user,
+    db: db_session,
+) -> BatchJobGroupListResponse:
+    return await BatchJobService(db).list_groups(current_user)
+
+
+@router.get("/groups/{group_id}", response_model=BatchJobGroupDetail, dependencies=[read_scope])
+async def get_job_group(
+    group_id: uuid.UUID,
+    current_user: read_user,
+    db: db_session,
+) -> BatchJobGroupDetail:
+    try:
+        return await BatchJobService(db).get_group(current_user, group_id)
+    except JobError as exc:
+        raise _http_error(exc) from exc
+
+
+@router.post(
+    "/groups/{group_id}/cancel",
+    response_model=BatchJobGroupCancelResponse,
+    dependencies=[cancel_scope],
+)
+async def cancel_job_group(
+    group_id: uuid.UUID,
+    current_user: write_user,
+    db: db_session,
+) -> BatchJobGroupCancelResponse:
+    try:
+        return await BatchJobService(db).cancel_group(current_user, group_id)
+    except JobError as exc:
+        raise _http_error(exc) from exc
 
 
 @router.post("", response_model=BatchJobDetail, status_code=202, dependencies=[submit_scope])

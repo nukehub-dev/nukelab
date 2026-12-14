@@ -117,12 +117,19 @@ class BatchJobDispatchService:
         now = utc_now()
         # Dormant scheduled jobs (scheduled_for in the future, not yet
         # activated) are invisible to dispatch until due; admission makes
-        # them visible again through the normal path.
-        due = or_(
+        # them visible again through the normal path. Queued retry children
+        # whose backoff instant (next_attempt_at) is still ahead are skipped
+        # the same way; admission re-checks both gates under the lock.
+        scheduled_due = or_(
             BatchJob.scheduled_for.is_(None),
             BatchJob.scheduled_for <= now,
             BatchJob.activated_at.is_not(None),
         )
+        retry_due = or_(
+            BatchJob.next_attempt_at.is_(None),
+            BatchJob.next_attempt_at <= now,
+        )
+        due = and_(scheduled_due, retry_due)
         base = (
             select(BatchJob.id)
             .where(BatchJob.state == "queued", due)

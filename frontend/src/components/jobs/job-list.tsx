@@ -176,6 +176,14 @@ export function JobsEmptyState({
   )
 }
 
+function AttemptLabel({ item }: { item: JobSummary }) {
+  const parts: string[] = []
+  if ((item.attempt_number ?? 1) > 1) parts.push(`Attempt ${item.attempt_number}`)
+  if (item.group_id) parts.push('Sweep member')
+  if (!parts.length) return null
+  return <p className="mt-0.5 text-[11px] text-muted-foreground">{parts.join(' · ')}</p>
+}
+
 function reasonText(item: JobSummary) {
   if (item.state === 'recovery_required') return 'Operator verification required'
   return jobReasonCopy(item.reason_code)
@@ -269,6 +277,7 @@ export function JobsTable({
                 )}
                 <td className="max-w-72 px-4 py-3">
                   <JobRowLink item={item} className="break-all" />
+                  <AttemptLabel item={item} />
                   {reason && (
                     <p className="mt-0.5 line-clamp-1 text-[11px] text-muted-foreground">
                       {reason}
@@ -350,6 +359,7 @@ export function JobsCards({
                   )}
                   <div className="min-w-0 flex-1">
                     <JobRowLink item={item} className="break-all text-sm" />
+                    <AttemptLabel item={item} />
                     <p className="mt-1 text-xs text-muted-foreground">
                       {item.environment_name || 'Environment unavailable'}
                     </p>

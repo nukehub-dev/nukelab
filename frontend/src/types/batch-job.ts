@@ -34,6 +34,18 @@ export interface JobLimits {
   max_input_bytes: number
   log_tail_bytes: number
   log_retention_seconds: number
+  max_retry_attempts: number
+  retry_default_backoff_seconds: number
+  retry_max_backoff_seconds: number
+  retry_max_total_credits_per_root: number
+  sweep_max_children: number
+}
+
+export interface RetryPolicy {
+  /** Total attempts including the first; 1 means no retry. */
+  max_attempts: number
+  backoff_base_seconds?: number | null
+  backoff_cap_seconds?: number | null
 }
 
 export interface JobCapabilities {
@@ -72,6 +84,24 @@ export interface JobSummary {
   created_at: string
   scheduled_for: string | null
   started_at: string | null
+  finished_at: string | null
+  can_cancel: boolean
+  attempt_number: number
+  parent_id: string | null
+  root_id: string | null
+  group_id: string | null
+  next_attempt_at: string | null
+}
+
+export interface JobAttemptSummary {
+  id: string
+  attempt_number: number
+  parent_id: string | null
+  state: JobState
+  reason_code: string | null
+  exit_code: number | null
+  outcome_code: string | null
+  created_at: string
   finished_at: string | null
   can_cancel: boolean
 }
@@ -163,6 +193,15 @@ export interface JobDetail {
   billing: JobBilling
   declared_outputs: string[]
   output_evidence: JobOutputEvidence[]
+  parent_id: string | null
+  root_id: string | null
+  attempt_number: number
+  retry_policy: RetryPolicy
+  next_attempt_at: string | null
+  retry_spawned_child_id: string | null
+  retry_exhausted_reason: string | null
+  group_id: string | null
+  attempts: JobAttemptSummary[]
 }
 
 export interface JobLogs {
@@ -200,6 +239,52 @@ export interface CreateJobRequest {
   /** ISO instant; omit/null submits immediately, a future value creates a dormant scheduled job. */
   scheduled_for?: string | null
   outputs?: string[]
+  retry_policy?: RetryPolicy | null
+}
+
+export interface CreateJobSweepRequest {
+  name?: string | null
+  revision_id: string
+  plan_id: string
+  volume_id: string
+  /** One full argv vector per member job, in submission order. */
+  parameters: string[][]
+  max_runtime_seconds?: number | null
+  outputs?: string[]
+  retry_policy?: RetryPolicy | null
+}
+
+export interface JobGroup {
+  id: string
+  name: string
+  /** Derived from member states: active, succeeded, failed, mixed, etc. */
+  status: string
+  total: number
+  active: number
+  succeeded: number
+  failed: number
+  cancelled: number
+  timed_out: number
+  expired: number
+  recovery_required: number
+  retry_policy: RetryPolicy
+  created_at: string
+  replayed: boolean
+  children: JobSummary[]
+}
+
+export interface JobGroupList {
+  items: JobGroup[]
+}
+
+export interface JobGroupCancelResponse {
+  group: JobGroup
+  results: JobBulkCancelItem[]
+  succeeded: string[]
+  failed: Array<{ job_id: string; error: string }>
+  total: number
+  success_count: number
+  failure_count: number
 }
 
 export interface JobSchedule {
@@ -279,6 +364,10 @@ export type JobErrorCode =
   | 'runtime_unverifiable'
   | 'scheduled_for_in_past'
   | 'job_schedule_not_found'
+  | 'invalid_retry_policy'
+  | 'retry_cost_cap_exceeded'
+  | 'queue_full'
+  | 'job_group_not_found'
 
 export type JobFormField =
   | 'name'
@@ -289,3 +378,5 @@ export type JobFormField =
   | 'max_runtime_seconds'
   | 'scheduled_for'
   | 'outputs'
+  | 'retry_policy'
+  | 'parameters'

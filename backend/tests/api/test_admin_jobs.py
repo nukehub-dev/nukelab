@@ -470,6 +470,10 @@ async def test_admin_jobs_sanitizes_labels_reasons_and_display_names(
         "cleanup_attempts",
         "can_reconcile",
         "can_cancel",
+        "attempt_number",
+        "parent_id",
+        "root_id",
+        "group_id",
     }
     assert item["owner_username"] == owner.username.replace(" ", "").replace("\x01", "").replace(
         "\t", ""

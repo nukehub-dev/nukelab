@@ -24,6 +24,7 @@ import {
   jobLogStateDescription,
   jobLogStateLabel,
   jobInitialValuesFromDetail,
+  jobChainMaximumCost,
   jobMaximumCost,
   jobPaidBillingSummary,
   jobPollInterval,
@@ -37,6 +38,10 @@ import {
   nowLocalInputValue,
   parseDeclaredOutputs,
   parseJobArgs,
+  parseSweepParameters,
+  sweepRequestSignature,
+  validateRetryPolicy,
+  validateSweepParameters,
   scheduledForError,
   scheduledForFromLocalInput,
   parseJobListSearch,
@@ -360,5 +365,90 @@ describe('scheduled start', () => {
     expect(jobErrorField('scheduled_for_in_past')).toBe('scheduled_for')
     expect(jobErrorMessage('scheduled_for_in_past', 'fallback')).toContain('future')
     expect(jobReasonCopy('scheduled')).toContain('Scheduled for a future time')
+  })
+})
+
+describe('retry policy helpers', () => {
+  const retryLimits = { max_retry_attempts: 5, retry_max_backoff_seconds: 3600 }
+
+  it('validates attempts and backoff against server caps', () => {
+    expect(validateRetryPolicy({ max_attempts: 1 }, retryLimits)).toBeNull()
+    expect(
+      validateRetryPolicy(
+        { max_attempts: 3, backoff_base_seconds: 30, backoff_cap_seconds: 300 },
+        retryLimits
+      )
+    ).toBeNull()
+    expect(validateRetryPolicy({ max_attempts: 6 }, retryLimits)).toContain('total attempts')
+    expect(validateRetryPolicy({ max_attempts: 0 }, retryLimits)).toContain('total attempts')
+    expect(
+      validateRetryPolicy({ max_attempts: 2, backoff_base_seconds: 7200 }, retryLimits)
+    ).toContain('Backoff delays')
+    expect(
+      validateRetryPolicy(
+        { max_attempts: 2, backoff_base_seconds: 100, backoff_cap_seconds: 50 },
+        retryLimits
+      )
+    ).toContain('at least the initial delay')
+  })
+
+  it('prices the whole chain as attempts times the per-attempt hold', () => {
+    expect(jobChainMaximumCost(36, 600, 'paid', 3)).toBe(18)
+    expect(jobChainMaximumCost(36, 600, 'paid', 1)).toBe(6)
+    expect(jobChainMaximumCost(36, 600, 'zero_cost', 3)).toBe(0)
+  })
+
+  it('includes the retry policy in the request signature', () => {
+    const withRetry = {
+      ...request,
+      retry_policy: { max_attempts: 2, backoff_base_seconds: 0, backoff_cap_seconds: 0 },
+    }
+    expect(jobRequestSignature(withRetry)).not.toBe(jobRequestSignature(request))
+    expect(jobErrorField('retry_cost_cap_exceeded')).toBe('retry_policy')
+  })
+})
+
+describe('sweep parameter parsing', () => {
+  it('parses one JSON argv array per line', () => {
+    const parsed = parseSweepParameters(
+      '["python", "/work/run.py", "--lr", "0.1"]\n\n["python", "/work/run.py", "--lr", "0.01"]\n'
+    )
+    expect(parsed.error).toBeNull()
+    expect(parsed.parameters).toEqual([
+      ['python', '/work/run.py', '--lr', '0.1'],
+      ['python', '/work/run.py', '--lr', '0.01'],
+    ])
+  })
+
+  it('rejects malformed lines with their line number', () => {
+    expect(parseSweepParameters('python run.py').error).toContain('Line 1')
+    expect(parseSweepParameters('[]').error).toContain('Line 1')
+    expect(parseSweepParameters('[1, 2]').error).toContain('array of strings')
+    expect(parseSweepParameters('').error).toContain('at least one')
+    expect(parseSweepParameters('["python"]\nnope').error).toContain('Line 2')
+  })
+
+  it('enforces the member-count cap and per-member argv bounds', () => {
+    const sweepLimits = { ...limits, sweep_max_children: 2 }
+    expect(validateSweepParameters([['python']], sweepLimits)).toBeNull()
+    expect(validateSweepParameters([['python'], ['python'], ['python']], sweepLimits)).toContain(
+      'at most 2'
+    )
+    expect(validateSweepParameters([[]], sweepLimits)).toContain('Parameter set 1')
+  })
+
+  it('distinguishes sweep signatures from single-job signatures', () => {
+    const sweep = {
+      name: 'Grid',
+      revision_id: 'revision-1',
+      plan_id: 'plan-1',
+      volume_id: 'volume-1',
+      parameters: [['python', 'run.py']],
+      max_runtime_seconds: 600,
+      outputs: [],
+      retry_policy: null,
+    }
+    expect(sweepRequestSignature(sweep)).toBe(sweepRequestSignature({ ...sweep }))
+    expect(sweepRequestSignature(sweep)).not.toBe(jobRequestSignature(request))
   })
 })

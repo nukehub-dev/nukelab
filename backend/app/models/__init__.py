@@ -59,6 +59,7 @@ from app.models.alert_history import AlertHistory as AlertHistory
 from app.models.alert_rule import AlertRule as AlertRule
 from app.models.api_token import ApiToken as ApiToken
 from app.models.batch_job import BatchJob as BatchJob
+from app.models.batch_job import BatchJobGroup as BatchJobGroup
 from app.models.batch_job import BatchJobLog as BatchJobLog
 from app.models.credit_hold import CreditHold as CreditHold
 from app.models.credit_request import CreditRequest as CreditRequest

@@ -278,6 +278,21 @@ class Settings(BaseSettings):
     batch_jobs_recovery_batch_size: int = Field(default=50, ge=1, le=500)
     batch_jobs_pids_limit: int = Field(default=256, ge=1, le=8192)
     batch_jobs_tmpfs_bytes: int = Field(default=67108864, ge=1, le=1024**3)
+    # Retry chains and parameter sweeps. A retry policy may request at most
+    # batch_jobs_retry_max_attempts total attempts (the first attempt plus
+    # respawns); backoff delays are capped exponentials bounded by
+    # batch_jobs_retry_max_backoff_seconds. The worst-case authorized credits
+    # for one root chain (per-attempt hold times attempts) must fit under
+    # batch_jobs_retry_max_total_credits_per_root at submission. Sweeps are
+    # bounded by batch_jobs_sweep_max_children and still count every child
+    # against the per-owner queued/active caps.
+    batch_jobs_retry_max_attempts: int = Field(default=5, ge=1, le=5)
+    batch_jobs_retry_default_backoff_seconds: int = Field(default=60, ge=0, le=86400)
+    batch_jobs_retry_max_backoff_seconds: int = Field(default=3600, ge=0, le=86400)
+    batch_jobs_retry_max_total_credits_per_root: int = Field(default=100000, gt=0)
+    batch_jobs_retry_spawn_interval_seconds: int = Field(default=30, gt=0)
+    batch_jobs_retry_spawn_batch_size: int = Field(default=50, ge=1, le=500)
+    batch_jobs_sweep_max_children: int = Field(default=20, ge=1, le=100)
 
     # Worker/executor liveness. A heartbeat older than the stale threshold is
     # only an observation; it never proves termination or authorizes takeover.

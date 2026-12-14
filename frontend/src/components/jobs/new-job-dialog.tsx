@@ -24,15 +24,19 @@ import {
   isJobFormField,
   jobErrorMessage,
   jobErrorField,
-  jobMaximumCost,
+  jobChainMaximumCost,
   jobRequestSignature,
   jobRuntimeDisplay,
   jobRuntimeSeconds,
   localInputValueFromIso,
   nowLocalInputValue,
   parseJobArgs,
+  parseSweepParameters,
   scheduledForError,
   scheduledForFromLocalInput,
+  sweepRequestSignature,
+  validateRetryPolicy,
+  validateSweepParameters,
   parseDeclaredOutputs,
   validateDeclaredOutputs,
   validateJobArgv,
@@ -41,15 +45,17 @@ import {
 import { cn, formatBytes, formatDate, formatDuration, parseMemoryString } from '../../lib/utils'
 import { isBatchJobPlan } from '../../lib/plan-availability'
 import { usePlans } from '../../hooks/use-plans'
-import { useEligibleJobRevisions, useCreateJob } from '../../hooks/use-jobs'
+import { useEligibleJobRevisions, useCreateJob, useCreateSweep } from '../../hooks/use-jobs'
 import { useVolumes } from '../../hooks/use-volumes'
 import { PERMISSIONS, useAuthStore } from '../../stores/auth-store'
 import { useToastStore } from '../../stores/toast-store'
 import type {
   CreateJobRequest,
+  CreateJobSweepRequest,
   EligibleJobRevision,
   JobCapabilities,
   JobFormField,
+  RetryPolicy,
 } from '../../types/batch-job'
 import type { Plan } from '../../types/api'
 import type { Volume } from '../../hooks/use-volumes'
@@ -69,12 +75,17 @@ import {
 } from '../ui/dialog'
 
 interface JobFormState {
+  mode: 'single' | 'sweep'
   name: string
   revisionId: string
   planId: string
   volumeId: string
   executable: string
   argsText: string
+  sweepText: string
+  retryAttempts: string
+  retryBaseSeconds: string
+  retryCapSeconds: string
   outputsText: string
   runtimeValue: string
   runtimeUnit: JobRuntimeUnit
@@ -91,12 +102,17 @@ const RUNTIME_UNIT_FACTOR: Record<JobRuntimeUnit, number> = {
 function emptyForm(capabilities: JobCapabilities): JobFormState {
   const runtime = jobRuntimeDisplay(capabilities.limits.default_runtime_seconds)
   return {
+    mode: 'single',
     name: '',
     revisionId: '',
     planId: '',
     volumeId: '',
     executable: '',
     argsText: '',
+    sweepText: '',
+    retryAttempts: '1',
+    retryBaseSeconds: '',
+    retryCapSeconds: '',
     outputsText: '',
     runtimeValue: runtime.value,
     runtimeUnit: runtime.unit,
@@ -113,12 +129,25 @@ function formFromInitialValues(initial: CreateJobRequest): JobFormState {
   )
   const scheduledInFuture = scheduledIso !== null && new Date(scheduledIso).getTime() > Date.now()
   return {
+    mode: 'single',
     name: initial.name ?? '',
     revisionId: initial.revision_id ?? '',
     planId: initial.plan_id ?? '',
     volumeId: initial.volume_id ?? '',
     executable: argv[0] ?? '',
     argsText: argv.slice(1).join('\n'),
+    sweepText: '',
+    retryAttempts: String(initial.retry_policy?.max_attempts ?? 1),
+    retryBaseSeconds:
+      initial.retry_policy?.backoff_base_seconds === null ||
+      initial.retry_policy?.backoff_base_seconds === undefined
+        ? ''
+        : String(initial.retry_policy.backoff_base_seconds),
+    retryCapSeconds:
+      initial.retry_policy?.backoff_cap_seconds === null ||
+      initial.retry_policy?.backoff_cap_seconds === undefined
+        ? ''
+        : String(initial.retry_policy.backoff_cap_seconds),
     outputsText: (initial.outputs ?? []).join('\n'),
     runtimeValue: runtime.value,
     runtimeUnit: runtime.unit,
@@ -181,6 +210,7 @@ export function NewJobDialog({
   const plansQuery = usePlans({ is_active: true, limit: 100 })
   const volumesQuery = useVolumes()
   const createJob = useCreateJob()
+  const createSweep = useCreateSweep()
 
   const allJobPlans = (plansQuery.data?.data ?? []).filter(isJobPlan)
   const paidPlansDisabled = capabilities.billing_mode === 'zero_cost'
@@ -250,10 +280,17 @@ export function NewJobDialog({
   const runtimeFactor = RUNTIME_UNIT_FACTOR[form.runtimeUnit]
   const runtimeMin = MIN_JOB_RUNTIME_SECONDS / runtimeFactor
   const runtimeMax = capabilities.limits.max_runtime_seconds / runtimeFactor
-  const maximumCost =
+  const retryAttemptsValue = Number(form.retryAttempts)
+  const chainMaximumCost =
     selectedPlan && Number.isFinite(runtimeSeconds)
-      ? jobMaximumCost(selectedPlan.cost_per_hour, runtimeSeconds, capabilities.billing_mode)
+      ? jobChainMaximumCost(
+          selectedPlan.cost_per_hour,
+          runtimeSeconds,
+          capabilities.billing_mode,
+          Number.isInteger(retryAttemptsValue) && retryAttemptsValue > 0 ? retryAttemptsValue : 1
+        )
       : 0
+  const parsedSweep = parseSweepParameters(form.sweepText)
   const submissionDisabled = !capabilities.can_submit || !canWrite
   const scheduledIso = form.scheduledEnabled ? scheduledForFromLocalInput(form.scheduledFor) : null
 
@@ -280,13 +317,19 @@ export function NewJobDialog({
               ? 'max_runtime_seconds'
               : key === 'executable' || key === 'argsText'
                 ? 'argv'
-                : key === 'scheduledFor' || key === 'scheduledEnabled'
-                  ? 'scheduled_for'
-                  : key === 'outputsText'
-                    ? 'outputs'
-                    : key === 'name'
-                      ? 'name'
-                      : null
+                : key === 'sweepText'
+                  ? 'parameters'
+                  : key === 'retryAttempts' ||
+                      key === 'retryBaseSeconds' ||
+                      key === 'retryCapSeconds'
+                    ? 'retry_policy'
+                    : key === 'scheduledFor' || key === 'scheduledEnabled'
+                      ? 'scheduled_for'
+                      : key === 'outputsText'
+                        ? 'outputs'
+                        : key === 'name'
+                          ? 'name'
+                          : null
     if (!field) return
     setFieldErrors((current) => {
       if (!current[field]) return current
@@ -310,10 +353,26 @@ export function NewJobDialog({
     })
   }
 
-  const validate = (): CreateJobRequest | null => {
+  const retryPolicyFromForm = (): RetryPolicy | null => {
+    const attempts = Number(form.retryAttempts)
+    const base = form.retryBaseSeconds.trim() === '' ? null : Number(form.retryBaseSeconds)
+    const cap = form.retryCapSeconds.trim() === '' ? null : Number(form.retryCapSeconds)
+    if (attempts === 1 && base === null && cap === null) return null
+    return {
+      max_attempts: attempts,
+      backoff_base_seconds: base,
+      backoff_cap_seconds: cap,
+    }
+  }
+
+  const validate = ():
+    | { kind: 'single'; request: CreateJobRequest }
+    | { kind: 'sweep'; request: CreateJobSweepRequest }
+    | null => {
     const errors: Partial<Record<JobFormField, string>> = {}
+    const isSweep = form.mode === 'sweep'
     const name = form.name.trim()
-    if (!name) errors.name = 'Enter a name for this job.'
+    if (!name && !isSweep) errors.name = 'Enter a name for this job.'
     if (!selectedRevision) errors.revision_id = 'Select an approved environment revision.'
     if (!selectedPlan) {
       errors.plan_id =
@@ -322,17 +381,34 @@ export function NewJobDialog({
           : 'Select an available plan.'
     }
     if (!selectedVolume) errors.volume_id = 'Select an owned private volume.'
-    if (!form.executable.trim()) {
-      errors.argv = 'Enter the executable to run.'
-    } else if (form.executable.includes('\n') || form.executable.includes('\r')) {
-      errors.argv = 'The executable must be one argument.'
+
+    let argv: string[] = []
+    let parameters: string[][] = []
+    if (isSweep) {
+      const parsed = parseSweepParameters(form.sweepText)
+      if (parsed.error) {
+        errors.parameters = parsed.error
+      } else {
+        parameters = parsed.parameters
+        const sweepError = validateSweepParameters(parameters, capabilities.limits)
+        if (sweepError) errors.parameters = sweepError
+      }
+    } else {
+      if (!form.executable.trim()) {
+        errors.argv = 'Enter the executable to run.'
+      } else if (form.executable.includes('\n') || form.executable.includes('\r')) {
+        errors.argv = 'The executable must be one argument.'
+      }
+      argv = [form.executable, ...parseJobArgs(form.argsText)]
+      if (!errors.argv) {
+        const argvError = validateJobArgv(argv, capabilities.limits)
+        if (argvError) errors.argv = argvError
+      }
     }
 
-    const argv = [form.executable, ...parseJobArgs(form.argsText)]
-    if (!errors.argv) {
-      const argvError = validateJobArgv(argv, capabilities.limits)
-      if (argvError) errors.argv = argvError
-    }
+    const retryPolicy = retryPolicyFromForm()
+    const retryError = validateRetryPolicy(retryPolicy ?? { max_attempts: 1 }, capabilities.limits)
+    if (retryError) errors.retry_policy = retryError
 
     const outputs = parseDeclaredOutputs(form.outputsText)
     const outputsError = validateDeclaredOutputs(outputs)
@@ -348,41 +424,103 @@ export function NewJobDialog({
       )}.`
     }
 
-    if (form.scheduledEnabled) {
+    if (form.scheduledEnabled && !isSweep) {
       const scheduledError = scheduledForError(form.scheduledFor)
       if (scheduledError) errors.scheduled_for = scheduledError
     }
 
     setFieldErrors(errors)
     if (Object.keys(errors).length > 0) return null
+    if (isSweep) {
+      return {
+        kind: 'sweep',
+        request: {
+          name: name || null,
+          revision_id: effectiveRevisionId,
+          plan_id: effectivePlanId,
+          volume_id: form.volumeId,
+          parameters,
+          max_runtime_seconds: runtimeSeconds,
+          outputs,
+          retry_policy: retryPolicy,
+        },
+      }
+    }
     return {
-      name,
-      revision_id: effectiveRevisionId,
-      plan_id: effectivePlanId,
-      volume_id: form.volumeId,
-      argv,
-      max_runtime_seconds: runtimeSeconds,
-      scheduled_for: form.scheduledEnabled ? scheduledForFromLocalInput(form.scheduledFor) : null,
-      outputs,
+      kind: 'single',
+      request: {
+        name,
+        revision_id: effectiveRevisionId,
+        plan_id: effectivePlanId,
+        volume_id: form.volumeId,
+        argv,
+        max_runtime_seconds: runtimeSeconds,
+        scheduled_for: form.scheduledEnabled ? scheduledForFromLocalInput(form.scheduledFor) : null,
+        outputs,
+        retry_policy: retryPolicy,
+      },
     }
   }
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (submissionDisabled || createJob.isPending) return
+    if (submissionDisabled || createJob.isPending || createSweep.isPending) return
     setFormError(null)
-    const request = validate()
-    if (!request) return
+    const validated = validate()
+    if (!validated) return
 
-    const signature = jobRequestSignature(request)
+    const signature =
+      validated.kind === 'sweep'
+        ? sweepRequestSignature(validated.request)
+        : jobRequestSignature(validated.request)
     let idempotencyKey = keyRef.current.key
     if (!idempotencyKey || keyRef.current.signature !== signature) {
       idempotencyKey = createJobIdempotencyKey()
       keyRef.current = { key: idempotencyKey, signature }
     }
 
+    const reportError = (error: Error) => {
+      if (useAuthStore.getState().user?.id !== ownerId) return
+      const apiError = error instanceof ApiError ? error : null
+      const code = apiError?.code
+      const reportedField = apiError?.field
+      const field = isJobFormField(reportedField) ? reportedField : jobErrorField(code)
+      const message = code
+        ? jobErrorMessage(code, error.message)
+        : error.message || 'The job could not be submitted. Try again.'
+      if (field) {
+        setFieldErrors((current) => ({ ...current, [field]: message }))
+      } else {
+        setFormError(message)
+      }
+      if (code === 'idempotency_conflict') {
+        // This request identity can no longer be reused; the draft stays editable.
+        keyRef.current = { key: null, signature: null }
+      }
+    }
+
+    if (validated.kind === 'sweep') {
+      createSweep.mutate(
+        { request: validated.request, idempotencyKey },
+        {
+          onSuccess: (group) => {
+            if (useAuthStore.getState().user?.id !== ownerId) return
+            useToastStore.getState().addToast({
+              type: group.replayed ? 'info' : 'success',
+              title: group.replayed ? 'Existing sweep opened' : 'Sweep submitted',
+              message: `${group.name} · ${group.total} jobs`,
+            })
+            onOpenChange(false)
+            void navigate({ to: '/jobs' })
+          },
+          onError: reportError,
+        }
+      )
+      return
+    }
+
     createJob.mutate(
-      { request, idempotencyKey },
+      { request: validated.request, idempotencyKey },
       {
         onSuccess: (job) => {
           if (useAuthStore.getState().user?.id !== ownerId) return
@@ -470,7 +608,11 @@ export function NewJobDialog({
         <DialogHeader>
           <DialogTitle id={titleId} className="flex items-center gap-2">
             <Terminal className="h-4 w-4 text-primary" aria-hidden="true" />
-            {initialValues ? 'Submit again' : 'New job'}
+            {initialValues
+              ? 'Submit again'
+              : form.mode === 'sweep'
+                ? 'New parameter sweep'
+                : 'New job'}
           </DialogTitle>
           <DialogDescription id={descriptionId}>
             {initialValues
@@ -506,6 +648,40 @@ export function NewJobDialog({
               className="rounded-lg border border-destructive/20 bg-destructive/5 px-3 py-2 text-xs text-destructive"
             >
               {formError}
+            </div>
+          )}
+
+          {!initialValues && (
+            <div
+              role="group"
+              aria-label="Submission mode"
+              className="flex w-fit items-center gap-0.5 rounded-lg border border-input/50 bg-input/80 p-0.5"
+            >
+              {(
+                [
+                  { value: 'single', label: 'Single job' },
+                  { value: 'sweep', label: 'Parameter sweep' },
+                ] as const
+              ).map((option) => {
+                const selected = form.mode === option.value
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    aria-pressed={selected}
+                    data-testid={`job-mode-${option.value}`}
+                    onClick={() => update('mode', option.value)}
+                    className={cn(
+                      'rounded-md px-3 py-1.5 text-xs font-medium transition-all',
+                      selected
+                        ? 'bg-background text-foreground shadow-sm'
+                        : 'text-muted-foreground hover:text-foreground'
+                    )}
+                  >
+                    {option.label}
+                  </button>
+                )
+              })}
             </div>
           )}
 
@@ -664,46 +840,80 @@ export function NewJobDialog({
             <FieldMessage id="job-volume-error" message={fieldErrors.volume_id} />
           </div>
 
-          <div className="space-y-1.5">
-            <Label htmlFor="job-executable">Executable</Label>
-            <Input
-              id="job-executable"
-              data-testid="job-executable"
-              value={form.executable}
-              autoComplete="off"
-              spellCheck={false}
-              placeholder="python"
-              className="font-mono"
-              aria-invalid={!!fieldErrors.argv}
-              aria-describedby={fieldErrors.argv ? argvErrorId : undefined}
-              onChange={(event) => update('executable', event.target.value)}
-            />
-            <p className="text-xs text-muted-foreground">
-              One executable name or path. It is passed to the runtime literally; no shell is
-              involved.
-            </p>
-          </div>
+          {form.mode === 'single' && (
+            <>
+              <div className="space-y-1.5">
+                <Label htmlFor="job-executable">Executable</Label>
+                <Input
+                  id="job-executable"
+                  data-testid="job-executable"
+                  value={form.executable}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="python"
+                  className="font-mono"
+                  aria-invalid={!!fieldErrors.argv}
+                  aria-describedby={fieldErrors.argv ? argvErrorId : undefined}
+                  onChange={(event) => update('executable', event.target.value)}
+                />
+                <p className="text-xs text-muted-foreground">
+                  One executable name or path. It is passed to the runtime literally; no shell is
+                  involved.
+                </p>
+              </div>
 
-          <div className="space-y-1.5">
-            <Label htmlFor="job-args">Arguments</Label>
-            <Textarea
-              id="job-args"
-              data-testid="job-args"
-              value={form.argsText}
-              autoResize={false}
-              spellCheck={false}
-              rows={4}
-              placeholder={'/work/input.py\n--checksum'}
-              className="min-h-24 font-mono text-xs"
-              aria-invalid={!!fieldErrors.argv}
-              aria-describedby={fieldErrors.argv ? argvErrorId : 'job-args-help'}
-              onChange={(event) => update('argsText', event.target.value)}
-            />
-            <p id="job-args-help" className="text-xs text-muted-foreground">
-              One argument per line. Quoting, pipes, globs and variable expansion are not parsed.
-            </p>
-            <FieldMessage id={argvErrorId} message={fieldErrors.argv} />
-          </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="job-args">Arguments</Label>
+                <Textarea
+                  id="job-args"
+                  data-testid="job-args"
+                  value={form.argsText}
+                  autoResize={false}
+                  spellCheck={false}
+                  rows={4}
+                  placeholder={'/work/input.py\n--checksum'}
+                  className="min-h-24 font-mono text-xs"
+                  aria-invalid={!!fieldErrors.argv}
+                  aria-describedby={fieldErrors.argv ? argvErrorId : 'job-args-help'}
+                  onChange={(event) => update('argsText', event.target.value)}
+                />
+                <p id="job-args-help" className="text-xs text-muted-foreground">
+                  One argument per line. Quoting, pipes, globs and variable expansion are not
+                  parsed.
+                </p>
+                <FieldMessage id={argvErrorId} message={fieldErrors.argv} />
+              </div>
+            </>
+          )}
+
+          {form.mode === 'sweep' && (
+            <div className="space-y-1.5">
+              <Label htmlFor="job-sweep-parameters">Parameter sets</Label>
+              <Textarea
+                id="job-sweep-parameters"
+                data-testid="job-sweep-parameters"
+                value={form.sweepText}
+                autoResize={false}
+                spellCheck={false}
+                rows={6}
+                placeholder={
+                  '["python", "/work/run.py", "--lr", "0.1"]\n["python", "/work/run.py", "--lr", "0.01"]'
+                }
+                className="min-h-32 font-mono text-xs"
+                aria-invalid={!!fieldErrors.parameters}
+                aria-describedby={fieldErrors.parameters ? 'job-sweep-error' : 'job-sweep-help'}
+                onChange={(event) => update('sweepText', event.target.value)}
+              />
+              <p id="job-sweep-help" className="text-xs text-muted-foreground">
+                One JSON array of arguments per line; each line becomes one job on the same volume,
+                revision, and plan. Sweeps are submitted atomically — if one set is invalid, no jobs
+                are created. At most {capabilities.limits.sweep_max_children} sets per sweep.
+                {parsedSweep.parameters.length > 0 &&
+                  ` ${parsedSweep.parameters.length} valid set(s) parsed.`}
+              </p>
+              <FieldMessage id="job-sweep-error" message={fieldErrors.parameters} />
+            </div>
+          )}
 
           <div className="space-y-1.5">
             <Label htmlFor="job-outputs">Declared outputs (optional)</Label>
@@ -727,6 +937,60 @@ export function NewJobDialog({
               job page.
             </p>
             <FieldMessage id="job-outputs-error" message={fieldErrors.outputs} />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label htmlFor="job-retry-attempts">Maximum attempts</Label>
+            <Input
+              id="job-retry-attempts"
+              data-testid="job-retry-attempts"
+              type="number"
+              min={1}
+              step={1}
+              max={capabilities.limits.max_retry_attempts}
+              value={form.retryAttempts}
+              aria-invalid={!!fieldErrors.retry_policy}
+              aria-describedby={fieldErrors.retry_policy ? 'job-retry-error' : 'job-retry-help'}
+              onChange={(event) => update('retryAttempts', event.target.value)}
+            />
+            <p id="job-retry-help" className="text-xs text-muted-foreground">
+              1 means no retry. With more attempts, a failed or timed-out attempt respawns as a new
+              job after a capped backoff; cancelled, expired, and policy failures never retry. Each
+              attempt is billed separately.
+            </p>
+            {Number(form.retryAttempts) > 1 && (
+              <div className="grid grid-cols-2 gap-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="job-retry-base">Initial backoff (seconds)</Label>
+                  <Input
+                    id="job-retry-base"
+                    data-testid="job-retry-base"
+                    type="number"
+                    min={0}
+                    step={1}
+                    max={capabilities.limits.retry_max_backoff_seconds}
+                    value={form.retryBaseSeconds}
+                    placeholder={String(capabilities.limits.retry_default_backoff_seconds)}
+                    onChange={(event) => update('retryBaseSeconds', event.target.value)}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="job-retry-cap">Maximum backoff (seconds)</Label>
+                  <Input
+                    id="job-retry-cap"
+                    data-testid="job-retry-cap"
+                    type="number"
+                    min={0}
+                    step={1}
+                    max={capabilities.limits.retry_max_backoff_seconds}
+                    value={form.retryCapSeconds}
+                    placeholder={String(capabilities.limits.retry_max_backoff_seconds)}
+                    onChange={(event) => update('retryCapSeconds', event.target.value)}
+                  />
+                </div>
+              </div>
+            )}
+            <FieldMessage id="job-retry-error" message={fieldErrors.retry_policy} />
           </div>
 
           <div className="space-y-1.5">
@@ -784,40 +1048,42 @@ export function NewJobDialog({
             <FieldMessage id={runtimeErrorId} message={fieldErrors.max_runtime_seconds} />
           </div>
 
-          <div className="space-y-1.5">
-            <div className="flex items-center gap-2">
-              <input
-                id="job-schedule-toggle"
-                data-testid="job-schedule-toggle"
-                type="checkbox"
-                checked={form.scheduledEnabled}
-                onChange={(event) => update('scheduledEnabled', event.target.checked)}
-                className="h-4 w-4 rounded border-input accent-primary"
+          {form.mode === 'single' && (
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-2">
+                <input
+                  id="job-schedule-toggle"
+                  data-testid="job-schedule-toggle"
+                  type="checkbox"
+                  checked={form.scheduledEnabled}
+                  onChange={(event) => update('scheduledEnabled', event.target.checked)}
+                  className="h-4 w-4 rounded border-input accent-primary"
+                />
+                <Label htmlFor="job-schedule-toggle">Schedule for later</Label>
+              </div>
+              <Input
+                id="job-scheduled-for"
+                data-testid="job-scheduled-for"
+                type="datetime-local"
+                value={form.scheduledFor}
+                min={nowLocalInputValue()}
+                disabled={!form.scheduledEnabled}
+                aria-invalid={!!fieldErrors.scheduled_for}
+                aria-describedby={
+                  fieldErrors.scheduled_for ? 'job-scheduled-for-error' : 'job-scheduled-for-help'
+                }
+                onChange={(event) => update('scheduledFor', event.target.value)}
               />
-              <Label htmlFor="job-schedule-toggle">Schedule for later</Label>
+              <p id="job-scheduled-for-help" className="text-xs text-muted-foreground">
+                {form.scheduledEnabled
+                  ? capabilities.billing_mode === 'paid'
+                    ? 'The job stays dormant until this time — no queue deadline runs and no credit hold is taken until it activates. Choices and balance are rechecked then.'
+                    : 'The job stays dormant until this time — no queue deadline runs while it waits. Choices are rechecked when it activates.'
+                  : 'Leave off to run as soon as capacity allows.'}
+              </p>
+              <FieldMessage id="job-scheduled-for-error" message={fieldErrors.scheduled_for} />
             </div>
-            <Input
-              id="job-scheduled-for"
-              data-testid="job-scheduled-for"
-              type="datetime-local"
-              value={form.scheduledFor}
-              min={nowLocalInputValue()}
-              disabled={!form.scheduledEnabled}
-              aria-invalid={!!fieldErrors.scheduled_for}
-              aria-describedby={
-                fieldErrors.scheduled_for ? 'job-scheduled-for-error' : 'job-scheduled-for-help'
-              }
-              onChange={(event) => update('scheduledFor', event.target.value)}
-            />
-            <p id="job-scheduled-for-help" className="text-xs text-muted-foreground">
-              {form.scheduledEnabled
-                ? capabilities.billing_mode === 'paid'
-                  ? 'The job stays dormant until this time — no queue deadline runs and no credit hold is taken until it activates. Choices and balance are rechecked then.'
-                  : 'The job stays dormant until this time — no queue deadline runs while it waits. Choices are rechecked when it activates.'
-                : 'Leave off to run as soon as capacity allows.'}
-            </p>
-            <FieldMessage id="job-scheduled-for-error" message={fieldErrors.scheduled_for} />
-          </div>
+          )}
 
           <div className="rounded-xl border border-border/50 bg-surface/50 p-4">
             <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
@@ -860,7 +1126,7 @@ export function NewJobDialog({
                   {capabilities.billing_mode === 'zero_cost'
                     ? 'Zero cost'
                     : selectedPlan
-                      ? `${formatJobCredits(maximumCost)} NUKE`
+                      ? `${formatJobCredits(chainMaximumCost)} NUKE`
                       : 'Select a plan'}
                 </dd>
                 {capabilities.billing_mode === 'paid' && selectedPlan && (
@@ -909,11 +1175,11 @@ export function NewJobDialog({
             <Button
               type="submit"
               data-testid="job-submit"
-              loading={createJob.isPending}
+              loading={createJob.isPending || createSweep.isPending}
               disabled={submissionDisabled}
             >
               <Play className="h-4 w-4" aria-hidden="true" />
-              Submit job
+              {form.mode === 'sweep' ? 'Submit sweep' : 'Submit job'}
             </Button>
           </DialogFooter>
         </form>

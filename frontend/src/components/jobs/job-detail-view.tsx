@@ -18,6 +18,7 @@ import {
   MemoryStick,
   Play,
   RefreshCw,
+  Repeat,
   ScrollText,
   ShieldAlert,
   Terminal,
@@ -571,6 +572,93 @@ function CommandSection({ job }: { job: JobDetail }) {
   )
 }
 
+function AttemptsSection({ job }: { job: JobDetail }) {
+  const attempts = job.attempts ?? []
+  const policy = job.retry_policy
+  const hasChain = attempts.length > 1 || job.attempt_number > 1 || !!job.parent_id
+  if (!hasChain && !policy?.max_attempts) return null
+  const backoff =
+    policy?.backoff_base_seconds !== null && policy?.backoff_base_seconds !== undefined
+      ? `initial delay ${formatDuration(policy.backoff_base_seconds)}`
+      : 'deployment-default initial delay'
+  const cap =
+    policy?.backoff_cap_seconds !== null && policy?.backoff_cap_seconds !== undefined
+      ? `capped at ${formatDuration(policy.backoff_cap_seconds)}`
+      : 'deployment-default cap'
+  return (
+    <DetailSection title="Retry attempts" icon={Repeat}>
+      <p className="text-xs text-muted-foreground">
+        Attempt {job.attempt_number} of up to {policy?.max_attempts ?? 1} · {backoff}, {cap}.
+        Retries are separate jobs with their own billing holds; this attempt never rewrites an
+        earlier one.
+      </p>
+      {job.parent_id && (
+        <p className="mt-2 text-xs text-muted-foreground">
+          Retried from{' '}
+          <Link
+            to="/jobs/$jobId"
+            params={{ jobId: job.parent_id }}
+            className="font-medium text-primary underline-offset-4 hover:underline"
+          >
+            the previous attempt
+          </Link>
+          .
+        </p>
+      )}
+      {job.next_attempt_at && (
+        <p role="status" className="mt-2 text-xs text-muted-foreground">
+          Next attempt no earlier than {formatDate(job.next_attempt_at)}.
+        </p>
+      )}
+      {job.retry_exhausted_reason && (
+        <p role="status" className="mt-2 text-xs text-amber-400">
+          No further attempt will be spawned:{' '}
+          {jobReasonCopy(job.retry_exhausted_reason) ?? job.retry_exhausted_reason}.
+        </p>
+      )}
+      {attempts.length > 1 && (
+        <ol className="mt-3 space-y-1.5" aria-label="Attempts in this retry chain">
+          {attempts.map((attempt) => (
+            <li
+              key={attempt.id}
+              className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-border/50 bg-surface/50 px-2.5 py-1.5"
+            >
+              <Link
+                to="/jobs/$jobId"
+                params={{ jobId: attempt.id }}
+                className="text-xs font-medium text-primary underline-offset-4 hover:underline"
+              >
+                Attempt {attempt.attempt_number}
+              </Link>
+              <JobStatusPill state={attempt.state} size="sm" />
+              {attempt.exit_code !== null && (
+                <span className="text-xs text-muted-foreground">Exit {attempt.exit_code}</span>
+              )}
+              <span className="text-xs text-muted-foreground">
+                {attempt.finished_at
+                  ? `Finished ${formatDate(attempt.finished_at)}`
+                  : `Created ${formatDate(attempt.created_at)}`}
+              </span>
+              {attempt.id === job.id && (
+                <span className="text-[11px] text-muted-foreground">(this job)</span>
+              )}
+            </li>
+          ))}
+        </ol>
+      )}
+      {job.group_id && (
+        <p className="mt-2 text-xs text-muted-foreground">
+          Part of a{' '}
+          <Link to="/jobs" className="font-medium text-primary underline-offset-4 hover:underline">
+            parameter sweep group
+          </Link>
+          .
+        </p>
+      )}
+    </DetailSection>
+  )
+}
+
 function TimelineSection({ job }: { job: JobDetail }) {
   return (
     <DetailSection title="Timeline" icon={Clock}>
@@ -588,6 +676,9 @@ function TimelineSection({ job }: { job: JobDetail }) {
         <DetailField label="Queue expires">
           {job.queue_expires_at ? formatDate(job.queue_expires_at) : 'No queue deadline'}
         </DetailField>
+        {job.next_attempt_at && (
+          <DetailField label="Next attempt">{formatDate(job.next_attempt_at)}</DetailField>
+        )}
         <DetailField label="Started">
           {job.started_at ? formatDate(job.started_at) : 'Not started'}
         </DetailField>
@@ -795,6 +886,8 @@ export function JobDetailView({ jobId }: { jobId: string }) {
               Refresh
             </Button>
           </div>
+
+          <AttemptsSection job={job.data} />
 
           <div className="grid gap-4 lg:grid-cols-2">
             <EnvironmentSection job={job.data} />

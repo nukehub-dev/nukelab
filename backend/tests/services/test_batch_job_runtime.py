@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.container.driver import ContainerDriver, ContainerDriverError, ImmutableToolchainCacheError
 from app.core.time_utils import utc_now
-from app.models.batch_job import BatchJob
+from app.models.batch_job import BatchJob, BatchJobGroup
 from app.models.environment_revision import EnvironmentRevision
 from app.models.environment_template import EnvironmentTemplate
 from app.models.resource_quota import ResourceQuota
@@ -412,6 +412,7 @@ async def cleanup_owner(owner_id):
     async with AsyncSession(test_engine) as cleanup, cleanup.begin():
         await cleanup.execute(delete(VolumeOperation).where(VolumeOperation.owner_id == owner_id))
         await cleanup.execute(delete(BatchJob).where(BatchJob.user_id == owner_id))
+        await cleanup.execute(delete(BatchJobGroup).where(BatchJobGroup.user_id == owner_id))
         await cleanup.execute(delete(Volume).where(Volume.owner_id == owner_id))
         await cleanup.execute(delete(ResourceQuota).where(ResourceQuota.user_id == owner_id))
         await cleanup.execute(

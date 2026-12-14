@@ -54,6 +54,12 @@ class AdminJobEntry(BaseModel):
     can_reconcile: bool = False
     # True only for queued/starting/running rows when the caller may cancel.
     can_cancel: bool = False
+    # Retry/sweep lineage labels (ids and the attempt counter only; no argv,
+    # policy payloads, or other owner-surface detail).
+    attempt_number: int = 1
+    parent_id: UUID | None = None
+    root_id: UUID | None = None
+    group_id: UUID | None = None
 
 
 class AdminJobPagination(BaseModel):

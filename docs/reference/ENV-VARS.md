@@ -208,6 +208,13 @@ The owner/admin history surfaces remain readable while submission is disabled.
 | `BATCH_JOBS_RECOVERY_BATCH_SIZE` | `50` | Maximum stale jobs inspected per recovery pass |
 | `BATCH_JOBS_PIDS_LIMIT` | `256` | Per-job process limit |
 | `BATCH_JOBS_TMPFS_BYTES` | `67108864` | Per-job `/tmp` tmpfs size (64 MiB); `/home` uses a fixed 16 MiB |
+| `BATCH_JOBS_RETRY_MAX_ATTEMPTS` | `5` | Configuration ceiling for a submission's total retry attempts (first attempt included; `1` = no retry) |
+| `BATCH_JOBS_RETRY_DEFAULT_BACKOFF_SECONDS` | `60` | Retry backoff used when a policy omits its initial delay |
+| `BATCH_JOBS_RETRY_MAX_BACKOFF_SECONDS` | `3600` | Upper bound for any retry backoff base/cap a submission may request |
+| `BATCH_JOBS_RETRY_MAX_TOTAL_CREDITS_PER_ROOT` | `100000` | Worst-case credit cap per retry chain root (per-attempt hold × attempts) enforced at submission with 422 |
+| `BATCH_JOBS_RETRY_SPAWN_INTERVAL_SECONDS` | `30` | Celery Beat cadence that re-drives due retry spawn intents (also the crash-recovery scan) |
+| `BATCH_JOBS_RETRY_SPAWN_BATCH_SIZE` | `50` | Maximum retry intents spawned per scan pass |
+| `BATCH_JOBS_SWEEP_MAX_CHILDREN` | `20` | Maximum member jobs in one atomic parameter-sweep submission |
 
 The cohort key is `BATCH_JOBS_ALLOWED_USER_IDS` (plural) even for a single owner.
 See [BATCH-JOBS.md](../architecture/BATCH-JOBS.md) for admission, runtime and
