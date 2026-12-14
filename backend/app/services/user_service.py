@@ -386,13 +386,25 @@ class UserService:
                         until_value = until_value.astimezone(UTC).replace(tzinfo=None)
                     user.daily_allowance_override_until = until_value
 
+        previous_email = user.email
         for field in allowed_fields:
             if field in data:
                 setattr(user, field, data[field])
 
+        email_changed = bool(data.get("email")) and data["email"] != previous_email
+        if email_changed:
+            user.is_verified = False
+            user.email_verified_at = None
+
         user.updated_at = datetime.now(UTC).replace(tzinfo=None)
         await self.db.commit()
         await self.db.refresh(user)
+
+        if email_changed:
+            from app.services.account_token_service import AccountTokenService
+
+            await AccountTokenService(self.db).request_email_verification(user)
+            await self.db.refresh(user)
 
         return user
 

@@ -3,11 +3,18 @@
 
 """Tests for OAuthService."""
 
+import json
+import time
 from unittest import mock
 
+import jwt
 import pytest
 
-from app.services.oauth_service import OAuthService
+from app.services.oauth_service import (
+    IdTokenVerificationError,
+    IdTokenVerificationUnavailable,
+    OAuthService,
+)
 
 
 def _make_async_context_manager(return_value):
@@ -416,3 +423,276 @@ class TestOAuthServiceLogoutUrl:
             result = await svc.get_logout_url("https://app.example.com/login")
 
         assert result is None
+
+
+class TestDiscoveryRetry:
+    """A failed discovery fetch must not be cached for the process lifetime."""
+
+    @pytest.mark.asyncio
+    async def test_failure_then_success_on_retry(self):
+        svc = OAuthService()
+
+        def failing_session(*args, **kwargs):
+            get_ctx = _make_async_context_manager(mock.AsyncMock())
+            get_ctx.__aenter__ = mock.AsyncMock(side_effect=Exception("network error"))
+            mock_session = mock.AsyncMock()
+            mock_session.get = mock.Mock(return_value=get_ctx)
+            return _make_async_context_manager(mock_session)
+
+        def working_session(*args, **kwargs):
+            mock_response = mock.AsyncMock()
+            mock_response.json = mock.AsyncMock(return_value={"issuer": "https://auth.example.com"})
+            mock_response.raise_for_status = mock.Mock()
+            mock_session = mock.AsyncMock()
+            mock_session.get = mock.Mock(return_value=_make_async_context_manager(mock_response))
+            return _make_async_context_manager(mock_session)
+
+        with mock.patch("app.services.oauth_service.settings") as mock_settings:
+            mock_settings.oauth_discovery_url = "http://discovery/.well-known"
+            with mock.patch("aiohttp.ClientSession", side_effect=failing_session):
+                first = await svc._load_discovery()
+            assert first == {}
+            assert svc._discovery_loaded is False
+
+            with mock.patch("aiohttp.ClientSession", side_effect=working_session):
+                second = await svc._load_discovery()
+            assert second["issuer"] == "https://auth.example.com"
+            assert svc._discovery_loaded is True
+
+
+def _rsa_keypair():
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = private_key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
+    jwk.update({"kid": "test-kid", "alg": "RS256", "use": "sig"})
+    return pem, jwk
+
+
+class TestVerifyIdToken:
+    """JWKS verification matrix for ID tokens."""
+
+    ISSUER = "https://auth.example.com"
+    JWKS_URI = "https://auth.example.com/jwks"
+
+    def _service_with_jwks(self, jwks_doc):
+        svc = OAuthService()
+        svc.discovery_data = {"issuer": self.ISSUER, "jwks_uri": self.JWKS_URI}
+        svc._discovery_loaded = True
+
+        mock_response = mock.AsyncMock()
+        mock_response.json = mock.AsyncMock(return_value=jwks_doc)
+        mock_response.raise_for_status = mock.Mock()
+        mock_session = mock.AsyncMock()
+        mock_session.get = mock.Mock(return_value=_make_async_context_manager(mock_response))
+        return svc, _make_async_context_manager(mock_session)
+
+    def _claims(self, **overrides):
+        claims = {
+            "sub": "user-1",
+            "iss": self.ISSUER,
+            "aud": "nukelab-client",
+            "exp": int(time.time()) + 3600,
+            "email": "user@example.com",
+            "email_verified": True,
+        }
+        claims.update(overrides)
+        return claims
+
+    def _settings(self, mock_settings):
+        mock_settings.oauth_client_id = "nukelab-client"
+        mock_settings.oauth_jwks_url = ""
+        mock_settings.oauth_issuer = ""
+        mock_settings.oauth_discovery_url = "http://discovery/.well-known"
+
+    @pytest.mark.asyncio
+    async def test_valid_signature_accepted_with_nonce(self):
+        pem, jwk = _rsa_keypair()
+        token = jwt.encode(
+            self._claims(nonce="nonce-1"),
+            pem,
+            algorithm="RS256",
+            headers={"kid": "test-kid"},
+        )
+        svc, session_ctx = self._service_with_jwks({"keys": [jwk]})
+        with (
+            mock.patch("app.services.oauth_service.settings") as mock_settings,
+            mock.patch("aiohttp.ClientSession", return_value=session_ctx),
+        ):
+            self._settings(mock_settings)
+            claims = await svc.verify_id_token(token, expected_nonce="nonce-1")
+        assert claims["sub"] == "user-1"
+        assert claims["iss"] == self.ISSUER
+
+    @pytest.mark.asyncio
+    async def test_bad_signature_rejected(self):
+        _pem, jwk = _rsa_keypair()
+        other_pem, _other_jwk = _rsa_keypair()
+        token = jwt.encode(
+            self._claims(), other_pem, algorithm="RS256", headers={"kid": "test-kid"}
+        )
+        svc, session_ctx = self._service_with_jwks({"keys": [jwk]})
+        with (
+            mock.patch("app.services.oauth_service.settings") as mock_settings,
+            mock.patch("aiohttp.ClientSession", return_value=session_ctx),
+        ):
+            self._settings(mock_settings)
+            with pytest.raises(IdTokenVerificationError):
+                await svc.verify_id_token(token)
+
+    @pytest.mark.asyncio
+    async def test_wrong_audience_rejected(self):
+        pem, jwk = _rsa_keypair()
+        token = jwt.encode(
+            self._claims(aud="someone-else"),
+            pem,
+            algorithm="RS256",
+            headers={"kid": "test-kid"},
+        )
+        svc, session_ctx = self._service_with_jwks({"keys": [jwk]})
+        with (
+            mock.patch("app.services.oauth_service.settings") as mock_settings,
+            mock.patch("aiohttp.ClientSession", return_value=session_ctx),
+        ):
+            self._settings(mock_settings)
+            with pytest.raises(IdTokenVerificationError):
+                await svc.verify_id_token(token)
+
+    @pytest.mark.asyncio
+    async def test_wrong_issuer_rejected(self):
+        pem, jwk = _rsa_keypair()
+        token = jwt.encode(
+            self._claims(iss="https://evil.example.com"),
+            pem,
+            algorithm="RS256",
+            headers={"kid": "test-kid"},
+        )
+        svc, session_ctx = self._service_with_jwks({"keys": [jwk]})
+        with (
+            mock.patch("app.services.oauth_service.settings") as mock_settings,
+            mock.patch("aiohttp.ClientSession", return_value=session_ctx),
+        ):
+            self._settings(mock_settings)
+            with pytest.raises(IdTokenVerificationError):
+                await svc.verify_id_token(token)
+
+    @pytest.mark.asyncio
+    async def test_expired_token_rejected(self):
+        pem, jwk = _rsa_keypair()
+        token = jwt.encode(
+            self._claims(exp=int(time.time()) - 3600),
+            pem,
+            algorithm="RS256",
+            headers={"kid": "test-kid"},
+        )
+        svc, session_ctx = self._service_with_jwks({"keys": [jwk]})
+        with (
+            mock.patch("app.services.oauth_service.settings") as mock_settings,
+            mock.patch("aiohttp.ClientSession", return_value=session_ctx),
+        ):
+            self._settings(mock_settings)
+            with pytest.raises(IdTokenVerificationError):
+                await svc.verify_id_token(token)
+
+    @pytest.mark.asyncio
+    async def test_nonce_mismatch_rejected(self):
+        pem, jwk = _rsa_keypair()
+        token = jwt.encode(
+            self._claims(nonce="token-nonce"),
+            pem,
+            algorithm="RS256",
+            headers={"kid": "test-kid"},
+        )
+        svc, session_ctx = self._service_with_jwks({"keys": [jwk]})
+        with (
+            mock.patch("app.services.oauth_service.settings") as mock_settings,
+            mock.patch("aiohttp.ClientSession", return_value=session_ctx),
+        ):
+            self._settings(mock_settings)
+            with pytest.raises(IdTokenVerificationError):
+                await svc.verify_id_token(token, expected_nonce="expected-nonce")
+
+    @pytest.mark.asyncio
+    async def test_symmetric_algorithm_rejected(self):
+        _pem, jwk = _rsa_keypair()
+        token = jwt.encode(
+            self._claims(), "shared-secret", algorithm="HS256", headers={"kid": "test-kid"}
+        )
+        svc, session_ctx = self._service_with_jwks({"keys": [jwk]})
+        with (
+            mock.patch("app.services.oauth_service.settings") as mock_settings,
+            mock.patch("aiohttp.ClientSession", return_value=session_ctx),
+        ):
+            self._settings(mock_settings)
+            with pytest.raises(IdTokenVerificationError):
+                await svc.verify_id_token(token)
+
+    @pytest.mark.asyncio
+    async def test_unavailable_without_jwks_endpoint(self):
+        svc = OAuthService()
+        token = jwt.encode(self._claims(), "secret", algorithm="HS256")
+        with mock.patch("app.services.oauth_service.settings") as mock_settings:
+            mock_settings.oauth_client_id = "nukelab-client"
+            mock_settings.oauth_jwks_url = ""
+            mock_settings.oauth_issuer = ""
+            mock_settings.oauth_discovery_url = None
+            with pytest.raises(IdTokenVerificationUnavailable):
+                await svc.verify_id_token(token)
+
+
+class TestExtractUserDataVerification:
+    """email_verified normalization and provider identification."""
+
+    def test_email_verified_true_bool_and_string(self):
+        svc = OAuthService()
+        with mock.patch("app.services.oauth_service.settings") as mock_settings:
+            mock_settings.oauth_username_claim = "preferred_username"
+            mock_settings.oauth_email_claim = "email"
+            mock_settings.oauth_name_claim = "name"
+            mock_settings.oauth_discovery_url = ""
+            mock_settings.oauth_authorize_url = ""
+            mock_settings.oauth_token_url = ""
+            mock_settings.oauth_userdata_url = ""
+            mock_settings.oauth_logout_url = ""
+            mock_settings.oauth_provider_name = "Example IdP"
+
+            assert (
+                svc.extract_user_data({"sub": "1", "email_verified": True})["email_verified"]
+                is True
+            )
+            assert (
+                svc.extract_user_data({"sub": "1", "email_verified": "true"})["email_verified"]
+                is True
+            )
+            assert (
+                svc.extract_user_data({"sub": "1", "email_verified": False})["email_verified"]
+                is False
+            )
+            assert svc.extract_user_data({"sub": "1"})["email_verified"] is False
+
+    def test_provider_prefers_issuer_claim(self):
+        svc = OAuthService()
+        with mock.patch("app.services.oauth_service.settings") as mock_settings:
+            mock_settings.oauth_username_claim = "preferred_username"
+            mock_settings.oauth_email_claim = "email"
+            mock_settings.oauth_name_claim = "name"
+            mock_settings.oauth_discovery_url = "https://discovery.example.com/.well-known"
+            mock_settings.oauth_authorize_url = ""
+            mock_settings.oauth_token_url = ""
+            mock_settings.oauth_userdata_url = ""
+            mock_settings.oauth_logout_url = ""
+            mock_settings.oauth_provider_name = "Example IdP"
+
+            result = svc.extract_user_data(
+                {"sub": "1", "iss": "https://issuer.example.com/realms/x"}
+            )
+            assert result["provider"] == "https://issuer.example.com/realms/x"
+            assert result["issuer"] == "https://issuer.example.com/realms/x"
+            fallback = svc.extract_user_data({"sub": "1"})
+            assert fallback["provider"] == "discovery.example.com"

@@ -15,17 +15,20 @@ import { Route as AdminRouteImport } from './routes/admin'
 import { Route as AnalyticsRouteImport } from './routes/analytics'
 import { Route as AuditLogsRouteImport } from './routes/audit-logs'
 import { Route as EnvironmentsRouteImport } from './routes/environments'
+import { Route as ForgotPasswordRouteImport } from './routes/forgot-password'
 import { Route as ImagesRouteImport } from './routes/images'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as MaintenanceRouteImport } from './routes/maintenance'
 import { Route as NetworksRouteImport } from './routes/networks'
 import { Route as NotificationsRouteImport } from './routes/notifications'
 import { Route as PlansRouteImport } from './routes/plans'
+import { Route as ResetPasswordRouteImport } from './routes/reset-password'
 import { Route as ServersRouteImport } from './routes/servers'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as SupportRouteImport } from './routes/support'
 import { Route as UsageRouteImport } from './routes/usage'
 import { Route as UsersRouteImport } from './routes/users'
+import { Route as VerifyEmailRouteImport } from './routes/verify-email'
 import { Route as VolumesRouteImport } from './routes/volumes'
 import { Route as WorkspacesRouteImport } from './routes/workspaces'
 import { Route as AdminIndexRouteImport } from './routes/admin.index'
@@ -96,6 +99,11 @@ const EnvironmentsRoute = EnvironmentsRouteImport.update({
   path: '/environments',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ForgotPasswordRoute = ForgotPasswordRouteImport.update({
+  id: '/forgot-password',
+  path: '/forgot-password',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ImagesRoute = ImagesRouteImport.update({
   id: '/images',
   path: '/images',
@@ -126,6 +134,11 @@ const PlansRoute = PlansRouteImport.update({
   path: '/plans',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ResetPasswordRoute = ResetPasswordRouteImport.update({
+  id: '/reset-password',
+  path: '/reset-password',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ServersRoute = ServersRouteImport.update({
   id: '/servers',
   path: '/servers',
@@ -149,6 +162,11 @@ const UsageRoute = UsageRouteImport.update({
 const UsersRoute = UsersRouteImport.update({
   id: '/users',
   path: '/users',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const VerifyEmailRoute = VerifyEmailRouteImport.update({
+  id: '/verify-email',
+  path: '/verify-email',
   getParentRoute: () => rootRouteImport,
 } as any)
 const VolumesRoute = VolumesRouteImport.update({
@@ -354,17 +372,20 @@ export interface FileRoutesByFullPath {
   '/analytics': typeof AnalyticsRoute
   '/audit-logs': typeof AuditLogsRoute
   '/environments': typeof EnvironmentsRoute
+  '/forgot-password': typeof ForgotPasswordRoute
   '/images': typeof ImagesRoute
   '/login': typeof LoginRoute
   '/maintenance': typeof MaintenanceRoute
   '/networks': typeof NetworksRoute
   '/notifications': typeof NotificationsRoute
   '/plans': typeof PlansRoute
+  '/reset-password': typeof ResetPasswordRoute
   '/servers': typeof ServersRouteWithChildren
   '/settings': typeof SettingsRouteWithChildren
   '/support': typeof SupportRoute
   '/usage': typeof UsageRoute
   '/users': typeof UsersRoute
+  '/verify-email': typeof VerifyEmailRoute
   '/volumes': typeof VolumesRoute
   '/workspaces': typeof WorkspacesRouteWithChildren
   '/admin/analytics': typeof AdminAnalyticsRoute
@@ -411,15 +432,18 @@ export interface FileRoutesByTo {
   '/analytics': typeof AnalyticsRoute
   '/audit-logs': typeof AuditLogsRoute
   '/environments': typeof EnvironmentsRoute
+  '/forgot-password': typeof ForgotPasswordRoute
   '/images': typeof ImagesRoute
   '/login': typeof LoginRoute
   '/maintenance': typeof MaintenanceRoute
   '/networks': typeof NetworksRoute
   '/notifications': typeof NotificationsRoute
   '/plans': typeof PlansRoute
+  '/reset-password': typeof ResetPasswordRoute
   '/support': typeof SupportRoute
   '/usage': typeof UsageRoute
   '/users': typeof UsersRoute
+  '/verify-email': typeof VerifyEmailRoute
   '/volumes': typeof VolumesRoute
   '/admin/analytics': typeof AdminAnalyticsRoute
   '/admin/audit-logs': typeof AdminAuditLogsRoute
@@ -466,17 +490,20 @@ export interface FileRoutesById {
   '/analytics': typeof AnalyticsRoute
   '/audit-logs': typeof AuditLogsRoute
   '/environments': typeof EnvironmentsRoute
+  '/forgot-password': typeof ForgotPasswordRoute
   '/images': typeof ImagesRoute
   '/login': typeof LoginRoute
   '/maintenance': typeof MaintenanceRoute
   '/networks': typeof NetworksRoute
   '/notifications': typeof NotificationsRoute
   '/plans': typeof PlansRoute
+  '/reset-password': typeof ResetPasswordRoute
   '/servers': typeof ServersRouteWithChildren
   '/settings': typeof SettingsRouteWithChildren
   '/support': typeof SupportRoute
   '/usage': typeof UsageRoute
   '/users': typeof UsersRoute
+  '/verify-email': typeof VerifyEmailRoute
   '/volumes': typeof VolumesRoute
   '/workspaces': typeof WorkspacesRouteWithChildren
   '/admin/analytics': typeof AdminAnalyticsRoute
@@ -526,17 +553,20 @@ export interface FileRouteTypes {
     | '/analytics'
     | '/audit-logs'
     | '/environments'
+    | '/forgot-password'
     | '/images'
     | '/login'
     | '/maintenance'
     | '/networks'
     | '/notifications'
     | '/plans'
+    | '/reset-password'
     | '/servers'
     | '/settings'
     | '/support'
     | '/usage'
     | '/users'
+    | '/verify-email'
     | '/volumes'
     | '/workspaces'
     | '/admin/analytics'
@@ -583,15 +613,18 @@ export interface FileRouteTypes {
     | '/analytics'
     | '/audit-logs'
     | '/environments'
+    | '/forgot-password'
     | '/images'
     | '/login'
     | '/maintenance'
     | '/networks'
     | '/notifications'
     | '/plans'
+    | '/reset-password'
     | '/support'
     | '/usage'
     | '/users'
+    | '/verify-email'
     | '/volumes'
     | '/admin/analytics'
     | '/admin/audit-logs'
@@ -637,17 +670,20 @@ export interface FileRouteTypes {
     | '/analytics'
     | '/audit-logs'
     | '/environments'
+    | '/forgot-password'
     | '/images'
     | '/login'
     | '/maintenance'
     | '/networks'
     | '/notifications'
     | '/plans'
+    | '/reset-password'
     | '/servers'
     | '/settings'
     | '/support'
     | '/usage'
     | '/users'
+    | '/verify-email'
     | '/volumes'
     | '/workspaces'
     | '/admin/analytics'
@@ -696,17 +732,20 @@ export interface RootRouteChildren {
   AnalyticsRoute: typeof AnalyticsRoute
   AuditLogsRoute: typeof AuditLogsRoute
   EnvironmentsRoute: typeof EnvironmentsRoute
+  ForgotPasswordRoute: typeof ForgotPasswordRoute
   ImagesRoute: typeof ImagesRoute
   LoginRoute: typeof LoginRoute
   MaintenanceRoute: typeof MaintenanceRoute
   NetworksRoute: typeof NetworksRoute
   NotificationsRoute: typeof NotificationsRoute
   PlansRoute: typeof PlansRoute
+  ResetPasswordRoute: typeof ResetPasswordRoute
   ServersRoute: typeof ServersRouteWithChildren
   SettingsRoute: typeof SettingsRouteWithChildren
   SupportRoute: typeof SupportRoute
   UsageRoute: typeof UsageRoute
   UsersRoute: typeof UsersRoute
+  VerifyEmailRoute: typeof VerifyEmailRoute
   VolumesRoute: typeof VolumesRoute
   WorkspacesRoute: typeof WorkspacesRouteWithChildren
   JobsJobIdRoute: typeof JobsJobIdRoute
@@ -758,6 +797,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof EnvironmentsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/forgot-password': {
+      id: '/forgot-password'
+      path: '/forgot-password'
+      fullPath: '/forgot-password'
+      preLoaderRoute: typeof ForgotPasswordRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/images': {
       id: '/images'
       path: '/images'
@@ -800,6 +846,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof PlansRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/reset-password': {
+      id: '/reset-password'
+      path: '/reset-password'
+      fullPath: '/reset-password'
+      preLoaderRoute: typeof ResetPasswordRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/servers': {
       id: '/servers'
       path: '/servers'
@@ -833,6 +886,13 @@ declare module '@tanstack/react-router' {
       path: '/users'
       fullPath: '/users'
       preLoaderRoute: typeof UsersRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/verify-email': {
+      id: '/verify-email'
+      path: '/verify-email'
+      fullPath: '/verify-email'
+      preLoaderRoute: typeof VerifyEmailRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/volumes': {
@@ -1243,17 +1303,20 @@ const rootRouteChildren: RootRouteChildren = {
   AnalyticsRoute: AnalyticsRoute,
   AuditLogsRoute: AuditLogsRoute,
   EnvironmentsRoute: EnvironmentsRoute,
+  ForgotPasswordRoute: ForgotPasswordRoute,
   ImagesRoute: ImagesRoute,
   LoginRoute: LoginRoute,
   MaintenanceRoute: MaintenanceRoute,
   NetworksRoute: NetworksRoute,
   NotificationsRoute: NotificationsRoute,
   PlansRoute: PlansRoute,
+  ResetPasswordRoute: ResetPasswordRoute,
   ServersRoute: ServersRouteWithChildren,
   SettingsRoute: SettingsRouteWithChildren,
   SupportRoute: SupportRoute,
   UsageRoute: UsageRoute,
   UsersRoute: UsersRoute,
+  VerifyEmailRoute: VerifyEmailRoute,
   VolumesRoute: VolumesRoute,
   WorkspacesRoute: WorkspacesRouteWithChildren,
   JobsJobIdRoute: JobsJobIdRoute,

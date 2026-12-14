@@ -23,8 +23,9 @@ class User(Base):
     password_hash = Column(String(255), nullable=True)
     role = Column(String(50), default="user", nullable=False)
 
-    # OAuth tracking
-    oauth_provider = Column(String(50), nullable=True)
+    # OAuth tracking. oauth_provider stores the real issuer/provider
+    # identifier (issuer URL when known), not a placeholder label.
+    oauth_provider = Column(String(255), nullable=True)
     oauth_id = Column(String(255), nullable=True)
 
     # NUKE Currency & Quotas

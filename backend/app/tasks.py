@@ -235,6 +235,43 @@ def send_notification_channels(
 
 
 @celery_app.task(bind=True)
+def send_account_email(self, to_email: str, kind: str, link: str):
+    """Send a password-reset or email-verification email from the worker.
+
+    Account tokens are committed by the API before this is enqueued, and the
+    celery-worker container receives the same SMTP settings as the API, so
+    delivery follows the existing worker-sent notification pattern. SMTP or
+    broker-visible failures are reported in the return value, never raised
+    into the originating request.
+    """
+    subjects = {
+        "password_reset": "[NukeLab] Reset your password",
+        "email_verification": "[NukeLab] Verify your email address",
+    }
+
+    async def _send():
+        from app.services.email_service import EmailService
+
+        service = EmailService()
+        if not service.enabled:
+            return "SMTP not configured"
+        html_body = service.render_template(kind, {"link": link})
+        result = await service.send_email(
+            to_email=to_email,
+            subject=subjects.get(kind, "[NukeLab] Account email"),
+            html_body=html_body,
+            text_body=f"Open this link: {link}",
+        )
+        return "sent" if result.get("success") else f"failed: {result.get('error')}"
+
+    try:
+        return _run_async(_send())
+    except Exception as e:
+        logger.exception("Error sending account email: %s", e)
+        return f"Error: {e}"
+
+
+@celery_app.task(bind=True)
 def evaluate_maintenance_windows(self):
     """Evaluate scheduled maintenance windows: send notifications, enable/disable maintenance mode."""
 

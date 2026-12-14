@@ -118,6 +118,13 @@ class Settings(BaseSettings):
     oauth_name_claim: str = "name"
     oauth_picture_claim: str = "picture"
     oauth_pkce_enabled: bool = True
+    # Expected ID-token issuer / JWKS endpoint when discovery is unavailable.
+    # Discovered values from the OIDC discovery document take precedence.
+    oauth_issuer: str = ""
+    oauth_jwks_url: str = ""
+
+    password_reset_token_ttl_hours: int = 1
+    email_verification_token_ttl_hours: int = 24
 
     # Database connection components
     database_user: str = "nukelab"

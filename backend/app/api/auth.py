@@ -19,7 +19,7 @@ from fastapi.security import (
     OAuth2PasswordRequestForm,
 )
 from passlib.context import CryptContext
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 from sqlalchemy import and_, select
@@ -33,11 +33,13 @@ from app.core.permissions import Permission
 from app.core.security import get_user_permissions, has_permission
 from app.core.sentry import set_sentry_tag, set_sentry_user
 from app.db.session import get_db
+from app.models.account_token import PURPOSE_EMAIL_VERIFICATION, PURPOSE_PASSWORD_RESET
 from app.models.api_token import ApiToken
 from app.models.login_event import LoginEvent
 from app.models.refresh_token import RefreshToken
 from app.models.server import Server
 from app.models.user import User
+from app.services.account_token_service import AccountTokenService
 from app.services.notification_service import NotificationService, broadcast_server_status_change
 from app.services.server_termination_service import ServerTerminationService
 
@@ -552,6 +554,117 @@ async def login(
     return response
 
 
+class PasswordResetRequest(BaseModel):
+    email: str = Field(..., max_length=255)
+
+
+class PasswordResetConfirmRequest(BaseModel):
+    token: str = Field(..., max_length=512)
+    new_password: str = Field(..., min_length=6)
+
+
+class VerifyEmailRequest(BaseModel):
+    token: str = Field(..., max_length=512)
+
+
+@router.post("/password-reset/request")
+@limiter.limit("5/minute")
+async def password_reset_request(
+    request: Request, body: PasswordResetRequest, db: AsyncSession = Depends(get_db)
+):
+    """Request a password-reset email.
+
+    Enumeration-safe: the response is identical whether or not an account
+    exists for the address, and delivery runs on the worker so SMTP latency
+    or failure never changes the result.
+    """
+    await AccountTokenService(db).request_password_reset(body.email)
+    return {"message": "If an account with that email exists, a password reset link has been sent."}
+
+
+@router.post("/password-reset/confirm")
+@limiter.limit("5/minute")
+async def password_reset_confirm(
+    request: Request, body: PasswordResetConfirmRequest, db: AsyncSession = Depends(get_db)
+):
+    """Consume a reset token, set the new password, and end existing sessions."""
+    service = AccountTokenService(db)
+    consumed = await service.consume(body.token, PURPOSE_PASSWORD_RESET)
+    if consumed is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or expired password reset token",
+        )
+    _row, user = consumed
+    if not user.is_active:
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or expired password reset token",
+        )
+
+    user.password_hash = get_password_hash(body.new_password)
+    security = dict(user.security or {})
+    security["password_changed_at"] = datetime.now(UTC).replace(tzinfo=None).isoformat()
+    user.security = security
+
+    await service.invalidate_outstanding(user.id, PURPOSE_PASSWORD_RESET)
+    await service.revoke_user_refresh_tokens(user.id)
+    await db.commit()
+
+    try:
+        from app.services.token_revocation_service import token_revocation_service
+
+        await token_revocation_service.revoke_user_tokens(sub=user.username)
+    except Exception:
+        logger.exception("Failed to revoke access tokens after password reset")
+
+    return {"message": "Password reset successfully. Please sign in with your new password."}
+
+
+@router.post("/email-verification/request")
+@limiter.limit("5/minute")
+async def email_verification_request(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Issue a verification email for the current user's address."""
+    await AccountTokenService(db).request_email_verification(current_user)
+    return {"message": "Verification email sent. Please check your inbox."}
+
+
+@router.post("/verify-email")
+@limiter.limit("5/minute")
+async def verify_email_endpoint(
+    request: Request, body: VerifyEmailRequest, db: AsyncSession = Depends(get_db)
+):
+    """Consume an email-verification token and mark the address verified.
+
+    Verification status is informational only: login is not gated on it, so
+    pre-existing accounts are never locked out by this flow.
+    """
+    service = AccountTokenService(db)
+    consumed = await service.consume(body.token, PURPOSE_EMAIL_VERIFICATION)
+    if consumed is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or expired verification token",
+        )
+    row, user = consumed
+    if row.email and row.email.lower() != (user.email or "").lower():
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or expired verification token",
+        )
+
+    user.is_verified = True
+    user.email_verified_at = datetime.now(UTC).replace(tzinfo=None)
+    await db.commit()
+    return {"message": "Email verified successfully"}
+
+
 class RefreshRequest(BaseModel):
     refresh_token: str
 
@@ -639,7 +752,7 @@ async def logout_endpoint(
             pass
 
     # Persist revocation before lifecycle methods take ownership of transactions.
-    oauth_logout = bool(user and user.oauth_provider == "oauth")
+    oauth_logout = bool(user and user.oauth_provider)
     owner_id = user.id if user else None
     stop_on_logout = bool(user and (user.preferences or {}).get("stop_on_logout", False))
     if body and body.refresh_token and rt:
@@ -1033,6 +1146,8 @@ async def oauth_login(sync: str | None = None):
 
     is_sync = sync == "1"
     state = oauth_service.generate_state()
+    nonce_value = oauth_service.generate_nonce()
+    nonce = nonce_value if isinstance(nonce_value, str) and nonce_value else None
     code_verifier = None
     code_challenge = None
 
@@ -1042,7 +1157,7 @@ async def oauth_login(sync: str | None = None):
     # Store state in cookie for verification on callback
     from fastapi.responses import RedirectResponse
 
-    authorize_url = await oauth_service.get_authorize_url(state, code_challenge)
+    authorize_url = await oauth_service.get_authorize_url(state, code_challenge, nonce)
 
     # For sync, add prompt=none so Keycloak doesn't show login page if session exists
     if is_sync:
@@ -1057,6 +1172,16 @@ async def oauth_login(sync: str | None = None):
         secure=settings.session_secure,
         samesite=settings.session_samesite,
     )
+
+    if nonce:
+        response.set_cookie(
+            key="oauth_nonce",
+            value=nonce,
+            max_age=600,
+            httponly=True,
+            secure=settings.session_secure,
+            samesite=settings.session_samesite,
+        )
 
     if code_verifier:
         response.set_cookie(
@@ -1109,6 +1234,7 @@ async def oauth_callback(
             response = RedirectResponse(url=redirect_url)
             response.delete_cookie("oauth_state")
             response.delete_cookie("oauth_verifier")
+            response.delete_cookie("oauth_nonce")
             response.delete_cookie("oauth_sync")
             return response
         redirect_url = f"{frontend_base}/login?error={error_msg}"
@@ -1122,6 +1248,7 @@ async def oauth_callback(
             response = RedirectResponse(url=redirect_url)
             response.delete_cookie("oauth_state")
             response.delete_cookie("oauth_verifier")
+            response.delete_cookie("oauth_nonce")
             response.delete_cookie("oauth_sync")
             return response
         return RedirectResponse(url=f"{frontend_base}/login?error=Missing authorization code")
@@ -1136,12 +1263,14 @@ async def oauth_callback(
             response = RedirectResponse(url=redirect_url)
             response.delete_cookie("oauth_state")
             response.delete_cookie("oauth_verifier")
+            response.delete_cookie("oauth_nonce")
             response.delete_cookie("oauth_sync")
             return response
         return RedirectResponse(url=f"{frontend_base}/login?error=Invalid state parameter")
 
     # Get PKCE verifier
     code_verifier = request.cookies.get("oauth_verifier") if settings.oauth_pkce_enabled else None
+    expected_nonce = request.cookies.get("oauth_nonce") or None
 
     try:
         # Exchange code for tokens
@@ -1156,36 +1285,97 @@ async def oauth_callback(
         # Get user info
         userinfo = await oauth_service.get_user_info(access_token)
 
-        # Also try to get claims from ID token if userinfo is empty
+        # Verify the ID token against the provider JWKS whenever one was
+        # issued and a JWKS endpoint is known. Verification failure fails
+        # closed. The userinfo endpoint (authenticated by the access token
+        # over TLS to the configured provider) remains the fallback only
+        # when no JWKS endpoint is configured at all; with no userinfo the
+        # unverified ID token is never trusted.
+        from app.services.oauth_service import IdTokenVerificationUnavailable
+
         id_token = token_data.get("id_token")
-        if not userinfo and id_token:
-            # Decode ID token (without verification - provider already verified)
+        id_claims = None
+        if id_token:
             try:
-                id_payload = jwt.decode(id_token, options={"verify_signature": False})
-                userinfo = id_payload
-            except Exception:
-                pass
+                id_claims = await oauth_service.verify_id_token(
+                    id_token, expected_nonce=expected_nonce
+                )
+            except IdTokenVerificationUnavailable:
+                if not userinfo:
+                    raise ValueError("ID token could not be verified") from None
+                logger.warning("OAuth ID token not verified (no JWKS endpoint); using userinfo")
+
+        if not userinfo and id_claims:
+            userinfo = id_claims
 
         if not userinfo:
             return RedirectResponse(
                 url=f"{frontend_base}/login?error=Failed to get user information"
             )
 
+        if id_claims and userinfo is not id_claims:
+            id_sub = id_claims.get("sub")
+            userinfo_sub = userinfo.get("sub")
+            if id_sub and userinfo_sub and id_sub != userinfo_sub:
+                raise ValueError("ID token subject does not match user information")
+            userinfo = {
+                **id_claims,
+                **userinfo,
+                "iss": id_claims.get("iss") or userinfo.get("iss"),
+            }
+
         # Extract normalized user data
         user_data = oauth_service.extract_user_data(userinfo)
 
-        # Find or create user
-        result = await db.execute(select(User).where(User.oauth_id == user_data["oauth_id"]))
-        user = result.scalar_one_or_none()
+        email_verified = user_data.get("email_verified")
+        if not isinstance(email_verified, bool):
+            raw_verified = userinfo.get("email_verified")
+            email_verified = raw_verified is True or (
+                isinstance(raw_verified, str) and raw_verified.lower() == "true"
+            )
 
-        if not user:
+        provider = user_data.get("provider")
+        if not isinstance(provider, str) or not provider:
+            provider = oauth_service.get_provider_identifier(userinfo)
+        if not isinstance(provider, str) or not provider:
+            provider = "oauth"
+
+        # Find or create user. An exact oauth_id match is an already-linked
+        # identity and signs in directly. Email-based linking additionally
+        # requires the provider to assert a verified email; an unverified
+        # email that collides with a local account is rejected rather than
+        # linked (and rather than provisioned into a colliding account).
+        user = None
+        if user_data.get("oauth_id"):
+            result = await db.execute(select(User).where(User.oauth_id == user_data["oauth_id"]))
+            user = result.scalar_one_or_none()
+
+        if not user and user_data.get("email"):
             # Try finding by email
             result = await db.execute(select(User).where(User.email == user_data["email"]))
-            user = result.scalar_one_or_none()
+            email_user = result.scalar_one_or_none()
+            if email_user:
+                if email_verified:
+                    user = email_user
+                else:
+                    error_msg = (
+                        "The identity provider did not verify this email address; "
+                        "linking to an existing account requires a verified email"
+                    )
+                    if is_sync:
+                        response = RedirectResponse(
+                            url=f"{frontend_base}/settings/profile?sync=error&msg={error_msg}"
+                        )
+                        response.delete_cookie("oauth_state")
+                        response.delete_cookie("oauth_verifier")
+                        response.delete_cookie("oauth_nonce")
+                        response.delete_cookie("oauth_sync")
+                        return response
+                    return RedirectResponse(url=f"{frontend_base}/login?error={error_msg}")
 
         if user:
             # Update existing user with OAuth info
-            user.oauth_provider = "oauth"
+            user.oauth_provider = provider
             user.oauth_id = user_data["oauth_id"]
             if user_data.get("first_name"):
                 user.first_name = user_data["first_name"]
@@ -1213,11 +1403,11 @@ async def oauth_callback(
                 email=user_data["email"],
                 first_name=user_data.get("first_name", ""),
                 last_name=user_data.get("last_name", ""),
-                oauth_provider="oauth",
+                oauth_provider=provider,
                 oauth_id=user_data["oauth_id"],
                 role="user",
                 is_active=True,
-                is_verified=True,
+                is_verified=email_verified,
                 nuke_balance=initial_balance,
                 daily_allowance=default_allowance,
                 profile=user_data.get("extra_profile") or {},
@@ -1235,6 +1425,7 @@ async def oauth_callback(
             response = RedirectResponse(url=redirect_url)
             response.delete_cookie("oauth_state")
             response.delete_cookie("oauth_verifier")
+            response.delete_cookie("oauth_nonce")
             response.delete_cookie("oauth_sync")
             return response
 
@@ -1301,6 +1492,7 @@ async def oauth_callback(
         # Clear OAuth cookies
         response.delete_cookie("oauth_state")
         response.delete_cookie("oauth_verifier")
+        response.delete_cookie("oauth_nonce")
 
         return response
 
@@ -1317,6 +1509,7 @@ async def oauth_callback(
             response = RedirectResponse(url=redirect_url)
             response.delete_cookie("oauth_state")
             response.delete_cookie("oauth_verifier")
+            response.delete_cookie("oauth_nonce")
             response.delete_cookie("oauth_sync")
             return response
 
@@ -1404,14 +1597,46 @@ async def oauth_sync(
 
         # Fetch fresh userinfo
         userinfo = await oauth_service.get_user_info(access_token)
-        if not userinfo:
-            id_token = token_data.get("id_token")
-            if id_token:
-                try:
-                    id_payload = jwt.decode(id_token, options={"verify_signature": False})
-                    userinfo = id_payload
-                except Exception:
-                    pass
+
+        from app.services.oauth_service import (
+            IdTokenVerificationError,
+            IdTokenVerificationUnavailable,
+        )
+
+        id_claims = None
+        id_token = token_data.get("id_token")
+        if id_token:
+            try:
+                id_claims = await oauth_service.verify_id_token(id_token)
+            except IdTokenVerificationUnavailable:
+                if not userinfo:
+                    raise HTTPException(
+                        status_code=400, detail="Failed to verify identity token"
+                    ) from None
+                logger.warning(
+                    "OAuth sync ID token not verified (no JWKS endpoint); using userinfo"
+                )
+            except IdTokenVerificationError as exc:
+                raise HTTPException(
+                    status_code=400, detail="Identity token verification failed"
+                ) from exc
+
+        if not userinfo and id_claims:
+            userinfo = id_claims
+
+        if id_claims and userinfo and userinfo is not id_claims:
+            id_sub = id_claims.get("sub")
+            userinfo_sub = userinfo.get("sub")
+            if id_sub and userinfo_sub and id_sub != userinfo_sub:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Identity token subject does not match user information",
+                )
+            userinfo = {
+                **id_claims,
+                **userinfo,
+                "iss": id_claims.get("iss") or userinfo.get("iss"),
+            }
 
         if not userinfo:
             raise HTTPException(status_code=400, detail="Failed to get user information")
