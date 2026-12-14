@@ -59,8 +59,11 @@ All files under `scripts/`, plus the top-level `nukelabctl` dispatcher.
   backup fails, the migration aborts. If the migration then fails, the exact
   `./nukelabctl restore <file>` command is printed. Use `--no-backup` to skip
   the snapshot when you have already arranged your own protection. `restore`
-  stamps `head` by default; `--stamp <revision>` stamps the pre-migration
-  revision recorded in a rollback snapshot filename.
+  stamps `head` by default; `--stamp <revision>` (a dispatcher value option,
+  so the revision is never mistaken for the backup target) stamps the
+  pre-migration revision recorded in a rollback snapshot filename. It
+  resolves PostgreSQL through the active Compose project and stamps via a
+  one-off backend container when no backend is running.
 - `backup` (in `scripts/manage.d/backup.sh`) verifies the plain-SQL dump
   (pg_dump header marker plus a `<dump>.sha256` sidecar that passes
   `sha256sum -c`), records the success epoch in `backups/.last-backup-success`
@@ -79,13 +82,23 @@ All files under `scripts/`, plus the top-level `nukelabctl` dispatcher.
   It runs detached (SSH-independent), holds a cross-phase flock, and keeps a
   durable record (`state.env`, `job.log`, checkpoint + sha256; never secret
   values) under `/var/backups/nukelab/upgrades/` by default
-  (`NUKELAB_UPGRADE_RECORD_DIR` overrides). It composes the existing
+  (`NUKELAB_UPGRADE_RECORD_DIR` overrides). Readiness (and image-only
+  rollback) waits a bounded interval (`NUKELAB_UPGRADE_WORKER_WAIT_SECONDS`,
+  default 120) for the just-started worker's first heartbeat for its exact
+  container incarnation before invoking the single-shot local doctor. It
+  composes the existing
   primitives (`update`, both doctors, `db-migrate --no-backup`) and the
   canonical maintenance helpers in `scripts/lib.sh`
   (`_nukelab_maintenance_persist`/`_clear`: `SettingService.save_maintenance`
   via the private backend path, DB-verified, bounded recreate on clear);
   it must not fork doctor logic. Resume refuses on any disagreement in
-  revision, checkpoint hash, or data-container IDs. The manual runbook in
+  revision, checkpoint hash, or data-container IDs.
+  `NUKELAB_UPGRADE_SKIP_STAGE_UPDATE=true` skips only the stage pull/build
+  (for disposable rehearsals that pre-stage pinned local images) while the
+  local candidate verification still runs; production upgrades leave it
+  unset. Detached launches pass that seam, `NUKELAB_UPGRADE_SKIP_ENV_EDIT`,
+  `NUKELAB_UPGRADE_RECORD_ROOT`, and `NUKELAB_CONTAINER_PREFIX` through the
+  sanitized environment. The manual runbook in
   `docs/operations/PRODUCTION-DEPLOYMENT.md` remains the fallback/reference
   procedure and the source of the stop conditions.
 

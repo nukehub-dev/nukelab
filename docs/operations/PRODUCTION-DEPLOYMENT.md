@@ -756,18 +756,33 @@ worker and Beat image IDs to `$RECORD_DIR/cutover.txt`.
 `scripts/ci/upgrade-rehearsal.sh` runs the documented forward and fallback path
 on an isolated Docker stack with the production Compose CLI version, PgBouncer,
 the previous release images, the candidate images, and a seeded PostgreSQL and
-volume fixture. It runs in strict mode by default: the shipped
-`doctor --pre-upgrade`, `db-migrate` and `doctor --post-upgrade` paths are
-mandatory, and a skip, fallback or failure fails the rehearsal. It checks that
-the live-work guard blocks the busy fixture before drain, starts the candidate
-cold with persisted maintenance and ingress closed, passes local verification,
-clears maintenance through the private path, then verifies public recovery. It
-covers a fresh install and an upgrade from the selected previous release and
-preserves fixture writes across the image fallback. It uses a dedicated
-project, network, named volumes and high host ports, refuses to run against the production project, and
-records the Compose executable/version, image identities, Alembic revisions,
-checkpoint hashes, phase timings and check results in its work directory. The
-opt-in `Upgrade Rehearsal` workflow runs the same script before a release and
+volume fixture. It runs in strict mode by default: after preparing and
+verifying the previous stack, the forward phase drives the shipped
+`./nukelabctl upgrade` controller (foreground, private record directory under
+the rehearsal work directory) through its preflight, stage, drain, barrier,
+checkpoint, migrate, readiness and open phases, and a skip, fallback to the
+hand-stepped path, or failure fails the rehearsal. The harness pre-stages the
+pinned local images, so the controller's stage pull/build is skipped while
+its local candidate verification still runs. It checks that the live-work
+guard blocks the busy fixture before drain, that the checkpoint is verified
+before a candidate writer starts, and that the candidate starts cold with
+persisted maintenance and ingress closed, passes local verification, clears
+maintenance through the private path, then verifies public recovery; the
+harness independently re-verifies the fixture write, schema head, worker
+heartbeat and public result. Prepare seeds the fixture at the previous
+release's Alembic head (`REHEARSAL_PREVIOUS_HEAD`) and the candidate must
+reach `REHEARSAL_EXPECTED_HEAD`. When those heads differ, fallback stops the
+application services, restores the controller checkpoint with
+`./nukelabctl restore --yes --stamp <checkpoint-revision>`, and boots the
+previous images; fixture rows seeded and drained before the checkpoint and
+the fixture volume file survive, while database writes made after the
+checkpoint are discarded and recorded in the summary. When the heads match,
+fallback keeps the image-only path on the live database and volumes. It uses
+a dedicated project, network, named volumes and high host ports, refuses to
+run against the production project, and records the Compose
+executable/version, image identities, Alembic revisions, checkpoint hashes,
+phase timings and check results in its work directory. The opt-in
+`Upgrade Rehearsal` workflow runs the same script before a release and
 uploads that evidence. Run it with `./scripts/ci/upgrade-rehearsal.sh --help`
 for the available subcommands and environment inputs.
 

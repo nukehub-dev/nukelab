@@ -116,28 +116,43 @@ remain owned by `.github/workflows/` and their respective domains.
   and moves Traefik to high host ports; it refuses the production `nukelab` /
   `nukelab-dev` projects. It resolves one Compose command (honoring a pre-set
   `COMPOSE`) for harness and `nukelabctl` subprocesses and records its
-  executable/version. Strict mode is the default: the shipped
-  `doctor --pre-upgrade`, `db-migrate` and `doctor --post-upgrade` paths are
-  mandatory, and a skip, fallback or failure fails the run. The busy fixture
-  must fail preflight before drain; ingress is stopped first and every stop is
-  verified before writers; the checkpoint uses the shipped plain-SQL dump path and is verified by
-  loading it into a scratch database; test-only stop/checkpoint injections fail before a
-  candidate writer; the candidate starts cold with persisted maintenance and
-  ingress closed, the local verifier must pass with `--allow-maintenance`,
-  maintenance is cleared through the private `SettingService` path plus a
-  bounded backend restart, and public verification must then pass. The
-  historical-heartbeat injection proves a fresh old row cannot satisfy
-  readiness until the current worker registers. The frontend is started and
-  health-checked before Traefik opens. The interruption injection requires a
-  pending readiness waiter to exit on SIGTERM and a retry to pass against
-  live ingress. The same-schema fallback switches images while keeping the
-  live database and volumes, and verifies local readiness before reopening
-  ingress. Candidate images carry
+  executable/version. Strict mode is the default: after `prepare` seeds and
+  verifies the previous stack, `forward` drives the shipped
+  `./nukelabctl upgrade --foreground` controller with
+  `NUKELAB_UPGRADE_RECORD_DIR=<workdir>/upgrade-record`, the candidate
+  `--target-version`/`--expected-revision`, the fixture
+  `--previous-version`, and `--target-image-tag rehearsal-<project>-candidate`
+  (the harness retags the local previous/candidate images to those tags and
+  resets the env-file pins to the previous release first so the controller
+  captures them). The controller owns barrier, checkpoint, migrate,
+  readiness and open; because the harness pre-stages local images, its stage
+  pull/build is skipped via `NUKELAB_UPGRADE_SKIP_STAGE_UPDATE=true` while
+  its local candidate verification still runs — there is no fallback to the
+  hand-stepped path in strict mode. `REHEARSAL_STRICT=false` keeps the older
+  hand-stepped diagnostic path (including the historical-heartbeat
+  injection, which strict controller runs reject up front). The busy fixture
+  must still fail the shipped preflight before drain, and the transient-
+  ingress, missing-home, interrupted and failed-startup injections run
+  against the live candidate stack after the controller completes. The
+  harness then independently re-verifies the fixture write, schema head,
+  worker heartbeat and public doctor result. `prepare` seeds at
+  `REHEARSAL_PREVIOUS_HEAD` (default `d42cf30ea917`); the candidate head is
+  `REHEARSAL_EXPECTED_HEAD` (default `b8c4a2f19d03`). When the heads differ,
+  `fallback` stops the application services and runs
+  `./nukelabctl restore --yes --stamp <checkpoint-revision> <checkpoint>`
+  from the controller record before booting the previous images — fixture
+  rows were seeded and drained before the checkpoint so they survive, the
+  fixture volume file is untouched by a database restore, and any database
+  writes made after the checkpoint are discarded (recorded as
+  `REHEARSAL_FALLBACK_LOST_WRITES`). When the heads match, `fallback` keeps
+  the image-only path on the live database. Candidate images carry
   `org.opencontainers.image.version` so the frontend release evidence is real.
   Targeted `up` uses `--no-build --pull never` and `--force-recreate` where
-  required. `REHEARSAL_STRICT=false` is diagnostic only. It writes
-  `summary.env`, `summary.json`, logs and checkpoint hashes to the private work
-  directory; `cleanup` removes only rehearsal resources and preserves
+  required. It writes `summary.env`, `summary.json`, logs and checkpoint
+  hashes to the private work directory (extended keys:
+  `REHEARSAL_PREVIOUS_HEAD`, `REHEARSAL_UPGRADE_*`, `REHEARSAL_FALLBACK_MODE`,
+  `REHEARSAL_FALLBACK_LOST_WRITES`; legacy same-head evidence without them
+  still verifies); `cleanup` removes only rehearsal resources and preserves
   evidence. It never pulls candidate images or touches production mounts,
   queues, or networks.
 
@@ -177,10 +192,10 @@ workflow with Compose 2.26.1. Reproduce it locally on a disposable Docker host:
 ```bash
 REHEARSAL_PROJECT=nukelab-rehearsal-local \
 REHEARSAL_WORK_DIR=/tmp/nukelab-rehearsal-local \
-REHEARSAL_PREVIOUS_BACKEND_IMAGE=ghcr.io/nukehub-dev/nukelab-backend:2.4.0 \
-REHEARSAL_PREVIOUS_FRONTEND_IMAGE=ghcr.io/nukehub-dev/nukelab-frontend:2.4.0 \
-REHEARSAL_CANDIDATE_BACKEND_IMAGE=nukelab-rehearsal-candidate-backend:2.4.1 \
-REHEARSAL_CANDIDATE_FRONTEND_IMAGE=nukelab-rehearsal-candidate-frontend:2.4.1 \
+REHEARSAL_PREVIOUS_BACKEND_IMAGE=ghcr.io/nukehub-dev/nukelab-backend:2.4.1 \
+REHEARSAL_PREVIOUS_FRONTEND_IMAGE=ghcr.io/nukehub-dev/nukelab-frontend:2.4.1 \
+REHEARSAL_CANDIDATE_BACKEND_IMAGE=nukelab-rehearsal-candidate-backend:2.5.0 \
+REHEARSAL_CANDIDATE_FRONTEND_IMAGE=nukelab-rehearsal-candidate-frontend:2.5.0 \
   ./scripts/ci/upgrade-rehearsal.sh all
 ```
 

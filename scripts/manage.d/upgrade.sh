@@ -876,6 +876,59 @@ _upgrade_wait_service_healthy() {
     done
 }
 
+# Wait until the current celery-worker incarnation publishes a fresh
+# heartbeat. The shipped doctor check is single-shot and bound to the exact
+# container ID/start time, so readiness must give a just-started worker a
+# bounded registration window before invoking it; the doctor remains the
+# authoritative verification.
+_upgrade_worker_identity() {
+    local cid=""
+    cid=$(_upgrade_service_container_id celery-worker)
+    [ -n "$cid" ] || return 1
+    local raw id started running rest
+    raw=$(_upgrade_engine 15 inspect "$cid" \
+        --format '{{.Id}}|{{.State.StartedAt}}|{{.State.Running}}' \
+        2> /dev/null < /dev/null | tr -d '\r\n' || true)
+    IFS='|' read -r id started running rest <<< "$raw"
+    [ -z "${rest:-}" ] || return 1
+    [ "$running" = "true" ] || return 1
+    id="${id#sha256:}"
+    [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+    [[ "$started" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$ ]] || return 1
+    case "$started" in
+        0001-01-01T00:00:00*) return 1 ;;
+    esac
+    printf '%s|%s\n' "$id" "$started"
+}
+
+_upgrade_wait_worker_heartbeat() {
+    local seconds="${1:-${NUKELAB_UPGRADE_WORKER_WAIT_SECONDS:-120}}"
+    [[ "$seconds" =~ ^[0-9]+$ ]] || seconds=120
+    local stale="${WORKER_HEARTBEAT_STALE_SECONDS:-20}"
+    [[ "$stale" =~ ^[0-9]+$ ]] || stale=20
+    local deadline=$(($(date +%s) + seconds))
+    local identity cid started count
+    while :; do
+        identity=$(_upgrade_worker_identity || true)
+        if [ -n "$identity" ]; then
+            IFS='|' read -r cid started <<< "$identity"
+            count=$(_upgrade_compose 30 exec -T postgres \
+                psql -U "${DATABASE_USER:-nukelab}" -d "${DATABASE_NAME:-nukelab}" \
+                -t -A -v ON_ERROR_STOP=1 \
+                -c "SELECT count(*) FROM worker_heartbeats WHERE state = 'running' AND single_process_container AND container_id = '${cid}' AND container_started_at = '${started}' AND heartbeat_at >= (now() AT TIME ZONE 'UTC') - interval '${stale} seconds'" \
+                2> /dev/null < /dev/null | tr -d '[:space:]' || true)
+            if [ "${count:-0}" -gt 0 ] 2> /dev/null; then
+                return 0
+            fi
+        fi
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            _upgrade_log "ERROR: celery-worker did not publish a fresh heartbeat for the current container within ${seconds}s (WORKER_HEARTBEAT_STALE_SECONDS=${stale})."
+            return 1
+        fi
+        sleep 2
+    done
+}
+
 _upgrade_maintenance_persist() {
     if type -t _nukelab_maintenance_persist | grep -q function; then
         _nukelab_maintenance_persist "${1:-Deployment maintenance}"
@@ -933,7 +986,15 @@ _upgrade_phase_preflight() {
 _upgrade_phase_stage() {
     step "Staging candidate images"
     _upgrade_apply_pins "$_UPGRADE_TARGET_NUKELAB_VERSION" "$_UPGRADE_TARGET_NUKELAB_IMAGE_TAG" true || return 1
-    if ! _upgrade_ctl 1800 update --skip-port-check; then
+    if [ "${NUKELAB_UPGRADE_SKIP_STAGE_UPDATE:-}" = "true" ]; then
+        # Disposable rehearsals pre-stage pinned local images (for example a
+        # locally built candidate retagged to the rehearsal tag) where a
+        # registry pull would target a tag that does not exist yet. The
+        # local presence/render verification below still runs and fails the
+        # phase when a pinned candidate image is missing. Production
+        # upgrades leave this unset and run the shipped `update` pull/build.
+        _upgrade_log "Skipping image pull/build (NUKELAB_UPGRADE_SKIP_STAGE_UPDATE=true); verifying locally staged candidate images."
+    elif ! _upgrade_ctl 1800 update --skip-port-check; then
         _upgrade_log "ERROR: candidate staging (nukelabctl update) failed; nothing was restarted."
         return 1
     fi
@@ -1164,6 +1225,10 @@ _upgrade_phase_readiness() {
     _upgrade_apply_pins "$_UPGRADE_TARGET_NUKELAB_VERSION" "$_UPGRADE_TARGET_NUKELAB_IMAGE_TAG" false || return 1
     if ! _upgrade_up_services celery-worker celery-beat; then
         _upgrade_log "ERROR: candidate worker/Beat failed to start."
+        return 1
+    fi
+    if ! _upgrade_wait_worker_heartbeat; then
+        _upgrade_log "ERROR: candidate worker heartbeat registration timed out; ingress stays closed."
         return 1
     fi
     if ! _upgrade_doctor_post_local "$_UPGRADE_TARGET_RELEASE" true; then
@@ -1484,6 +1549,10 @@ _upgrade_run_rollback() {
         _upgrade_log "ERROR: previous worker/Beat failed to start."
         return 1
     fi
+    if ! _upgrade_wait_worker_heartbeat; then
+        _upgrade_log "ERROR: previous worker heartbeat registration timed out; ingress stays closed."
+        return 1
+    fi
     if ! _upgrade_doctor_post_local "$_UPGRADE_PREVIOUS_RELEASE" true; then
         _upgrade_log "ERROR: rollback local verification failed in maintenance; ingress stays closed."
         return 1
@@ -1704,6 +1773,9 @@ _upgrade_launch_detached() {
     for key in CONTAINER_ENGINE COMPOSE COMPOSE_PROJECT_NAME NUKELAB_ENV_FILE \
         NUKELAB_PROJECT_OVERRIDE NUKELAB_STATE_FILE_OVERRIDE \
         NUKELAB_DEV_PROJECT_OVERRIDE NUKELAB_DEV_STATE_FILE_OVERRIDE \
+        NUKELAB_UPGRADE_RECORD_ROOT NUKELAB_UPGRADE_SKIP_ENV_EDIT \
+        NUKELAB_UPGRADE_SKIP_STAGE_UPDATE NUKELAB_UPGRADE_WORKER_WAIT_SECONDS \
+        NUKELAB_CONTAINER_PREFIX WORKER_HEARTBEAT_STALE_SECONDS \
         COMPOSE_OVERLAYS XDG_RUNTIME_DIR DOCKER_SOCKET \
         DOCTOR_API_BASE_URL DOCTOR_API_PROBE DOCTOR_CONTAINER_PREFIX \
         DOCTOR_POST_UPGRADE_TIMEOUT_SECONDS DOCTOR_INGRESS_RETRIES \
@@ -2108,6 +2180,15 @@ ${BOLD}Environment:${RESET}
   NUKELAB_UPGRADE_SKIP_ENV_EDIT   Set to true to skip rewriting the
                                     NUKELAB_VERSION/NUKELAB_IMAGE_TAG pins
                                     in the active env file
+  NUKELAB_UPGRADE_SKIP_STAGE_UPDATE
+                                    Set to true to skip the stage pull/
+                                    build and only verify locally staged
+                                    pinned candidate images (disposable
+                                    rehearsals that pre-stage local images)
+  NUKELAB_UPGRADE_WORKER_WAIT_SECONDS
+                                    Bounded wait for the just-started
+                                    worker's first heartbeat before local
+                                    readiness (default 120)
 
 ${BOLD}Examples:${RESET}
   ./nukelabctl upgrade --dry-run --target-version 2.5.0
