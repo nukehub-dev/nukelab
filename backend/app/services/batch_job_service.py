@@ -11,6 +11,7 @@ effects: those lanes consume the journal fields written here.
 import base64
 import copy
 import hashlib
+import logging
 import re
 import uuid
 from contextlib import AsyncExitStack
@@ -39,6 +40,9 @@ from app.models.server_plan import ServerPlan
 from app.models.user import User
 from app.models.volume import Volume
 from app.schemas.batch_job import (
+    BatchJobBulkCancelItem,
+    BatchJobBulkCancelResponse,
+    BatchJobCloneRequest,
     BatchJobDetail,
     BatchJobListResponse,
     BatchJobSubmitRequest,
@@ -73,6 +77,8 @@ from app.services.environment_service import EnvironmentService
 from app.services.plan_service import PlanService
 from app.services.resource_pool_service import ResourcePoolService
 from app.services.storage_capability_service import StorageCapabilityService
+
+logger = logging.getLogger(__name__)
 
 _ELIGIBLE_REVISION_LIMIT = 50
 _ELIGIBLE_SCAN_LIMIT = 200
@@ -755,6 +761,115 @@ class BatchJobService:
         if job is None:  # Defensive: the two refusal outcomes above cover all None cases.
             raise JobError("job_not_found", 404)
         return await self.detail(job, replayed=False)
+
+    async def bulk_cancel(
+        self, user: User, job_ids: "list[uuid.UUID]"
+    ) -> BatchJobBulkCancelResponse:
+        """Cancel owned jobs one at a time, each in its own transaction.
+
+        Ids are deduped preserving order. Foreign and missing ids are
+        indistinguishable failures; one failure never rolls back siblings.
+        """
+        # Snapshot before any per-item commit/rollback expires the ORM user.
+        owner_id = user.id
+        seen: set[uuid.UUID] = set()
+        unique_ids: list[uuid.UUID] = []
+        for job_id in job_ids:
+            if job_id not in seen:
+                seen.add(job_id)
+                unique_ids.append(job_id)
+        results: list[BatchJobBulkCancelItem] = []
+        succeeded: list[str] = []
+        failed: list[dict[str, str]] = []
+        for job_id in unique_ids:
+            try:
+                async with AsyncExitStack() as stack:
+                    if not self.db.in_transaction():
+                        await stack.enter_async_context(self.db.begin())
+                    transition = await self.cancel_transition(job_id, owner_id=owner_id)
+                    if transition.outcome == CANCEL_NOT_FOUND or transition.job is None:
+                        raise JobError("job_not_found", 404)
+                    if transition.outcome == CANCEL_NOT_CANCELLABLE:
+                        raise JobError("job_not_cancellable", 409)
+                    await self.db.commit()
+            except JobError as exc:
+                results.append(
+                    BatchJobBulkCancelItem(
+                        job_id=job_id,
+                        status="failed",
+                        error=exc.code,
+                        outcome=exc.code if exc.code == "job_not_cancellable" else None,
+                    )
+                )
+                failed.append({"job_id": str(job_id), "error": exc.code})
+                continue
+            except Exception as exc:
+                logger.warning(
+                    "Bulk job cancellation failed",
+                    extra={"job_id": str(job_id), "error_class": type(exc).__name__},
+                )
+                try:
+                    await self.db.rollback()
+                except Exception:
+                    pass
+                results.append(
+                    BatchJobBulkCancelItem(
+                        job_id=job_id, status="failed", error="cancellation_failed"
+                    )
+                )
+                failed.append({"job_id": str(job_id), "error": "cancellation_failed"})
+                continue
+            results.append(
+                BatchJobBulkCancelItem(job_id=job_id, status="ok", outcome=transition.outcome)
+            )
+            succeeded.append(str(job_id))
+        return BatchJobBulkCancelResponse(
+            results=results,
+            succeeded=succeeded,
+            failed=failed,
+            total=len(unique_ids),
+            success_count=len(succeeded),
+            failure_count=len(failed),
+        )
+
+    async def clone(
+        self,
+        user: User,
+        source_job_id: uuid.UUID,
+        request: BatchJobCloneRequest | None = None,
+        idempotency_key: str | None = None,
+    ) -> BatchJobDetail:
+        """Resubmit an owned job, revalidating every choice as a fresh submit.
+
+        Source snapshots supply revision/plan/volume identity, but the new job
+        goes through :meth:`submit` so revoked revisions, stale plans, busy
+        volumes, cohort/feature gates, owner limits and credit holds are all
+        rechecked. ``recovery_required`` sources are refused: resubmitting
+        could duplicate a run whose outcome is still unproven.
+        """
+        overrides = request or BatchJobCloneRequest()
+        source = await self._get_owned(source_job_id, user.id)
+        if source.state == "recovery_required":
+            raise JobError("recovery_required", 409)
+        revision_snapshot = (
+            source.revision_snapshot if isinstance(source.revision_snapshot, dict) else {}
+        )
+        plan_snapshot = source.plan_snapshot if isinstance(source.plan_snapshot, dict) else {}
+        volume_snapshot = source.volume_snapshot if isinstance(source.volume_snapshot, dict) else {}
+        submit_request = BatchJobSubmitRequest(
+            name=overrides.name if overrides.name is not None else source.name,
+            revision_id=_snapshot_uuid(revision_snapshot, "revision_id", source.revision_id),
+            plan_id=_snapshot_uuid(plan_snapshot, "id", source.plan_id),
+            volume_id=_snapshot_uuid(volume_snapshot, "id", source.volume_id),
+            argv=list(overrides.argv) if overrides.argv is not None else list(source.argv or []),
+            max_runtime_seconds=(
+                overrides.max_runtime_seconds
+                if overrides.max_runtime_seconds is not None
+                else source.max_runtime_seconds
+            ),
+        )
+        key = idempotency_key or f"clone-{uuid.uuid4()}"
+        return await self.submit(user, key, submit_request)
 
     async def logs(self, user: User, job_id: uuid.UUID) -> JobLogsResponse:
         job = await self._get_owned(job_id, user.id)

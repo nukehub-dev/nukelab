@@ -118,6 +118,25 @@ const AVAILABLE_SCOPES = [
     description: 'Mark notifications as read',
     category: 'Notifications',
   },
+  // Jobs
+  {
+    value: 'jobs:read',
+    label: 'Read Jobs',
+    description: 'View own batch jobs, capabilities, and logs',
+    category: 'Jobs',
+  },
+  {
+    value: 'jobs:submit',
+    label: 'Submit Jobs',
+    description: 'Submit or clone own batch jobs',
+    category: 'Jobs',
+  },
+  {
+    value: 'jobs:cancel',
+    label: 'Cancel Jobs',
+    description: 'Cancel own batch jobs, including bulk cancel',
+    category: 'Jobs',
+  },
   // Preferences
   {
     value: 'preferences:read',

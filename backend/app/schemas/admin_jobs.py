@@ -127,6 +127,46 @@ class AdminJobCancelRequest(AdminJobReconcileRequest):
     """
 
 
+MAX_BULK_CANCEL_IDS = 50
+
+
+class AdminJobBulkCancelRequest(BaseModel):
+    """Bulk cancel input: bounded ids (deduped by the handler) plus a reason."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_ids: list[UUID] = Field(min_length=1, max_length=MAX_BULK_CANCEL_IDS)
+    reason: Annotated[str, Field(min_length=REASON_MIN_LENGTH, max_length=REASON_MAX_LENGTH)]
+
+    @field_validator("reason")
+    @classmethod
+    def _bounded_reason(cls, value: str) -> str:
+        value = value.strip()
+        if len(value) < REASON_MIN_LENGTH:
+            raise ValueError(f"reason must be at least {REASON_MIN_LENGTH} characters")
+        if any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value):
+            raise ValueError("reason must not contain control characters")
+        return value
+
+
+class AdminJobBulkCancelItem(BaseModel):
+    job_id: UUID
+    status: Literal["ok", "failed"]
+    error: str | None = None
+    outcome: str | None = None
+    applied: bool = False
+    already_terminal: bool = False
+
+
+class AdminJobBulkCancelResponse(BaseModel):
+    results: list[AdminJobBulkCancelItem]
+    succeeded: list[str] = Field(default_factory=list)
+    failed: list[dict[str, str]] = Field(default_factory=list)
+    total: int
+    success_count: int
+    failure_count: int
+
+
 class AdminJobCancelResult(BaseModel):
     """Control-plane cancellation outcome with the current sanitized job row.
 

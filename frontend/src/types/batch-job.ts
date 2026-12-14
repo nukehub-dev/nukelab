@@ -163,6 +163,22 @@ export interface JobLogs {
   encoding?: string
 }
 
+export interface JobBulkCancelItem {
+  job_id: string
+  status: 'ok' | 'failed'
+  error: string | null
+  outcome: string | null
+}
+
+export interface JobBulkCancelResponse {
+  results: JobBulkCancelItem[]
+  succeeded: string[]
+  failed: Array<{ job_id: string; error: string }>
+  total: number
+  success_count: number
+  failure_count: number
+}
+
 export interface CreateJobRequest {
   name: string
   revision_id: string
@@ -188,6 +204,7 @@ export type JobErrorCode =
   | 'volume_busy'
   | 'job_limit_reached'
   | 'job_not_cancellable'
+  | 'recovery_required'
   | 'runtime_unverifiable'
 
 export type JobFormField =

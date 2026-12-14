@@ -6,6 +6,7 @@ import {
   MIN_JOB_RUNTIME_SECONDS,
   argvByteLength,
   canCancelJob,
+  canCloneJob,
   convertJobRuntime,
   createJobIdempotencyKey,
   disabledJobCapabilities,
@@ -15,10 +16,12 @@ import {
   isJobTerminal,
   isValidJobIdempotencyKey,
   jobBillingRefund,
+  jobCloneBlockReason,
   jobErrorField,
   jobErrorMessage,
   jobLogStateDescription,
   jobLogStateLabel,
+  jobInitialValuesFromDetail,
   jobMaximumCost,
   jobPaidBillingSummary,
   jobPollInterval,
@@ -76,6 +79,30 @@ describe('cancellation fallback', () => {
     expect(canCancelJob({ state: 'cancelling' })).toBe(false)
     expect(canCancelJob({ state: 'recovery_required' })).toBe(false)
     expect(canCancelJob({ state: 'succeeded' })).toBe(false)
+  })
+})
+
+describe('clone / submit again', () => {
+  it('blocks recovery-required jobs and allows other states', () => {
+    expect(canCloneJob({ state: 'recovery_required' })).toBe(false)
+    expect(jobCloneBlockReason({ state: 'recovery_required' })).toContain('blocked')
+    expect(canCloneJob({ state: 'succeeded' })).toBe(true)
+    expect(canCloneJob({ state: 'failed' })).toBe(true)
+    expect(jobCloneBlockReason({ state: 'succeeded' })).toBeNull()
+    expect(jobErrorMessage('recovery_required', 'fallback')).toContain('operator verification')
+  })
+
+  it('derives dialog initial values from a detail payload', () => {
+    expect(
+      jobInitialValuesFromDetail({
+        name: 'Checksum run',
+        environment: { revision_id: 'revision-1' },
+        plan: { id: 'plan-1' },
+        volume: { id: 'volume-1' },
+        argv: ['python', '/work/input.py'],
+        limits: { max_runtime_seconds: 1800 },
+      })
+    ).toEqual(request)
   })
 })
 

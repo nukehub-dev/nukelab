@@ -17,6 +17,7 @@ import { jobErrorMessage, jobReasonCopy } from '../../lib/batch-job'
 import { cn, formatDate } from '../../lib/utils'
 import type { JobListFilter, JobSummary } from '../../types/batch-job'
 import { Button } from '../ui/button'
+import { Checkbox } from '../ui/checkbox'
 import { buttonVariants } from '../ui/button-variants'
 import { Card, CardContent } from '../ui/card'
 import { EmptyState } from '../feedback/empty-state'
@@ -195,13 +196,37 @@ function JobRowLink({ item, className }: { item: JobSummary; className?: string 
   )
 }
 
-export function JobsTable({ items }: { items: JobSummary[] }) {
+export interface JobListSelectionProps {
+  selectedIds?: ReadonlySet<string> | readonly string[]
+  onToggleSelection?: (item: JobSummary, selected: boolean) => void
+  onClone?: (item: JobSummary) => void
+  canClone?: boolean
+}
+
+function isSelected(selectedIds: JobListSelectionProps['selectedIds'], id: string): boolean {
+  if (!selectedIds) return false
+  if ('has' in selectedIds) return selectedIds.has(id)
+  return (selectedIds as readonly string[]).includes(id)
+}
+
+export function JobsTable({
+  items,
+  selectedIds,
+  onToggleSelection,
+  onClone,
+  canClone = false,
+}: { items: JobSummary[] } & JobListSelectionProps) {
   return (
     <div className="hidden overflow-x-auto rounded-xl border border-border/50 bg-card md:block">
       <table className="w-full text-sm">
         <caption className="sr-only">Your batch jobs</caption>
         <thead className="border-b border-border/50 bg-muted/40">
           <tr>
+            {onToggleSelection && (
+              <th scope="col" className="px-4 py-3 text-left font-medium">
+                <span className="sr-only">Select for bulk cancel</span>
+              </th>
+            )}
             <th scope="col" className="px-4 py-3 text-left font-medium">
               Name
             </th>
@@ -231,6 +256,17 @@ export function JobsTable({ items }: { items: JobSummary[] }) {
                 data-testid={`job-row-${item.id}`}
                 className="border-b border-border/40 last:border-0"
               >
+                {onToggleSelection && (
+                  <td className="px-4 py-3">
+                    <Checkbox
+                      checked={isSelected(selectedIds, item.id)}
+                      disabled={!item.can_cancel}
+                      aria-label={`Select ${item.name} for bulk cancel`}
+                      data-testid={`job-select-${item.id}`}
+                      onChange={(checked) => onToggleSelection(item, checked)}
+                    />
+                  </td>
+                )}
                 <td className="max-w-72 px-4 py-3">
                   <JobRowLink item={item} className="break-all" />
                   {reason && (
@@ -254,15 +290,29 @@ export function JobsTable({ items }: { items: JobSummary[] }) {
                   {item.started_at ? formatDate(item.started_at) : 'Not started'}
                 </td>
                 <td className="px-4 py-3 text-right">
-                  <Link
-                    to="/jobs/$jobId"
-                    params={{ jobId: item.id }}
-                    className="inline-flex items-center gap-1 text-xs font-medium text-primary underline-offset-4 hover:underline"
-                  >
-                    View
-                    <ArrowRight className="h-3 w-3" aria-hidden="true" />
-                    <span className="sr-only"> {item.name}</span>
-                  </Link>
+                  <div className="flex items-center justify-end gap-3">
+                    {onClone && canClone && (
+                      <button
+                        type="button"
+                        data-testid={`job-clone-${item.id}`}
+                        disabled={item.state === 'recovery_required'}
+                        onClick={() => onClone(item)}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-primary underline-offset-4 hover:underline disabled:cursor-not-allowed disabled:text-muted-foreground disabled:no-underline"
+                      >
+                        Submit again
+                        <span className="sr-only"> {item.name}</span>
+                      </button>
+                    )}
+                    <Link
+                      to="/jobs/$jobId"
+                      params={{ jobId: item.id }}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-primary underline-offset-4 hover:underline"
+                    >
+                      View
+                      <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                      <span className="sr-only"> {item.name}</span>
+                    </Link>
+                  </div>
                 </td>
               </tr>
             )
@@ -273,7 +323,13 @@ export function JobsTable({ items }: { items: JobSummary[] }) {
   )
 }
 
-export function JobsCards({ items }: { items: JobSummary[] }) {
+export function JobsCards({
+  items,
+  selectedIds,
+  onToggleSelection,
+  onClone,
+  canClone = false,
+}: { items: JobSummary[] } & JobListSelectionProps) {
   return (
     <ul className="space-y-3 md:hidden">
       {items.map((item) => {
@@ -283,7 +339,16 @@ export function JobsCards({ items }: { items: JobSummary[] }) {
             <Card variant="bubble" className="overflow-hidden">
               <CardContent className="p-4">
                 <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
+                  {onToggleSelection && (
+                    <Checkbox
+                      checked={isSelected(selectedIds, item.id)}
+                      disabled={!item.can_cancel}
+                      aria-label={`Select ${item.name} for bulk cancel`}
+                      data-testid={`job-card-select-${item.id}`}
+                      onChange={(checked) => onToggleSelection(item, checked)}
+                    />
+                  )}
+                  <div className="min-w-0 flex-1">
                     <JobRowLink item={item} className="break-all text-sm" />
                     <p className="mt-1 text-xs text-muted-foreground">
                       {item.environment_name || 'Environment unavailable'}
@@ -308,7 +373,20 @@ export function JobsCards({ items }: { items: JobSummary[] }) {
                     </dd>
                   </div>
                 </dl>
-                <div className="mt-3 flex justify-end">
+                <div className="mt-3 flex flex-wrap justify-end gap-2">
+                  {onClone && canClone && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      data-testid={`job-card-clone-${item.id}`}
+                      disabled={item.state === 'recovery_required'}
+                      onClick={() => onClone(item)}
+                    >
+                      Submit again
+                      <span className="sr-only"> {item.name}</span>
+                    </Button>
+                  )}
                   <Link
                     to="/jobs/$jobId"
                     params={{ jobId: item.id }}

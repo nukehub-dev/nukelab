@@ -19,6 +19,7 @@ import { PERMISSIONS, useAuthStore } from '../stores/auth-store'
 import type {
   CreateJobRequest,
   EligibleJobRevisionList,
+  JobBulkCancelResponse,
   JobCapabilities,
   JobDetail,
   JobListFilter,
@@ -187,6 +188,26 @@ export function useCreateJob() {
       if (!context?.ownerId || useAuthStore.getState().user?.id !== context.ownerId) return
       client.setQueryData(jobKeys.detail(context.ownerId, job.id), job)
       void client.invalidateQueries({ queryKey: jobKeys.lists(context.ownerId) })
+    },
+  })
+}
+
+export function useBulkCancelJobs() {
+  const ownerId = useAuthStore((state) => state.user?.id)
+  const client = useQueryClient()
+  return useMutation<JobBulkCancelResponse, Error, string[], { ownerId?: string }>({
+    mutationFn: (jobIds) => {
+      if (useAuthStore.getState().user?.id !== ownerId) {
+        return Promise.reject(new Error('Account changed. Refresh the page.'))
+      }
+      const unique = [...new Set(jobIds)].slice(0, 50)
+      return api.post<JobBulkCancelResponse>('/jobs/bulk-cancel', { job_ids: unique })
+    },
+    onMutate: () => ({ ownerId: useAuthStore.getState().user?.id }),
+    onSettled: (_data, _error, _ids, context) => {
+      if (!context?.ownerId || useAuthStore.getState().user?.id !== context.ownerId) return
+      void client.invalidateQueries({ queryKey: jobKeys.lists(context.ownerId) })
+      void client.invalidateQueries({ queryKey: jobKeys.owner(context.ownerId) })
     },
   })
 }
