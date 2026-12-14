@@ -385,6 +385,10 @@ class BatchJobDetail(BaseModel):
     declared_outputs: list[str] = Field(default_factory=list)
     output_evidence: list[JobOutputEvidence] = Field(default_factory=list)
     secret: JobSecretSummary | None = None
+    # Exclusive GPU reservation journaled at admission (0/empty until then,
+    # and in shared/legacy pool mode the count is set but devices are empty).
+    reserved_gpu: int = 0
+    reserved_gpu_devices: list[str] = Field(default_factory=list)
     # Retry lineage and the full attempt chain for this job's root.
     parent_id: UUID | None = None
     root_id: UUID | None = None

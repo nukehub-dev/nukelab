@@ -209,7 +209,7 @@ function PlansPage() {
       visible_to_roles: plan.visible_to_roles || ['user'],
       allow_servers: plan.allow_servers ?? true,
       is_starter: plan.is_starter ?? false,
-      allow_batch_jobs: (plan.allow_batch_jobs ?? true) && plan.gpu_limit === 0,
+      allow_batch_jobs: plan.allow_batch_jobs ?? true,
       priority: plan.priority,
     })
     setDialogOpen(true)
@@ -815,14 +815,9 @@ function PlansPage() {
                     type="number"
                     min={0}
                     value={formData.gpu_limit}
-                    onChange={(e) => {
-                      const gpu = parseInt(e.target.value) || 0
-                      setFormData({
-                        ...formData,
-                        gpu_limit: gpu,
-                        allow_batch_jobs: gpu > 0 ? false : formData.allow_batch_jobs,
-                      })
-                    }}
+                    onChange={(e) =>
+                      setFormData({ ...formData, gpu_limit: parseInt(e.target.value) || 0 })
+                    }
                   />
                 </div>
                 <div className="space-y-2">
@@ -889,16 +884,9 @@ function PlansPage() {
                     />
                     <span className="text-sm">Servers</span>
                   </label>
-                  <label
-                    className={
-                      formData.gpu_limit > 0
-                        ? 'flex items-center gap-3 cursor-not-allowed opacity-60'
-                        : 'flex items-center gap-3 cursor-pointer group'
-                    }
-                  >
+                  <label className="flex items-center gap-3 cursor-pointer group">
                     <Checkbox
                       checked={formData.allow_batch_jobs}
-                      disabled={formData.gpu_limit > 0}
                       onChange={(checked) =>
                         setFormData({ ...formData, allow_batch_jobs: checked })
                       }
@@ -914,9 +902,10 @@ function PlansPage() {
                   </label>
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  Enable Batch jobs to offer this plan in the job form. Batch jobs require a
-                  CPU-only plan; job-only plans are hidden from server deployment. Queued jobs using
-                  this plan fail admission if Batch jobs is disabled. The same hourly cost is used
+                  Enable Batch jobs to offer this plan in the job form, including GPU plans
+                  (devices are reserved exclusively at admission). Job-only plans are hidden from
+                  server deployment. Queued jobs using this plan fail admission if Batch jobs is
+                  disabled. The same hourly cost is used
                   for both. Mark one server plan as the starter so first-run guidance preselects it
                   for new users.
                 </p>

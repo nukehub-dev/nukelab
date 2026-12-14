@@ -113,6 +113,8 @@ const JOB_STATE_DESCRIPTIONS: Record<JobState, string> = {
 
 const JOB_REASON_COPY: Record<string, string> = {
   waiting_capacity: 'Waiting for available CPU and memory capacity.',
+  gpu_wait: 'Waiting for an available GPU device.',
+  gpu_unavailable: 'GPU support is disabled on this deployment.',
   volume_busy: 'Waiting for the selected work volume to finish another operation.',
   revision_unavailable: 'The selected environment revision is no longer available.',
   plan_changed: 'The selected resource plan changed before the job could start.',

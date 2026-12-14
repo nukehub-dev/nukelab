@@ -178,6 +178,8 @@ class ContainerDriver(ABC):
         env: dict[str, str],
         workdir: str = "/work",
         timeout_seconds: int | None = None,
+        gpu_limit: int = 0,
+        gpu_devices: list[str] | None = None,
     ) -> str:
         """Create an unstarted hardened headless job container and return its id.
 
@@ -185,7 +187,11 @@ class ContainerDriver(ABC):
         it runs a literal argument vector with no network, ports, health probe
         or restart policy, and it requires a read-only rootfs with mandatory
         resource bounds. Drivers that cannot provide every control must fail
-        closed instead of degrading the profile.
+        closed instead of degrading the profile. ``gpu_limit``/``gpu_devices``
+        mirror the interactive exclusive-pool contract (CDI names on Podman,
+        plain indices/UUIDs or a count on Docker); the ``limits`` mapping may
+        carry the same ``gpu_limit``/``gpu_devices`` keys, and conflicting
+        values fail closed.
         """
         raise ContainerDriverError("Batch job containers are unsupported")
 

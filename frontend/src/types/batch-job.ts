@@ -201,6 +201,8 @@ export interface JobDetail {
   declared_outputs: string[]
   output_evidence: JobOutputEvidence[]
   secret: JobSecretSummary | null
+  reserved_gpu?: number
+  reserved_gpu_devices?: string[]
   parent_id: string | null
   root_id: string | null
   attempt_number: number

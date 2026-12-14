@@ -387,6 +387,13 @@ function PlanSection({ job }: { job: JobDetail }) {
         <DetailField label="Maximum runtime">
           {formatDuration(job.limits.max_runtime_seconds)}
         </DetailField>
+        {(job.reserved_gpu ?? 0) > 0 && (
+          <DetailField label="Reserved GPU">
+            {(job.reserved_gpu_devices ?? []).length > 0
+              ? `${job.reserved_gpu} × ${(job.reserved_gpu_devices ?? []).join(', ')}`
+              : `${job.reserved_gpu} GPU`}
+          </DetailField>
+        )}
         <DetailField label="Plan ID" mono>
           <CopyableValue value={job.plan.id} label="Copy plan ID" />
         </DetailField>

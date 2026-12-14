@@ -231,6 +231,7 @@ class QuotaService:
                 select(
                     BatchJob.reserved_cpu,
                     BatchJob.reserved_memory_mib,
+                    BatchJob.reserved_gpu,
                 ).where(
                     BatchJob.user_id == uuid.UUID(user_id),
                     BatchJob.reservation_active.is_(True),
@@ -240,6 +241,11 @@ class QuotaService:
         ).all()
         total_cpu += sum(float(job.reserved_cpu or 0) for job in jobs)
         total_memory_mb += sum(int(job.reserved_memory_mib or 0) for job in jobs)
+        # Reserved job GPUs consume the same per-user GPU quota as servers;
+        # check_spawn_allowed's user-quota GPU check below then covers jobs
+        # exactly like launches (physical pool scarcity stays admission's
+        # explicit allocator check, so it can wait as gpu_wait).
+        total_gpu += sum(int(job.reserved_gpu or 0) for job in jobs)
         total_servers += len(jobs)
 
         quota.usage_cpu = total_cpu

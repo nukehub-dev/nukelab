@@ -34,9 +34,10 @@ describe('plan availability', () => {
     expect(isBatchJobPlan(legacy)).toBe(true)
   })
 
-  it('requires an explicit job flag and a CPU-only plan', () => {
+  it('requires only the explicit job flag (GPU plans are job-eligible)', () => {
     expect(isBatchJobPlan(plan({ allow_batch_jobs: false }))).toBe(false)
-    expect(isBatchJobPlan(plan({ allow_batch_jobs: true, gpu_limit: 1 }))).toBe(false)
+    expect(isBatchJobPlan(plan({ allow_batch_jobs: true, gpu_limit: 1 }))).toBe(true)
+    expect(isBatchJobPlan(plan({ allow_batch_jobs: false, gpu_limit: 1 }))).toBe(false)
     expect(isServerPlan(plan({ allow_servers: false }))).toBe(false)
   })
 
@@ -55,6 +56,6 @@ describe('plan availability', () => {
     )
     expect(
       planAvailability(plan({ allow_servers: true, allow_batch_jobs: true, gpu_limit: 1 })).label
-    ).toBe('Servers only')
+    ).toBe('Servers + jobs')
   })
 })

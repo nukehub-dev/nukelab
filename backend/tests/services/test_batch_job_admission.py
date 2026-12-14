@@ -21,6 +21,7 @@ from app.core.time_utils import utc_now
 from app.models.batch_job import BatchJob, BatchJobLog
 from app.models.environment_revision import EnvironmentRevision
 from app.models.environment_template import EnvironmentTemplate
+from app.models.gpu_allocation import GpuAllocation
 from app.models.resource_quota import ResourceQuota
 from app.models.server_plan import ServerPlan
 from app.models.user import User
@@ -123,6 +124,8 @@ async def _make_resources(
     *,
     registry_verified=False,
     toolchain=False,
+    gpu_limit=0,
+    max_gpu_total=0,
 ):
     marker = uuid.uuid4().hex[:12]
     plan = ServerPlan(
@@ -131,7 +134,7 @@ async def _make_resources(
         cpu_limit=1.0,
         memory_limit="1g",
         disk_limit="2g",
-        gpu_limit=0,
+        gpu_limit=gpu_limit,
         cost_per_hour=0,
         max_servers_per_user=10,
         allow_batch_jobs=True,
@@ -170,7 +173,7 @@ async def _make_resources(
         max_cpu_total=8,
         max_memory_total="16g",
         max_disk_total="100g",
-        max_gpu_total=0,
+        max_gpu_total=max_gpu_total,
         max_servers_total=10,
     )
     db.add_all([revision, volume, quota])
@@ -191,9 +194,16 @@ async def _make_job(
     registry_verified=False,
     toolchain=False,
     name="Admission job",
+    gpu_limit=0,
+    max_gpu_total=0,
 ):
     resources = await _make_resources(
-        db, user, registry_verified=registry_verified, toolchain=toolchain
+        db,
+        user,
+        registry_verified=registry_verified,
+        toolchain=toolchain,
+        gpu_limit=gpu_limit,
+        max_gpu_total=max_gpu_total,
     )
     request = BatchJobSubmitRequest(
         name=name,
@@ -1308,7 +1318,9 @@ async def _mutate_committed(db, model, row_id, **values):
         ("template_inactive", "failed", "revision_unavailable"),
         ("plan_inactive", "failed", "plan_unavailable"),
         ("plan_not_batch", "failed", "plan_unavailable"),
-        ("plan_gpu", "failed", "plan_unavailable"),
+        # A GPU plan submitted after the fact is a changed plan, not an
+        # unavailable one: GPU plans admitted from submission are eligible.
+        ("plan_gpu", "failed", "plan_changed"),
         ("volume_shared", "failed", "volume_unavailable"),
         ("volume_archived", "failed", "volume_unavailable"),
         ("volume_restoring", "queued", "volume_busy"),
@@ -1352,6 +1364,186 @@ async def test_policy_rechecks_fail_or_wait_under_the_lock(
         )
         == 0
     )
+
+
+@pytest_asyncio.fixture
+async def gpu_job_fixture(db_session, test_user, monkeypatch):
+    monkeypatch.setattr(settings, "gpu_enabled", True)
+    monkeypatch.setattr(settings, "gpu_devices", "nvidia.com/gpu=0,nvidia.com/gpu=1")
+    return await _make_job(db_session, test_user, gpu_limit=1, max_gpu_total=4)
+
+
+@pytest.mark.asyncio
+async def test_gpu_job_admission_allocates_exclusive_device(db_session, gpu_job_fixture):
+    # Submission accepted the GPU plan (allow_batch_jobs is the sole opt-in).
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    admission = await service.admit(gpu_job_fixture.job_id, executor_id=uuid.uuid4())
+
+    assert admission is not None
+    assert admission.gpu_count == 1
+    assert admission.gpu_devices == ("nvidia.com/gpu=0",)
+    job = await db_session.get(BatchJob, gpu_job_fixture.job_id, populate_existing=True)
+    assert job.state == "starting"
+    assert job.reserved_gpu == 1
+    assert job.reserved_gpu_devices == ["nvidia.com/gpu=0"]
+    allocation = await db_session.scalar(select(GpuAllocation))
+    assert allocation.server_id is None
+    assert str(allocation.job_id) == str(gpu_job_fixture.job_id)
+    assert allocation.device == "nvidia.com/gpu=0"
+
+    # The runtime journal carries the reservation into the bounded limits.
+    from app.services.batch_job_runtime import BatchJobRuntimeService, _bounded_limits
+
+    runtime = BatchJobRuntimeService(db_session, admission_driver())
+    snapshot = await runtime.load(gpu_job_fixture.job_id)
+    assert snapshot.reserved_gpu == 1
+    assert snapshot.reserved_gpu_devices == ("nvidia.com/gpu=0",)
+    limits = _bounded_limits(snapshot)
+    assert limits["gpu_limit"] == 1
+    assert limits["gpu_devices"] == ["nvidia.com/gpu=0"]
+
+
+@pytest.mark.asyncio
+async def test_gpu_job_waits_when_pool_exhausted(db_session, test_user, gpu_job_fixture):
+    from app.services.gpu_allocator import GpuAllocatorService
+
+    allocator = GpuAllocatorService(db_session)
+    assert await allocator.allocate(str(uuid.uuid4()), 2) == [
+        "nvidia.com/gpu=0",
+        "nvidia.com/gpu=1",
+    ]
+
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    assert await service.admit(gpu_job_fixture.job_id, executor_id=uuid.uuid4()) is None
+
+    job = await db_session.get(BatchJob, gpu_job_fixture.job_id, populate_existing=True)
+    assert job.state == "queued"
+    assert job.reason_code == "gpu_wait"
+    assert not job.reserved_gpu
+    assert not job.reservation_active
+    assert (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(GpuAllocation)
+            .where(GpuAllocation.job_id == gpu_job_fixture.job_id)
+        )
+        == 0
+    )
+    assert (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(VolumeOperation)
+            .where(VolumeOperation.operation_id == gpu_job_fixture.job_id)
+        )
+        == 0
+    )
+
+
+@pytest.mark.asyncio
+async def test_gpu_job_fails_when_gpu_disabled(db_session, test_user, monkeypatch):
+    monkeypatch.setattr(settings, "gpu_enabled", False)
+    monkeypatch.setattr(settings, "gpu_devices", "nvidia.com/gpu=0,nvidia.com/gpu=1")
+    fixture = await _make_job(db_session, test_user, gpu_limit=1, max_gpu_total=4)
+
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    assert await service.admit(fixture.job_id, executor_id=uuid.uuid4()) is None
+
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.state == "failed"
+    assert job.reason_code == "gpu_unavailable"
+    assert job.reservation_active is False
+    assert await db_session.scalar(select(func.count()).select_from(GpuAllocation)) == 0
+
+
+@pytest.mark.asyncio
+async def test_gpu_job_admits_in_shared_mode_without_a_pool(db_session, test_user, monkeypatch):
+    monkeypatch.setattr(settings, "gpu_enabled", True)
+    monkeypatch.setattr(settings, "gpu_devices", "")
+    fixture = await _make_job(db_session, test_user, gpu_limit=1, max_gpu_total=4)
+
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    admission = await service.admit(fixture.job_id, executor_id=uuid.uuid4())
+
+    assert admission is not None
+    assert admission.gpu_count == 1
+    assert admission.gpu_devices == ()
+    job = await db_session.get(BatchJob, fixture.job_id, populate_existing=True)
+    assert job.reserved_gpu == 1
+    assert job.reserved_gpu_devices == []
+
+
+@pytest.mark.asyncio
+async def test_gpu_devices_release_only_after_terminal_proof(db_session, gpu_job_fixture):
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    admission = await service.admit(gpu_job_fixture.job_id, executor_id=uuid.uuid4())
+    assert admission is not None
+
+    with pytest.raises(JobAdmissionError) as exc_info:
+        await service.release_terminal(
+            gpu_job_fixture.job_id,
+            fencing_token=admission.fencing_token,
+            state="failed",
+            outcome_code="failed",
+            executor_terminated=False,
+        )
+    assert exc_info.value.code == "executor_unconfirmed"
+    # Unconfirmed executor: the device reservation is retained.
+    assert (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(GpuAllocation)
+            .where(GpuAllocation.job_id == gpu_job_fixture.job_id)
+        )
+        == 1
+    )
+
+    job = await service.release_terminal(
+        gpu_job_fixture.job_id,
+        fencing_token=admission.fencing_token,
+        state="failed",
+        outcome_code="failed",
+        reason_code="runtime_unverifiable",
+        executor_terminated=True,
+    )
+    assert job is not None and job.state == "failed"
+    assert (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(GpuAllocation)
+            .where(GpuAllocation.job_id == gpu_job_fixture.job_id)
+        )
+        == 0
+    )
+
+
+@pytest.mark.asyncio
+async def test_gpu_recovery_required_retains_devices(db_session, gpu_job_fixture):
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    admission = await service.admit(gpu_job_fixture.job_id, executor_id=uuid.uuid4())
+    assert admission is not None
+
+    assert await service.mark_recovery_required(
+        gpu_job_fixture.job_id, fencing_token=admission.fencing_token
+    )
+    job = await db_session.get(BatchJob, gpu_job_fixture.job_id, populate_existing=True)
+    assert job.state == "recovery_required"
+    assert (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(GpuAllocation)
+            .where(GpuAllocation.job_id == gpu_job_fixture.job_id)
+        )
+        == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_gpu_job_reservation_counts_toward_user_quota(db_session, test_user, gpu_job_fixture):
+    service = BatchJobAdmissionService(db_session, admission_driver())
+    assert await service.admit(gpu_job_fixture.job_id, executor_id=uuid.uuid4()) is not None
+
+    quota = await QuotaService(db_session).recalculate_usage(str(test_user.id))
+    assert quota.usage_gpu == 1
 
 
 async def _cancel_committed(job_id):

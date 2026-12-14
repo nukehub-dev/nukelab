@@ -517,15 +517,18 @@ async def test_nonzero_cost_plan_requires_paid_flag_and_creates_a_hold(
 
 
 @pytest.mark.asyncio
-async def test_submit_rejects_non_cpu_plan(db_session, test_user, enabled_jobs):
+async def test_submit_accepts_gpu_plan(db_session, test_user, enabled_jobs):
+    # allow_batch_jobs is the sole opt-in; GPU devices reserve at admission.
     _, revision, plan, volume = await make_resources(db_session, test_user, gpu_limit=1)
-    with pytest.raises(JobError) as exc:
-        await BatchJobService(db_session).submit(
-            test_user,
-            "gpu-plan",
-            submit_request(revision, plan, volume),
-        )
-    assert exc.value.code == "plan_unavailable"
+    detail = await BatchJobService(db_session).submit(
+        test_user,
+        "gpu-plan",
+        submit_request(revision, plan, volume),
+    )
+    assert detail.state == "queued"
+    assert detail.plan.gpu_count == 1
+    assert detail.reserved_gpu == 0
+    assert detail.reserved_gpu_devices == []
 
 
 @pytest.mark.asyncio
@@ -893,7 +896,8 @@ def test_model_registration_and_migration_head():
     config = Config(str(root / "alembic.ini"))
     config.set_main_option("script_location", str(root / "alembic"))
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == ["23fd1dfbcab5"]
+    assert script.get_heads() == ["0a10151b165f"]
+    assert script.get_revision("0a10151b165f").down_revision == "23fd1dfbcab5"
     assert script.get_revision("23fd1dfbcab5").down_revision == "9f4c2a7b8e31"
     assert script.get_revision("9f4c2a7b8e31").down_revision == "d4e8f1a2b603"
     assert script.get_revision("d4e8f1a2b603").down_revision == "e7b4c9a2d301"
