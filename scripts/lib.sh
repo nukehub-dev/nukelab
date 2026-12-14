@@ -1288,6 +1288,131 @@ _pg_dump_backup() {
     return 0
 }
 
+# Run a command with a timeout when `timeout`(1) is available, otherwise run
+# it directly. Usage: _nukelab_timeout <seconds> <command> [args...]
+_nukelab_timeout() {
+    local seconds="$1"
+    shift
+    if command -v timeout > /dev/null 2>&1; then
+        timeout "$seconds" "$@"
+    else
+        "$@"
+    fi
+}
+
+# Read the persisted maintenance_mode value via the postgres container.
+# Prints the raw value (may be empty when the table/row is missing) and
+# returns non-zero when the query itself fails.
+_maintenance_db_value() {
+    local value=""
+    local _rc=0
+    # shellcheck disable=SC2086
+    value=$(_nukelab_timeout 30 $COMPOSE "${COMPOSE_ARGS[@]}" exec -T postgres \
+        psql -U "${DATABASE_USER:-nukelab}" -d "${DATABASE_NAME:-nukelab}" \
+        -t -A -v ON_ERROR_STOP=1 \
+        -c "SELECT value FROM system_settings WHERE key = 'maintenance_mode' LIMIT 1" \
+        2> /dev/null < /dev/null | tr -d '[:space:]') || _rc=$?
+    printf '%s\n' "$value"
+    return "$_rc"
+}
+
+# Persist maintenance_mode through the private SettingService path.
+# Usage: _nukelab_maintenance_set <true|false> [message]
+# The boolean and message travel as container env vars (never interpolated
+# into the Python source) and the persisted value is verified in the DB.
+_nukelab_maintenance_set() {
+    local enabled="$1"
+    local message="${2:-}"
+    case "$enabled" in
+        true | false) ;;
+        *) return 1 ;;
+    esac
+
+    local snippet='import asyncio, os
+
+from app.db.session import AsyncSessionLocal
+from app.services.setting_service import SettingService
+
+
+async def main() -> None:
+    async with AsyncSessionLocal() as db:
+        await SettingService(db).save_maintenance(
+            os.environ["NUKELAB_MAINTENANCE_ENABLED"] == "true",
+            os.environ.get("NUKELAB_MAINTENANCE_MESSAGE") or None,
+        )
+
+
+asyncio.run(main())'
+
+    # shellcheck disable=SC2086
+    if ! _nukelab_timeout 120 $COMPOSE "${COMPOSE_ARGS[@]}" exec -T \
+        -e "NUKELAB_MAINTENANCE_ENABLED=$enabled" \
+        -e "NUKELAB_MAINTENANCE_MESSAGE=$message" \
+        backend python -c "$snippet" < /dev/null > /dev/null 2>&1; then
+        return 1
+    fi
+
+    local observed=""
+    observed=$(_maintenance_db_value) || return 1
+    [ "$observed" = "$enabled" ]
+}
+
+# Persist maintenance before a cutover so every later cold start of the
+# backend (old or candidate) comes up in maintenance. Only the persisted
+# value matters here: callers stop the current backend right after.
+# Usage: _nukelab_maintenance_persist [message]
+_nukelab_maintenance_persist() {
+    local message="${1:-Deployment maintenance}"
+    _nukelab_maintenance_set true "$message"
+}
+
+# Bounded recreate of only the backend service from its local image.
+# Usage: _nukelab_backend_recreate_bounded [timeout_seconds]
+_nukelab_backend_recreate_bounded() {
+    local seconds="${1:-180}"
+    # shellcheck disable=SC2086
+    _nukelab_timeout "$seconds" $COMPOSE "${COMPOSE_ARGS[@]}" up -d \
+        --no-deps --no-build --pull never --force-recreate backend < /dev/null
+}
+
+# Poll the backend container's internal health endpoint until it reports
+# HTTP 200 {"status":"healthy"} or the bounded deadline passes. Used after
+# clearing maintenance, when each uvicorn worker must reload settings.
+# Usage: _nukelab_wait_backend_healthy [timeout_seconds]
+_nukelab_wait_backend_healthy() {
+    local seconds="${1:-180}"
+    local deadline=$(($(date +%s) + seconds))
+    local probe='import json, sys, urllib.request
+
+try:
+    with urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=3) as resp:
+        sys.exit(0 if resp.status == 200 and json.load(resp).get("status") == "healthy" else 1)
+except Exception:
+    sys.exit(1)'
+    while :; do
+        # shellcheck disable=SC2086
+        if _nukelab_timeout 15 $COMPOSE "${COMPOSE_ARGS[@]}" exec -T backend \
+            python -c "$probe" < /dev/null > /dev/null 2>&1; then
+            return 0
+        fi
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            return 1
+        fi
+        sleep 2
+    done
+}
+
+# Clear maintenance through the private SettingService path, then force a
+# bounded backend recreate so every uvicorn worker reloads the persisted
+# setting, and require a healthy internal response. This is the canonical
+# clear sequence: never clear only through the admin UI/API, where other
+# workers keep serving the stale in-memory value.
+_nukelab_maintenance_clear() {
+    _nukelab_maintenance_set false "" || return 1
+    _nukelab_backend_recreate_bounded || return 1
+    _nukelab_wait_backend_healthy 180
+}
+
 wait_for_backend() {
     # Always check the local Traefik-exposed backend, not APP_URL. APP_URL may
     # point to an external hostname (e.g., https://lab.nukehub.org) that isn't
