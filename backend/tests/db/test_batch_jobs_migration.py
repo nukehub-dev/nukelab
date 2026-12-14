@@ -31,6 +31,7 @@ RETRIES_REVISION = "23fd1dfbcab5"
 GPU_REVISION = "0a10151b165f"
 MULTIVOL_REVISION = "b45d8e2f7a91"
 PAUSE_REVISION = "7c9e2a4b6d81"
+SHARED_BACKUP_REVISION = "a91d4c7e2f63"
 
 REQUIRED_JOB_COLUMNS = {
     "user_id",
@@ -310,7 +311,8 @@ def test_plan_availability_migration_backfills_only_when_adding_flag(
 def test_batch_job_migration_upgrade_downgrade_and_reupgrade(migration_database):
     config, database = migration_database
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == [PAUSE_REVISION]
+    assert script.get_heads() == [SHARED_BACKUP_REVISION]
+    assert script.get_revision(SHARED_BACKUP_REVISION).down_revision == PAUSE_REVISION
     assert script.get_revision(PAUSE_REVISION).down_revision == MULTIVOL_REVISION
     assert script.get_revision(MULTIVOL_REVISION).down_revision == GPU_REVISION
     assert script.get_revision(GPU_REVISION).down_revision == RETRIES_REVISION
@@ -329,7 +331,7 @@ def test_batch_job_migration_upgrade_downgrade_and_reupgrade(migration_database)
 
     command.upgrade(config, "head")
     upgraded = asyncio.run(schema_state(database))
-    assert upgraded["revision"] == PAUSE_REVISION
+    assert upgraded["revision"] == SHARED_BACKUP_REVISION
     assert {"reserved_gpu", "reserved_gpu_devices"} <= upgraded["columns"]
     assert "server_snapshots" in upgraded["tables"]
     assert "system_webhook_endpoints" in upgraded["tables"]
@@ -456,7 +458,7 @@ def test_batch_job_migration_upgrade_downgrade_and_reupgrade(migration_database)
 
     command.upgrade(config, "head")
     reupgraded = asyncio.run(schema_state(database))
-    assert reupgraded["revision"] == PAUSE_REVISION
+    assert reupgraded["revision"] == SHARED_BACKUP_REVISION
     assert {"reserved_gpu", "reserved_gpu_devices"} <= reupgraded["columns"]
     assert "system_webhook_endpoints" in reupgraded["tables"]
     assert {"batch_jobs", "batch_job_logs", "credit_holds"} <= reupgraded["tables"]

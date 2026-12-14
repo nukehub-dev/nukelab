@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2023-2026 NukeHub Developers
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Owner-only recovery metadata: artifact locations and runtime identities stay private."""
+"""Recovery metadata: artifact locations and runtime identities stay private."""
 
 from datetime import datetime
 from typing import Annotated, Literal
@@ -51,6 +51,10 @@ class VolumeBackupResponse(BaseModel):
     id: UUID
     source_volume_id: UUID | None = None
     source_display_name: str
+    # Source context recorded at capture; NULL on legacy rows captured
+    # before shared-volume backups existed.
+    source_visibility: str | None = None
+    source_workspace_id: UUID | None = None
     status: BackupStatus
     reason_code: str | None = None
     message: str

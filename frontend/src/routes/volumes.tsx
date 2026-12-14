@@ -165,7 +165,7 @@ function VolumeCard({
                   {volume.visibility}
                 </span>
               )}
-              {onBackups && isOwner && (
+              {onBackups && (
                 <Tooltip content="Backup history">
                   <button
                     type="button"
@@ -738,7 +738,9 @@ function VolumesPage() {
                   index={index}
                   isOwner={volume.owner_id === currentUser?.id}
                   onBackups={
-                    canReadBackups && recoverySupported && volume.owner_id === recoveryOwner
+                    canReadBackups &&
+                    recoverySupported &&
+                    (volume.owner_id === recoveryOwner || (volume.workspace_count ?? 0) > 0)
                       ? () =>
                           setBackupView({
                             ownerId: recoveryOwner,

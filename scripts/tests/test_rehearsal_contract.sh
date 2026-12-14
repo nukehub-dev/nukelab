@@ -131,7 +131,7 @@ assert_contains "$WORK/rehearsal.env" "NUKELAB_IMAGE_TAG=rehearsal-${PROJECT}-pr
 assert_not_contains "$WORK/rehearsal.env" "DATABASE_HOST=db" "no production database host"
 assert_contains "$WORK/summary.env" "REHEARSAL_STATUS=prepared" "prepared status"
 assert_contains "$WORK/summary.env" "REHEARSAL_PREVIOUS_HEAD=d42cf30ea917" "previous head default"
-assert_contains "$WORK/summary.env" "REHEARSAL_EXPECTED_HEAD=7c9e2a4b6d81" "candidate head default"
+assert_contains "$WORK/summary.env" "REHEARSAL_EXPECTED_HEAD=a91d4c7e2f63" "candidate head default"
 assert_contains "$WORK/summary.env" "REHEARSAL_UPGRADE_RECORD_DIR=${WORK}/upgrade-record" "upgrade record dir evidence"
 assert_contains "$WORK/summary.env" "REHEARSAL_CTL_ISOLATION=" "capability record"
 assert_contains "$WORK/summary.env" "REHEARSAL_STRICT=true" "strict mode default"
@@ -321,7 +321,7 @@ REHEARSAL_PREVIOUS_VERSION=2.4.1
 REHEARSAL_CANDIDATE_VERSION=2.5.0
 REHEARSAL_BASELINE_REVISION=0af8d939f206
 REHEARSAL_PREVIOUS_HEAD=d42cf30ea917
-REHEARSAL_EXPECTED_HEAD=7c9e2a4b6d81
+REHEARSAL_EXPECTED_HEAD=a91d4c7e2f63
 REHEARSAL_STRICT=true
 REHEARSAL_COMMIT=bb921b2800f5c353cf883fea1abcb8cf54b575e3
 REHEARSAL_COMPOSE_EXECUTABLE=/usr/local/libexec/docker-compose-2.26.1
@@ -333,12 +333,12 @@ REHEARSAL_UPGRADE_CONTROLLER_MODE=nukelabctl-upgrade
 REHEARSAL_UPGRADE_RECORD_DIR=${SCHEMA_FORWARDED}/upgrade-record
 REHEARSAL_UPGRADE_PHASE=complete
 REHEARSAL_UPGRADE_PRE_REVISION=d42cf30ea917
-REHEARSAL_UPGRADE_POST_MIGRATE_REVISION=7c9e2a4b6d81
+REHEARSAL_UPGRADE_POST_MIGRATE_REVISION=a91d4c7e2f63
 REHEARSAL_FIXTURE_WRITE_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 REHEARSAL_FORWARD_FIXTURE_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 REHEARSAL_MODE=schema-upgrade
 REHEARSAL_INITIAL_REVISION_OBSERVED=d42cf30ea917
-REHEARSAL_FORWARD_REVISION_OBSERVED=7c9e2a4b6d81
+REHEARSAL_FORWARD_REVISION_OBSERVED=a91d4c7e2f63
 REHEARSAL_CHECKPOINT_FILE=upgrade-record/checkpoint-d42cf30ea917-test.dump
 REHEARSAL_CHECKPOINT_SHA256=${SCHEMA_CHECKPOINT_HASH}
 REHEARSAL_CHECK_PREPARE=pass
@@ -727,7 +727,7 @@ pass "fallback mode selection by head comparison"
     _summary_set REHEARSAL_FALLBACK_MODE checkpoint-restore
     CURRENT_PHASE=fallback
     REHEARSAL_PREVIOUS_HEAD=d42cf30ea917
-    REHEARSAL_EXPECTED_HEAD=7c9e2a4b6d81
+    REHEARSAL_EXPECTED_HEAD=a91d4c7e2f63
     FALLBACK_MODE=checkpoint-restore
     [ "$(_expected_live_revision)" = "d42cf30ea917" ] \
         || {
@@ -735,7 +735,7 @@ pass "fallback mode selection by head comparison"
             exit 1
         }
     CURRENT_PHASE=forward
-    [ "$(_expected_live_revision)" = "7c9e2a4b6d81" ] \
+    [ "$(_expected_live_revision)" = "a91d4c7e2f63" ] \
         || {
             echo "forward live revision mismatch" >&2
             exit 1
@@ -743,7 +743,7 @@ pass "fallback mode selection by head comparison"
     CURRENT_PHASE=fallback
     _summary_set REHEARSAL_FALLBACK_MODE image-only
     FALLBACK_MODE=image-only
-    [ "$(_expected_live_revision)" = "7c9e2a4b6d81" ] \
+    [ "$(_expected_live_revision)" = "a91d4c7e2f63" ] \
         || {
             echo "image-only fallback live revision mismatch" >&2
             exit 1
@@ -761,7 +761,7 @@ UPGRADE_CTL_SUMMARY="$TMP_ROOT/upgrade-controller.env"
     UPGRADE_RECORD_DIR="$TMP_ROOT/work/upgrade-record"
     REHEARSAL_CANDIDATE_VERSION=2.5.0
     REHEARSAL_PREVIOUS_VERSION=2.4.1
-    REHEARSAL_EXPECTED_HEAD=7c9e2a4b6d81
+    REHEARSAL_EXPECTED_HEAD=a91d4c7e2f63
     REHEARSAL_UPGRADE_TIMEOUT_SECONDS=123
     REHEARSAL_UPGRADE_SKIP_STAGE_UPDATE=false
     _ctl_enabled() { return 0; }
@@ -781,7 +781,7 @@ UPGRADE_CTL_SUMMARY="$TMP_ROOT/upgrade-controller.env"
         }
 ) || fail "shipped upgrade controller invocation failed with stubs"
 assert_contains "$UPGRADE_CTL_LOG" \
-    "upgrade --foreground --record-dir ${TMP_ROOT}/work/upgrade-record --target-version 2.5.0 --previous-version 2.4.1 --target-image-tag rehearsal-nukelab-rehearsal-contract-candidate --expected-revision 7c9e2a4b6d81" \
+    "upgrade --foreground --record-dir ${TMP_ROOT}/work/upgrade-record --target-version 2.5.0 --previous-version 2.4.1 --target-image-tag rehearsal-nukelab-rehearsal-contract-candidate --expected-revision a91d4c7e2f63" \
     "controller invocation shape"
 assert_contains "$UPGRADE_CTL_LOG" "skip=true" "controller stage-skip seam passed"
 assert_contains "$UPGRADE_CTL_LOG" "seconds=123" "controller timeout passed"
@@ -796,7 +796,7 @@ if (
     UPGRADE_RECORD_DIR="$TMP_ROOT/work/upgrade-record"
     REHEARSAL_CANDIDATE_VERSION=2.5.0
     REHEARSAL_PREVIOUS_VERSION=2.4.1
-    REHEARSAL_EXPECTED_HEAD=7c9e2a4b6d81
+    REHEARSAL_EXPECTED_HEAD=a91d4c7e2f63
     REHEARSAL_UPGRADE_TIMEOUT_SECONDS=123
     _ctl_enabled() { return 1; }
     _ctl_upgrade_supported() { return 0; }
@@ -820,7 +820,7 @@ UPGRADE_RESUME_SUMMARY="$TMP_ROOT/upgrade-resume.env"
     UPGRADE_RECORD_DIR="$TMP_ROOT/work/upgrade-record"
     REHEARSAL_CANDIDATE_VERSION=2.5.0
     REHEARSAL_PREVIOUS_VERSION=2.4.1
-    REHEARSAL_EXPECTED_HEAD=7c9e2a4b6d81
+    REHEARSAL_EXPECTED_HEAD=a91d4c7e2f63
     REHEARSAL_UPGRADE_TIMEOUT_SECONDS=456
     REHEARSAL_UPGRADE_SKIP_STAGE_UPDATE=false
     _ctl_enabled() { return 0; }
@@ -840,7 +840,7 @@ UPGRADE_RESUME_SUMMARY="$TMP_ROOT/upgrade-resume.env"
         }
 ) || fail "shipped upgrade controller resume invocation failed with stubs"
 assert_contains "$UPGRADE_RESUME_LOG" \
-    "upgrade --foreground --resume --record-dir ${TMP_ROOT}/work/upgrade-record --target-version 2.5.0 --previous-version 2.4.1 --target-image-tag rehearsal-nukelab-rehearsal-contract-candidate --expected-revision 7c9e2a4b6d81" \
+    "upgrade --foreground --resume --record-dir ${TMP_ROOT}/work/upgrade-record --target-version 2.5.0 --previous-version 2.4.1 --target-image-tag rehearsal-nukelab-rehearsal-contract-candidate --expected-revision a91d4c7e2f63" \
     "controller resume invocation shape"
 assert_contains "$UPGRADE_RESUME_LOG" "skip=true" "resume stage-skip seam passed"
 assert_contains "$UPGRADE_RESUME_LOG" "seconds=456" "resume timeout passed"
@@ -1242,7 +1242,7 @@ MIGRATION_KILL_MARKER="$TMP_ROOT/migration-killed.marker"
     mkdir -p "$EVIDENCE_DIR"
     PROJECT="nukelab-rehearsal-contract"
     UPGRADE_RECORD_DIR="$MIGRATION_RECORD"
-    REHEARSAL_EXPECTED_HEAD=7c9e2a4b6d81
+    REHEARSAL_EXPECTED_HEAD=a91d4c7e2f63
     REHEARSAL_UPGRADE_TIMEOUT_SECONDS=60
     _run_logged() {
         local log="$1"
@@ -1286,7 +1286,7 @@ if (
     mkdir -p "$EVIDENCE_DIR"
     PROJECT="nukelab-rehearsal-contract"
     UPGRADE_RECORD_DIR="$MIGRATION_RECORD"
-    REHEARSAL_EXPECTED_HEAD=7c9e2a4b6d81
+    REHEARSAL_EXPECTED_HEAD=a91d4c7e2f63
     REHEARSAL_UPGRADE_TIMEOUT_SECONDS=60
     _run_logged() {
         local log="$1"
@@ -1337,7 +1337,7 @@ SESSION_CMD_LOG="$TMP_ROOT/session-command.log"
     UPGRADE_RECORD_DIR="$TMP_ROOT/work/upgrade-record"
     REHEARSAL_CANDIDATE_VERSION=2.5.0
     REHEARSAL_PREVIOUS_VERSION=2.4.1
-    REHEARSAL_EXPECTED_HEAD=7c9e2a4b6d81
+    REHEARSAL_EXPECTED_HEAD=a91d4c7e2f63
     _session_loss_launch_command resume "$TMP_ROOT/launcher.log" "$TMP_ROOT/launcher.ids" \
         > "$SESSION_CMD_LOG"
 ) || fail "session-loss launch command builder failed"
