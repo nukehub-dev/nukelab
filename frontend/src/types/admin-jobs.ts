@@ -42,6 +42,10 @@ export interface AdminJobEntry {
   cleanup_attempts: number
   can_reconcile: boolean
   can_cancel: boolean
+  attempt_number: number
+  parent_id: string | null
+  root_id: string | null
+  group_id: string | null
 }
 
 /** Age-filtered state counts that stay stable under the active/history chip. */

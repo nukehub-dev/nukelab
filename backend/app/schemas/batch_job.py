@@ -41,6 +41,26 @@ class JobLimits(BaseModel):
     max_input_bytes: int
     log_tail_bytes: int
     log_retention_seconds: int
+    # Retry/sweep bounds are always reported so clients can explain the
+    # server-side caps instead of guessing them.
+    max_retry_attempts: int = 5
+    retry_default_backoff_seconds: int = 60
+    retry_max_backoff_seconds: int = 3600
+    retry_max_total_credits_per_root: int = 100000
+    sweep_max_children: int = 20
+
+
+class RetryPolicy(BaseModel):
+    """Frozen retry snapshot: total attempts (first included) plus backoff.
+
+    ``max_attempts=1`` (the default) means no retry. Backoff is the capped
+    exponential ``min(cap, base * 2 ** (attempt - 1))``; omitted values fall
+    back to the deployment defaults at submission normalization.
+    """
+
+    max_attempts: int = Field(default=1, ge=1, le=5)
+    backoff_base_seconds: int | None = Field(default=None, ge=0, le=86400)
+    backoff_cap_seconds: int | None = Field(default=None, ge=0, le=86400)
 
 
 class JobCapabilitiesResponse(BaseModel):
@@ -101,6 +121,8 @@ class BatchJobCloneRequest(BaseModel):
     outputs: list[str] | None = None
     # When set, the clone pins this secret instead of the source job's pin.
     secret_id: UUID | None = None
+    # Omit to inherit the source job's frozen retry policy.
+    retry_policy: RetryPolicy | None = None
 
     @field_validator("outputs", mode="before")
     @classmethod
@@ -128,6 +150,31 @@ class BatchJobSubmitRequest(BaseModel):
     # Optional owner-scoped workload secret. Only the logical id enters the
     # request fingerprint; the resolved version is pinned server-side.
     secret_id: UUID | None = None
+    # Optional retry policy frozen on the root; retries are new child jobs
+    # created after a retryable terminal result (see BATCH-JOBS.md).
+    retry_policy: RetryPolicy | None = None
+
+    @field_validator("outputs", mode="before")
+    @classmethod
+    def _validate_outputs(cls, value):
+        return validate_declared_outputs(value)
+
+
+class BatchJobSweepRequest(BaseModel):
+    """Atomic parameter sweep: one frozen choice set, many argv vectors.
+
+    Every parameter vector becomes one child job in a single transaction;
+    the deployment cap on member count is enforced by the service.
+    """
+
+    name: str | None = None
+    revision_id: UUID
+    plan_id: UUID
+    volume_id: UUID
+    parameters: list[list[str]] = Field(min_length=1, max_length=100)
+    max_runtime_seconds: int | None = None
+    outputs: list[str] = Field(default_factory=list, max_length=MAX_DECLARED_OUTPUTS)
+    retry_policy: RetryPolicy | None = None
 
     @field_validator("outputs", mode="before")
     @classmethod
@@ -275,6 +322,26 @@ class BatchJobSummary(BaseModel):
     started_at: datetime | None = None
     finished_at: datetime | None = None
     can_cancel: bool
+    attempt_number: int = 1
+    parent_id: UUID | None = None
+    root_id: UUID | None = None
+    group_id: UUID | None = None
+    next_attempt_at: datetime | None = None
+
+
+class JobAttemptSummary(BaseModel):
+    """One attempt in a retry chain, ordered by attempt_number."""
+
+    id: UUID
+    attempt_number: int
+    parent_id: UUID | None = None
+    state: JobState
+    reason_code: str | None = None
+    exit_code: int | None = None
+    outcome_code: str | None = None
+    created_at: datetime
+    finished_at: datetime | None = None
+    can_cancel: bool = False
 
 
 class BatchJobListResponse(BaseModel):
@@ -318,6 +385,50 @@ class BatchJobDetail(BaseModel):
     declared_outputs: list[str] = Field(default_factory=list)
     output_evidence: list[JobOutputEvidence] = Field(default_factory=list)
     secret: JobSecretSummary | None = None
+    # Retry lineage and the full attempt chain for this job's root.
+    parent_id: UUID | None = None
+    root_id: UUID | None = None
+    attempt_number: int = 1
+    retry_policy: RetryPolicy = Field(default_factory=RetryPolicy)
+    next_attempt_at: datetime | None = None
+    retry_spawned_child_id: UUID | None = None
+    retry_exhausted_reason: str | None = None
+    group_id: UUID | None = None
+    attempts: list[JobAttemptSummary] = Field(default_factory=list)
+
+
+class BatchJobGroupDetail(BaseModel):
+    """One sweep group; status counts are derived from member rows."""
+
+    id: UUID
+    name: str
+    status: str
+    total: int
+    active: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    cancelled: int = 0
+    timed_out: int = 0
+    expired: int = 0
+    recovery_required: int = 0
+    retry_policy: RetryPolicy = Field(default_factory=RetryPolicy)
+    created_at: datetime
+    replayed: bool = False
+    children: list[BatchJobSummary] = Field(default_factory=list)
+
+
+class BatchJobGroupListResponse(BaseModel):
+    items: list[BatchJobGroupDetail]
+
+
+class BatchJobGroupCancelResponse(BaseModel):
+    group: BatchJobGroupDetail
+    results: list[BatchJobBulkCancelItem] = Field(default_factory=list)
+    succeeded: list[str] = Field(default_factory=list)
+    failed: list[dict[str, str]] = Field(default_factory=list)
+    total: int
+    success_count: int
+    failure_count: int
 
 
 class JobLogsResponse(BaseModel):

@@ -184,6 +184,91 @@ computation stored as naive UTC, misfires older than the 300-second grace
 skipped with a missed count, and exponential failure backoff instead of
 refiring on every scheduler tick.
 
+## Retries with backoff
+
+A submission may carry a frozen `retry_policy`
+(`max_attempts` total attempts including the first, 1–5 and at most
+`BATCH_JOBS_RETRY_MAX_ATTEMPTS`, default 1 = no retry, plus
+`backoff_base_seconds`/`backoff_cap_seconds` bounded by
+`BATCH_JOBS_RETRY_MAX_BACKOFF_SECONDS`). The normalized snapshot is stored on
+the root and every attempt; the request fingerprint includes it only when
+`max_attempts > 1`, so no-retry fingerprints are unchanged. Clone inherits the
+source policy unless overridden.
+
+Terminal rows are immutable: a retry is always a new child job. Lineage lives
+on `batch_jobs` (`parent_id`, `root_id`, `attempt_number` starting at 1,
+`retry_policy`, `next_attempt_at`, `retry_spawn_pending`,
+`retry_spawned_child_id`, `retry_exhausted_reason`). Inside the finalization
+transaction (and the admission terminal paths), a retryable outcome stamps
+the spawn intent with `next_attempt_at = finished + min(cap, base ×
+2^(attempt−1))`. Retryable means exactly: a proof-backed `timed_out`, or a
+`failed` result with an observed nonzero exit code whose reason is not a
+policy failure. Cancelled, expired, `recovery_required`, unobserved exits,
+and every policy/control-plane reason (`billing_unavailable`,
+`insufficient_credits`, `plan_unavailable`, `plan_changed`,
+`revision_unavailable`, `artifact_missing`, `quota_exceeded`,
+`volume_unavailable`, `runtime_unverifiable`, …) never respawn.
+
+After the terminal commit the finalizer spawns immediately when the backoff
+is due; the `spawn_due_batch_job_retries` beat (every
+`BATCH_JOBS_RETRY_SPAWN_INTERVAL_SECONDS`, default 30s) re-drives stamped
+intents, which is also the crash recovery for a worker that died between the
+finalization commit and the spawn. The child goes through the normal submit
+path (fresh revision/plan/volume/cohort/storage validation, queue caps,
+per-attempt credit hold) with a server-derived idempotency key —
+`sha256(parent_key_hash:next_attempt:fingerprint)` — and the parent's
+fingerprint, so re-driving an intent whose child already committed replays
+that child instead of duplicating it. The intent is cleared only after the
+child exists; a spawn-time billing refusal exhausts the chain with
+`retry_exhausted_reason=billing_unavailable`, other validation refusals
+exhaust with their reason code, and queue-full/storage-unenforced/
+volume-busy defer to the next scan. A queued child is invisible to dispatch and admission until
+`next_attempt_at`, and its queue deadline is `next_attempt_at + TTL` (the
+same re-basing dormant scheduled jobs get at activation).
+
+Billing is per attempt: each attempt creates and settles its own hold like a
+normal submission. At root submission the worst case
+(per-attempt authorized credits × `max_attempts`) must fit
+`BATCH_JOBS_RETRY_MAX_TOTAL_CREDITS_PER_ROOT` (default 100000) or submission
+fails 422 `retry_cost_cap_exceeded`; the balance itself is still proven per
+attempt, so a chain can exhaust at spawn time if funds ran out meanwhile.
+
+Job detail exposes the lineage and the whole attempt chain for the root;
+list rows carry `attempt_number`/`parent_id`/`root_id`/`group_id`. Admin job
+rows expose the same ids/counter sanitized. There is no admin retry endpoint:
+reconcile stays per-attempt and proof-only.
+
+## Parameter sweeps
+
+`POST /jobs/sweep` (owner, `jobs:submit` scope, mandatory `Idempotency-Key`)
+submits an atomic group: one frozen revision/plan/volume/max-runtime/outputs
+choice set plus `parameters`, a list of full argv vectors (at most
+`BATCH_JOBS_SWEEP_MAX_CHILDREN`, default 20). The group row
+(`batch_job_groups`, owner-scoped unique idempotency key, fingerprint over
+the sorted parameter vectors) and every member job — ordinary `batch_jobs`
+rows with `group_id` set, named `<name> (<i>/<n>)`, each with its own
+per-member credit hold — commit in one transaction under the admission lock.
+Any invalid member, cap breach, or refused hold rolls back the whole sweep:
+no partial groups exist. A same-key replay returns the original group
+(`replayed=true`, HTTP 200); a changed payload returns 409. There is no
+scheduled-start option for sweeps in this iteration.
+
+Every member counts against the per-owner queued/active caps up front: if
+the queued count plus the member count would exceed
+`BATCH_JOBS_MAX_QUEUED_PER_OWNER`, the whole sweep fails 409 `queue_full`
+before any member is created. Members share one volume, so the exclusive
+`job_writer` guard runs them sequentially; later members wait queued with
+`volume_busy` instead of failing. A sweep-level `retry_policy` applies to
+each member as its own chain root (per-root worst-case credit cap applies
+per member; retry children do not join the group).
+
+`GET /jobs/groups` and `GET /jobs/groups/{id}` return groups with member
+summaries and counts/status derived from the member rows (no stored status).
+`POST /jobs/groups/{id}/cancel` (`jobs:cancel` scope) cancels queued members
+and stop-requests running ones through the per-job cancel transition, one
+transaction per member with per-item ok/failed results. Admin group cancel
+is deferred; admins cancel members individually.
+
 ## Admission
 
 Dispatch selects queued jobs through a durable rotating cursor under the shared

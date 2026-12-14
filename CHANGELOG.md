@@ -47,6 +47,16 @@ section.
   policy. Recurring job schedules submit a frozen job payload on a cron
   cadence from the scheduler beat, with per-occurrence idempotency so retries
   cannot double-fire.
+- Batch job retries and parameter sweeps: submissions can freeze a retry
+  policy (total attempts with capped exponential backoff). A proof-backed
+  failure or timeout respawns as a new child job after its backoff — terminal
+  rows are never rewritten, cancelled/expired/recovery-required/policy
+  failures never retry, each attempt bills separately under a worst-case
+  per-chain credit cap, and a periodic scan re-drives spawn intents after a
+  crash without duplicating children. Parameter sweeps submit a group of argv
+  variants atomically (all-or-nothing under the owner's queue caps) with
+  derived group status and one group-cancel action; job detail shows the
+  full attempt chain.
 - Schedule-engine fixes: server and job schedules now compute next runs in
   their named timezone (DST-aware, stored as naive UTC), skip occurrences
   missed beyond a grace window with a counted `missed_count`, back off

@@ -64,6 +64,12 @@ function JobIdentityCell({ entry }: { entry: AdminJobEntry }) {
       <div className="font-mono text-[11px] text-foreground">
         Job {shortAdminJobReference(entry.id)}
       </div>
+      {((entry.attempt_number ?? 1) > 1 || entry.group_id) && (
+        <div className="text-muted-foreground">
+          {(entry.attempt_number ?? 1) > 1 ? `Attempt ${entry.attempt_number}` : null}
+          {entry.group_id ? ' · Sweep member' : null}
+        </div>
+      )}
       <div className="text-muted-foreground">Created {adminJobCreatedLabel(entry.created_at)}</div>
       <div className="text-muted-foreground">
         Updated {adminJobTimestampLabel(entry.updated_at)}

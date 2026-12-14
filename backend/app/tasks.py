@@ -865,6 +865,40 @@ def reconcile_batch_jobs(self):
 
 
 @celery_app.task(bind=True)
+def spawn_due_batch_job_retries(self):
+    """Re-drive stamped retry intents whose backoff instant has arrived.
+
+    The finalizer spawns immediately after its terminal commit when the
+    backoff is already due; this scan is the crash recovery for intents
+    stamped by rows committed before a worker died (or whose spawn failed).
+    Child creation is idempotent by server-derived key, so re-driving an
+    already-spawned intent clears it against the existing child.
+    """
+
+    async def spawn():
+        from app.services.batch_job_retry_service import BatchJobRetryService
+
+        async with operation_resources() as resources:
+            return await BatchJobRetryService(resources.db).spawn_due_retries(
+                limit=settings.batch_jobs_retry_spawn_batch_size
+            )
+
+    try:
+        report = run_operation(spawn, timeout_seconds=120.0)
+    except Exception as exc:
+        logger.warning(
+            "Batch job retry spawn scan deferred",
+            extra={"error_class": type(exc).__name__},
+        )
+        return "Batch job retry spawn scan deferred"
+    return (
+        f"Scanned {report.scanned} retry intents: {report.spawned} spawned, "
+        f"{report.replayed} replayed, {report.exhausted} exhausted, "
+        f"{report.deferred} deferred, {report.errors} errors"
+    )
+
+
+@celery_app.task(bind=True)
 def purge_batch_job_logs(self):
     """Physically delete one bounded batch of expired log payloads."""
 

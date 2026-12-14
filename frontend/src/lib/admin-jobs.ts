@@ -407,6 +407,10 @@ export function sanitizeAdminJobEntry(entry: AdminJobEntry): AdminJobEntry {
     // an invalid reference that cannot address the action endpoint.
     can_reconcile: isAdminJobReference(entry.id) && entry.can_reconcile === true,
     can_cancel: isAdminJobReference(entry.id) && entry.can_cancel === true,
+    attempt_number: boundedInteger(entry.attempt_number, 1, 100) ?? 1,
+    parent_id: isAdminJobReference(entry.parent_id) ? entry.parent_id : null,
+    root_id: isAdminJobReference(entry.root_id) ? entry.root_id : null,
+    group_id: isAdminJobReference(entry.group_id) ? entry.group_id : null,
   }
 }
 

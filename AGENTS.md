@@ -239,6 +239,18 @@ High-level layout; see the Child NAD Index below for domain-specific details.
   authorization is refunded. `recovery_required` retains the hold until
   proof-backed reconciliation. Plans must also be marked `allow_batch_jobs`;
   job-only plans stay out of server deployment.
+- **Batch retries are separate child jobs spawned from `celery-worker`.** A
+  retryable terminal result stamps a spawn intent in the finalization
+  transaction; the worker (post-commit hook plus the
+  `spawn_due_batch_job_retries` beat, every
+  `BATCH_JOBS_RETRY_SPAWN_INTERVAL_SECONDS`) creates the next attempt through
+  the normal submit path with a server-derived idempotency key and its own
+  credit hold. Keep the `BATCH_JOBS_RETRY_*` and `BATCH_JOBS_SWEEP_*` values
+  consistent across `backend`, `celery-worker` and `celery-beat` (the spawn
+  interval must also reach Beat); a missing worker value silently changes
+  caps/backoff or leaves due retries unspawned until the scan with the right
+  config runs. Cancelled, expired, `recovery_required` and policy failures
+  never respawn.
 - **A batch reservation holds the exclusive `job_writer` volume guard.**
   File deletion, uploads, folder-download snapshots, metadata/sharing changes,
   backup/restore, server mount intent and volume deletion must respect it;

@@ -50,6 +50,7 @@ from app.services.batch_job_admission_service import (
 )
 from app.services.batch_job_evidence import ExecutionDisposition, JobExecutionEvidence
 from app.services.batch_job_notifications import BatchJobNotifier
+from app.services.batch_job_retry_service import maybe_stamp_retry_intent
 from app.services.credit_hold_service import CreditHoldError
 from app.services.worker_heartbeat import current_executor_id
 
@@ -324,6 +325,30 @@ class BatchJobFinalizer:
                 state=job_state,
                 outcome_code=job.outcome_code,
             )
+        if (
+            job_state in _TERMINAL_STATES
+            and not already_terminal
+            and getattr(job, "retry_spawn_pending", False)
+        ):
+            # Post-commit spawn is best-effort: the spawned child commits in
+            # its own submission transaction, and any failure here leaves the
+            # stamped intent for the periodic scan to re-drive idempotently.
+            try:
+                from app.services.batch_job_retry_service import BatchJobRetryService
+
+                await BatchJobRetryService(self.db).spawn_retry(job.id)
+            except Exception as exc:
+                try:
+                    await self.db.rollback()
+                except Exception:
+                    pass
+                logger.warning(
+                    "Batch job retry spawn deferred to scan",
+                    extra={
+                        "job_id": str(job_id),
+                        "error_class": type(exc).__name__,
+                    },
+                )
         cleanup = None
         if job_state in _TERMINAL_STATES:
             try:
@@ -464,6 +489,7 @@ class BatchJobFinalizer:
                     job, succeeded=job.outcome_code == "succeeded"
                 )
                 job.reservation_active = False
+                maybe_stamp_retry_intent(job, now)
                 return _ReleaseOutcome(job=job, already_terminal=True)
 
             job.state = state
@@ -491,6 +517,9 @@ class BatchJobFinalizer:
                 log_expires_at=log_expires_at,
                 now=now,
             )
+            # Stamp the respawn intent inside this same transaction: a crash
+            # after commit but before spawning is recovered by the scan.
+            maybe_stamp_retry_intent(job, now)
             return _ReleaseOutcome(job=job, applied=True)
 
     async def _proof_matches(self, job: BatchJob, proof: JobReleaseProof, *, now: datetime) -> bool:

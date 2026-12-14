@@ -42,6 +42,7 @@ from app.models.workload_secret import USE_AUTHORIZED, USE_FAILED, BatchJobSecre
 from app.schemas.environment_manifest import ImageIdentity
 from app.services.admission_service import acquire_admission_lock
 from app.services.batch_job_evidence import ExecutionDisposition, JobExecutionEvidence
+from app.services.batch_job_retry_service import maybe_stamp_retry_intent
 from app.services.credit_hold_service import (
     HELD,
     RELEASED,
@@ -298,6 +299,9 @@ class BatchJobAdmissionService:
             # Not yet due: leave the dormant row queued and unexpired.
             await self.db.rollback()
             return None
+        if self._before_next_attempt(job, utc_now()):
+            await self.db.rollback()
+            return None
         if self._queue_deadline_passed(job, utc_now()):
             await self.db.rollback()
             await self._update_queued(job_id)
@@ -442,6 +446,9 @@ class BatchJobAdmissionService:
         job.result_recorded_at = now
         job.reservation_active = False
         job.updated_at = now
+        # Policy failures classify as non-retryable, so this is a no-op for
+        # every admission failure today; stamping here keeps one funnel.
+        maybe_stamp_retry_intent(job, now)
 
     async def _expire_job(self, job: BatchJob, now) -> None:
         await self._release_hold(job)
@@ -455,6 +462,8 @@ class BatchJobAdmissionService:
         job.result_recorded_at = now
         job.reservation_active = False
         job.updated_at = now
+        # Expired queued jobs never retry.
+        maybe_stamp_retry_intent(job, now)
 
     @staticmethod
     def _is_dormant(job: BatchJob, now: datetime) -> bool:
@@ -464,6 +473,17 @@ class BatchJobAdmissionService:
             and getattr(job, "activated_at", None) is None
             and job.scheduled_for > now
         )
+
+    @staticmethod
+    def _before_next_attempt(job: BatchJob, now: datetime) -> bool:
+        """A queued retry child whose backoff instant has not arrived yet.
+
+        Such rows simply wait: admission neither expires nor fails them, and
+        their queue deadline (next_attempt_at + TTL) cannot have passed
+        while the backoff instant is still in the future.
+        """
+        next_attempt_at = getattr(job, "next_attempt_at", None)
+        return next_attempt_at is not None and next_attempt_at > now
 
     @staticmethod
     def _queue_deadline_passed(job: BatchJob, now: datetime) -> bool:
@@ -485,6 +505,8 @@ class BatchJobAdmissionService:
                 return False
             now = utc_now()
             if self._is_dormant(job, now):
+                return False
+            if self._before_next_attempt(job, now):
                 return False
             if self._queue_deadline_passed(job, now):
                 await self._expire_job(job, now)
@@ -556,6 +578,8 @@ class BatchJobAdmissionService:
 
             now = utc_now()
             if self._is_dormant(job, now):
+                return None
+            if self._before_next_attempt(job, now):
                 return None
             # Activation: the queue deadline (and, for paid jobs, the credit
             # hold below) starts at the first locked admission attempt at or
@@ -1180,6 +1204,7 @@ class BatchJobAdmissionService:
                 await self._record_output_evidence(job)
                 await self._release_volume_guard(job, succeeded=job.outcome_code == "succeeded")
                 job.reservation_active = False
+                maybe_stamp_retry_intent(job, job.updated_at)
                 return job
             if job.state not in _RESERVED_JOB_STATES:
                 raise JobAdmissionError("job_not_active")
@@ -1210,6 +1235,7 @@ class BatchJobAdmissionService:
                 log_expires_at=log_expires_at,
                 now=now,
             )
+            maybe_stamp_retry_intent(job, now)
             return job
 
 

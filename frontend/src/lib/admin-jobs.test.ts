@@ -77,6 +77,10 @@ function entry(overrides: Partial<AdminJobEntry> = {}): AdminJobEntry {
     cleanup_attempts: 0,
     can_reconcile: false,
     can_cancel: false,
+    attempt_number: 1,
+    parent_id: null,
+    root_id: jobId,
+    group_id: null,
     ...overrides,
   }
 }

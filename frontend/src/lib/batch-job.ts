@@ -3,6 +3,7 @@
 
 import type {
   CreateJobRequest,
+  CreateJobSweepRequest,
   JobBilling,
   JobBillingMode,
   JobCapabilities,
@@ -11,6 +12,7 @@ import type {
   JobLogState,
   JobOutcomeCode,
   JobState,
+  RetryPolicy,
 } from '../types/batch-job'
 
 export const JOB_STATES: readonly JobState[] = [
@@ -130,6 +132,11 @@ const JOB_REASON_COPY: Record<string, string> = {
   feature_disabled: 'Batch job submission is disabled on this deployment.',
   scheduled: 'Scheduled for a future time. It activates at the chosen start time.',
   secret_unavailable: 'The workload secret for this job is unavailable.',
+  billing_unavailable: 'Job credit authorization is unavailable. Submit a new job.',
+  retry_cost_cap_exceeded:
+    'The maximum possible cost across all retry attempts exceeds the per-job limit.',
+  invalid_retry_policy: 'The retry policy is outside the allowed bounds.',
+  max_attempts_exceeded: 'The retry chain has used all of its attempts.',
 }
 
 const JOB_FORM_FIELDS: readonly JobFormField[] = [
@@ -142,6 +149,8 @@ const JOB_FORM_FIELDS: readonly JobFormField[] = [
   'scheduled_for',
   'outputs',
   'secret_id',
+  'retry_policy',
+  'parameters',
 ]
 
 export const MAX_DECLARED_OUTPUTS = 50
@@ -179,6 +188,12 @@ const JOB_ERROR_COPY: Record<string, string> = {
   scheduled_for_in_past: 'Choose a start time in the future.',
   job_schedule_not_found: 'This recurring job schedule is unavailable or no longer exists.',
   secret_unavailable: 'That workload secret is unavailable. Choose another secret or none.',
+  invalid_retry_policy: 'The retry policy is outside the allowed bounds.',
+  retry_cost_cap_exceeded:
+    'The maximum possible cost across all retry attempts exceeds the per-job limit. Reduce the attempts or the maximum runtime.',
+  queue_full:
+    'This sweep would exceed your queued job limit. Cancel queued jobs or submit fewer parameters.',
+  job_group_not_found: 'This job group is unavailable or no longer exists.',
 }
 
 const JOB_ERROR_FIELDS: Record<string, JobFormField> = {
@@ -191,6 +206,8 @@ const JOB_ERROR_FIELDS: Record<string, JobFormField> = {
   volume_busy: 'volume_id',
   scheduled_for_in_past: 'scheduled_for',
   secret_unavailable: 'secret_id',
+  invalid_retry_policy: 'retry_policy',
+  retry_cost_cap_exceeded: 'retry_policy',
 }
 
 const JOB_LOG_LABELS: Record<JobLogState, string> = {
@@ -296,6 +313,10 @@ export function jobFieldLabel(field: JobFormField): string {
       return 'Declared outputs'
     case 'secret_id':
       return 'Workload secret'
+    case 'retry_policy':
+      return 'Retry policy'
+    case 'parameters':
+      return 'Parameter sets'
   }
 }
 
@@ -351,6 +372,7 @@ export function jobInitialValuesFromDetail(job: {
   limits: { max_runtime_seconds: number }
   declared_outputs?: readonly string[]
   secret?: { id: string } | null
+  retry_policy?: RetryPolicy | null
 }): CreateJobRequest {
   return {
     name: job.name,
@@ -361,6 +383,7 @@ export function jobInitialValuesFromDetail(job: {
     max_runtime_seconds: job.limits.max_runtime_seconds,
     outputs: [...(job.declared_outputs ?? [])],
     ...(job.secret ? { secret_id: job.secret.id } : {}),
+    retry_policy: job.retry_policy ? { ...job.retry_policy } : undefined,
   }
 }
 
@@ -478,7 +501,120 @@ export function jobRequestSignature(request: CreateJobRequest): string {
     scheduled_for: request.scheduled_for ?? null,
     outputs: request.outputs ?? [],
     secret_id: request.secret_id ?? null,
+    retry_policy: request.retry_policy ?? null,
   })
+}
+
+export function sweepRequestSignature(request: CreateJobSweepRequest): string {
+  return JSON.stringify({
+    sweep: true,
+    name: request.name ?? null,
+    revision_id: request.revision_id,
+    plan_id: request.plan_id,
+    volume_id: request.volume_id,
+    parameters: request.parameters,
+    max_runtime_seconds: request.max_runtime_seconds ?? null,
+    outputs: request.outputs ?? [],
+    retry_policy: request.retry_policy ?? null,
+  })
+}
+
+/**
+ * Validate retry inputs against the server-reported caps. Returns an error
+ * message or null; the backend re-enforces every bound authoritatively.
+ */
+export function validateRetryPolicy(
+  policy: RetryPolicy,
+  limits: Pick<JobCapabilities['limits'], 'max_retry_attempts' | 'retry_max_backoff_seconds'>
+): string | null {
+  if (
+    !Number.isInteger(policy.max_attempts) ||
+    policy.max_attempts < 1 ||
+    policy.max_attempts > limits.max_retry_attempts
+  ) {
+    return `Use between 1 and ${limits.max_retry_attempts} total attempts.`
+  }
+  for (const value of [policy.backoff_base_seconds, policy.backoff_cap_seconds]) {
+    if (value === null || value === undefined) continue
+    if (!Number.isInteger(value) || value < 0 || value > limits.retry_max_backoff_seconds) {
+      return `Backoff delays must be between 0 and ${limits.retry_max_backoff_seconds} seconds.`
+    }
+  }
+  const base = policy.backoff_base_seconds ?? null
+  const cap = policy.backoff_cap_seconds ?? null
+  if (base !== null && cap !== null && cap < base) {
+    return 'The backoff cap must be at least the initial delay.'
+  }
+  return null
+}
+
+/** Worst-case hold across a whole retry chain for one member job. */
+export function jobChainMaximumCost(
+  costPerHour: number,
+  runtimeSeconds: number,
+  billingMode: JobBillingMode,
+  maxAttempts: number
+): number {
+  return jobMaximumCost(costPerHour, runtimeSeconds, billingMode) * Math.max(1, maxAttempts)
+}
+
+/**
+ * Parse sweep parameter sets: one JSON array of strings per line, e.g.
+ * ``["python", "/work/run.py", "--lr", "0.1"]``. No shell parsing occurs.
+ */
+export function parseSweepParameters(text: string): {
+  parameters: string[][]
+  error: string | null
+} {
+  const parameters: string[][] = []
+  const lines = text.split(/\r\n|\n|\r/)
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index].trim()
+    if (!line) continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      return {
+        parameters: [],
+        error: `Line ${index + 1} is not a JSON array of arguments.`,
+      }
+    }
+    if (
+      !Array.isArray(parsed) ||
+      parsed.length === 0 ||
+      parsed.some((value) => typeof value !== 'string')
+    ) {
+      return {
+        parameters: [],
+        error: `Line ${index + 1} must be a non-empty JSON array of strings.`,
+      }
+    }
+    parameters.push(parsed as string[])
+  }
+  if (parameters.length === 0) {
+    return { parameters: [], error: 'Enter at least one parameter set, one per line.' }
+  }
+  return { parameters, error: null }
+}
+
+/** Mirror of the server sweep bounds for client-side feedback. */
+export function validateSweepParameters(
+  parameters: readonly (readonly string[])[],
+  limits: Pick<
+    JobCapabilities['limits'],
+    'max_argv_items' | 'max_input_bytes' | 'sweep_max_children'
+  >
+): string | null {
+  if (parameters.length === 0) return 'Enter at least one parameter set, one per line.'
+  if (parameters.length > limits.sweep_max_children) {
+    return `Submit at most ${limits.sweep_max_children} parameter sets in one sweep.`
+  }
+  for (let index = 0; index < parameters.length; index += 1) {
+    const error = validateJobArgv(parameters[index], limits)
+    if (error) return `Parameter set ${index + 1}: ${error}`
+  }
+  return null
 }
 
 /** Format a Date as a local ``datetime-local`` input value (minute precision). */
@@ -592,6 +728,11 @@ export function disabledJobCapabilities(reasonCode = 'feature_disabled'): JobCap
       max_input_bytes: 16384,
       log_tail_bytes: 262144,
       log_retention_seconds: 604800,
+      max_retry_attempts: 5,
+      retry_default_backoff_seconds: 60,
+      retry_max_backoff_seconds: 3600,
+      retry_max_total_credits_per_root: 100000,
+      sweep_max_children: 20,
     },
   }
 }

@@ -19,10 +19,14 @@ import { PERMISSIONS, useAuthStore } from '../stores/auth-store'
 import type {
   CreateJobRequest,
   CreateJobScheduleRequest,
+  CreateJobSweepRequest,
   EligibleJobRevisionList,
   JobBulkCancelResponse,
   JobCapabilities,
   JobDetail,
+  JobGroup,
+  JobGroupCancelResponse,
+  JobGroupList,
   JobListFilter,
   JobLogs,
   JobPage,
@@ -43,6 +47,9 @@ export const jobKeys = {
     ['batch-jobs', ownerId, 'detail', id] as const,
   logs: (ownerId: string | undefined, id: string | undefined) =>
     ['batch-jobs', ownerId, 'logs', id] as const,
+  groups: (ownerId: string | undefined) => ['batch-jobs', ownerId, 'groups'] as const,
+  group: (ownerId: string | undefined, id: string | undefined) =>
+    ['batch-jobs', ownerId, 'group', id] as const,
   schedules: (ownerId: string | undefined) => ['batch-jobs', ownerId, 'schedules'] as const,
   scheduleRuns: (ownerId: string | undefined, id: string | undefined) =>
     ['batch-jobs', ownerId, 'schedule-runs', id] as const,
@@ -195,6 +202,83 @@ export function useCreateJob() {
       if (!context?.ownerId || useAuthStore.getState().user?.id !== context.ownerId) return
       client.setQueryData(jobKeys.detail(context.ownerId, job.id), job)
       void client.invalidateQueries({ queryKey: jobKeys.lists(context.ownerId) })
+    },
+  })
+}
+
+export function useJobGroups(enabled: boolean) {
+  const ownerId = useAuthStore((state) => state.user?.id)
+  const canRead = useCanReadJobs()
+  return useQuery<JobGroupList>({
+    queryKey: jobKeys.groups(ownerId),
+    queryFn: () => api.get<JobGroupList>('/jobs/groups'),
+    enabled: !!ownerId && canRead && enabled,
+    retry: false,
+    staleTime: 10_000,
+    refetchInterval: (query) => {
+      if (unavailable(query.state.error)) return false
+      const active = (query.state.data?.items ?? []).some((group) => group.status === 'active')
+      return jobPollInterval(active, query.state.fetchFailureCount, hidden())
+    },
+  })
+}
+
+export function useJobGroup(id: string | undefined, enabled: boolean) {
+  const ownerId = useAuthStore((state) => state.user?.id)
+  const canRead = useCanReadJobs()
+  return useQuery<JobGroup>({
+    queryKey: jobKeys.group(ownerId, id),
+    queryFn: () => api.get<JobGroup>(`/jobs/groups/${id}`),
+    enabled: !!ownerId && !!id && canRead && enabled,
+    retry: false,
+    staleTime: 10_000,
+  })
+}
+
+interface CreateSweepVariables {
+  request: CreateJobSweepRequest
+  idempotencyKey: string
+}
+
+export function useCreateSweep() {
+  const ownerId = useAuthStore((state) => state.user?.id)
+  const client = useQueryClient()
+  return useMutation<JobGroup, Error, CreateSweepVariables, { ownerId?: string }>({
+    mutationFn: (variables) => {
+      if (useAuthStore.getState().user?.id !== ownerId) {
+        return Promise.reject(new Error('Account changed. Refresh the page.'))
+      }
+      return api.post<JobGroup>('/jobs/sweep', variables.request, {
+        headers: { 'Idempotency-Key': variables.idempotencyKey },
+      })
+    },
+    onMutate: () => ({ ownerId: useAuthStore.getState().user?.id }),
+    onSuccess: (group, _variables, context) => {
+      if (!context?.ownerId || useAuthStore.getState().user?.id !== context.ownerId) return
+      client.setQueryData(jobKeys.group(context.ownerId, group.id), group)
+      void client.invalidateQueries({ queryKey: jobKeys.groups(context.ownerId) })
+      void client.invalidateQueries({ queryKey: jobKeys.lists(context.ownerId) })
+    },
+  })
+}
+
+export function useCancelJobGroup() {
+  const ownerId = useAuthStore((state) => state.user?.id)
+  const client = useQueryClient()
+  return useMutation<JobGroupCancelResponse, Error, string, { ownerId?: string }>({
+    mutationFn: (groupId) => {
+      if (useAuthStore.getState().user?.id !== ownerId) {
+        return Promise.reject(new Error('Account changed. Refresh the page.'))
+      }
+      return api.post<JobGroupCancelResponse>(`/jobs/groups/${groupId}/cancel`, {})
+    },
+    onMutate: () => ({ ownerId: useAuthStore.getState().user?.id }),
+    onSettled: (_data, _error, groupId, context) => {
+      if (!context?.ownerId || useAuthStore.getState().user?.id !== context.ownerId) return
+      void client.invalidateQueries({ queryKey: jobKeys.group(context.ownerId, groupId) })
+      void client.invalidateQueries({ queryKey: jobKeys.groups(context.ownerId) })
+      void client.invalidateQueries({ queryKey: jobKeys.lists(context.ownerId) })
+      void client.invalidateQueries({ queryKey: jobKeys.owner(context.ownerId) })
     },
   })
 }

@@ -30,6 +30,10 @@ const entry: AdminJobEntry = {
   cleanup_attempts: 2,
   can_reconcile: true,
   can_cancel: false,
+  attempt_number: 1,
+  parent_id: null,
+  root_id: jobId,
+  group_id: null,
 }
 
 function submitButton(html: string): string {

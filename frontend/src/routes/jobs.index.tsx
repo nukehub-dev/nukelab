@@ -17,6 +17,7 @@ import {
   JobsTable,
 } from '../components/jobs/job-list'
 import { NewJobDialog } from '../components/jobs/new-job-dialog'
+import { JobGroupsPanel } from '../components/jobs/job-groups-panel'
 import { JobSchedulesPanel } from '../components/jobs/job-schedules-panel'
 import { WorkloadSecretsPanel } from '../components/jobs/workload-secrets-panel'
 import {
@@ -348,6 +349,7 @@ function JobsPage() {
           )}
 
           <WorkloadSecretsPanel capabilities={capabilities.data} canWrite={canWrite} />
+          <JobGroupsPanel enabled={jobsEnabled} canWrite={canWrite} />
 
           <JobSchedulesPanel capabilities={capabilities.data} canSubmit={canSubmit} />
 

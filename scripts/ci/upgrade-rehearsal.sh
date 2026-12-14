@@ -38,7 +38,7 @@
 #   REHEARSAL_CANDIDATE_VERSION          Candidate release version (default: 2.5.0)
 #   REHEARSAL_BASELINE_REVISION          Default: 0af8d939f206
 #   REHEARSAL_PREVIOUS_HEAD              Previous release Alembic head (default: d42cf30ea917)
-#   REHEARSAL_EXPECTED_HEAD              Candidate Alembic head (default: 9f4c2a7b8e31)
+#   REHEARSAL_EXPECTED_HEAD              Candidate Alembic head (default: 23fd1dfbcab5)
 #   REHEARSAL_UPGRADE_TIMEOUT_SECONDS    Shipped-controller forward bound (default: 1800)
 #   REHEARSAL_INJECT                     Comma list: missing-home,
 #                                        transient-ingress, failed-startup,
@@ -85,7 +85,7 @@ REHEARSAL_PREVIOUS_VERSION="${REHEARSAL_PREVIOUS_VERSION:-2.4.1}"
 REHEARSAL_CANDIDATE_VERSION="${REHEARSAL_CANDIDATE_VERSION:-2.5.0}"
 REHEARSAL_BASELINE_REVISION="${REHEARSAL_BASELINE_REVISION:-0af8d939f206}"
 REHEARSAL_PREVIOUS_HEAD="${REHEARSAL_PREVIOUS_HEAD:-d42cf30ea917}"
-REHEARSAL_EXPECTED_HEAD="${REHEARSAL_EXPECTED_HEAD:-9f4c2a7b8e31}"
+REHEARSAL_EXPECTED_HEAD="${REHEARSAL_EXPECTED_HEAD:-23fd1dfbcab5}"
 REHEARSAL_UPGRADE_TIMEOUT_SECONDS="${REHEARSAL_UPGRADE_TIMEOUT_SECONDS:-1800}"
 REHEARSAL_INJECT="${REHEARSAL_INJECT:-}"
 
@@ -195,7 +195,7 @@ Inputs:
   REHEARSAL_CANDIDATE_VERSION          Candidate release version (default: 2.5.0)
   REHEARSAL_BASELINE_REVISION          Default: 0af8d939f206
   REHEARSAL_PREVIOUS_HEAD              Default: d42cf30ea917
-  REHEARSAL_EXPECTED_HEAD              Default: 9f4c2a7b8e31
+  REHEARSAL_EXPECTED_HEAD              Default: 23fd1dfbcab5
   REHEARSAL_UPGRADE_TIMEOUT_SECONDS    Default: 1800
   REHEARSAL_INJECT                     missing-home, transient-ingress,
                                        failed-startup, interrupted
