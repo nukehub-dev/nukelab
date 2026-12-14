@@ -29,6 +29,9 @@ class ActivityService:
         details: dict[str, Any] | None = None,
         ip_address: str | None = None,
         user_agent: str | None = None,
+        before_state: dict[str, Any] | None = None,
+        after_state: dict[str, Any] | None = None,
+        request_id: str | None = None,
     ) -> ActivityLog:
         """Add an activity row without committing the caller's transaction."""
         log = ActivityLog(
@@ -37,6 +40,9 @@ class ActivityService:
             target_type=target_type,
             target_id=uuid.UUID(target_id) if target_id else None,
             details=details or {},
+            before_state=before_state or {},
+            after_state=after_state or {},
+            request_id=uuid.UUID(request_id) if request_id else None,
             ip_address=ip_address,
             user_agent=user_agent,
         )
@@ -52,6 +58,9 @@ class ActivityService:
         details: dict[str, Any] | None = None,
         ip_address: str | None = None,
         user_agent: str | None = None,
+        before_state: dict[str, Any] | None = None,
+        after_state: dict[str, Any] | None = None,
+        request_id: str | None = None,
     ) -> ActivityLog:
         """Log an activity"""
         log = self.record(
@@ -62,6 +71,9 @@ class ActivityService:
             details=details,
             ip_address=ip_address,
             user_agent=user_agent,
+            before_state=before_state,
+            after_state=after_state,
+            request_id=request_id,
         )
         await self.db.commit()
         await self.db.refresh(log)

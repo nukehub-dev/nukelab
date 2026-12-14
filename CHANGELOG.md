@@ -39,6 +39,14 @@ section.
   email on the critical route (`ALERTMANAGER_WEBHOOK_URL`).
 - Hermetic shell regressions cover the signed-commit, base-image pinning,
   base-image drift, backup, and monitoring-config helpers.
+- Admin audit coverage is explicit and fail-closed for plan mutations and
+  user administration: creates, updates, activation/deactivation,
+  per-user/workspace plan access, role changes, disable/enable, deletion,
+  and impersonation issuance stage an audit row in the mutation transaction
+  (an audit outage blocks the change). Permanent plan deletion now requires
+  a bounded reason, prompted in Admin → Plans. The generic audit middleware
+  no longer duplicates these pockets and resolves nested and
+  `/api/admin/...` targets correctly.
 
 ### Changed
 

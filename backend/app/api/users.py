@@ -87,7 +87,7 @@ class UserListResponse(BaseModel):
 
 class DisableUserRequest(BaseModel):
     disabled: bool = True
-    reason: str | None = None
+    reason: str | None = Field(default=None, max_length=500)
 
 
 class ChangePasswordRequest(BaseModel):
@@ -565,7 +565,7 @@ async def delete_user(
         )
 
     service = UserService(db)
-    await service.delete_user(user_id)
+    await service.delete_user(user_id, actor_id=str(current_user.id))
     return None
 
 
@@ -585,7 +585,12 @@ async def disable_user(
         )
 
     service = UserService(db)
-    user = await service.disable_user(user_id, disabled=request.disabled, reason=request.reason)
+    user = await service.disable_user(
+        user_id,
+        disabled=request.disabled,
+        reason=request.reason,
+        actor_id=str(current_user.id),
+    )
     return serialize_user(user)
 
 
@@ -596,8 +601,16 @@ async def impersonate_user(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_permissions(Permission.USERS_IMPERSONATE)),
 ):
-    """Impersonate a user (Super Admin only). Returns temporary JWT."""
+    """Impersonate a user (Super Admin only). Returns temporary JWT.
+
+    Issuance is an explicit fail-closed audit pocket: a ``user.impersonate``
+    row is committed before the token is returned, and an audit failure
+    blocks issuance with 500 ``audit_unavailable``. The token itself is
+    never written to the audit log. There is no separate use/expiry
+    endpoint; the issued JWT carries ``impersonated_by`` for its lifetime.
+    """
     from app.api.auth import create_access_token
+    from app.services.activity_service import ActivityService
 
     service = UserService(db)
     user = await service.get_by_id(user_id)
@@ -610,11 +623,32 @@ async def impersonate_user(
         data={"sub": user.username, "impersonated_by": str(current_user.id)},
         expires_delta=__import__("datetime").timedelta(minutes=30),
     )
+    impersonated_user = serialize_user(user)
+
+    try:
+        ActivityService(db).record(
+            action="user.impersonate",
+            target_type="user",
+            target_id=str(user.id),
+            actor_id=str(current_user.id),
+            details={
+                "username": user.username,
+                "impersonated_role": user.role,
+                "expires_in_minutes": 30,
+            },
+        )
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"code": "audit_unavailable"},
+        ) from None
 
     return {
         "access_token": token,
         "token_type": "bearer",
-        "impersonated_user": serialize_user(user),
+        "impersonated_user": impersonated_user,
     }
 
 

@@ -5,6 +5,7 @@
 Audit middleware for automatic activity logging.
 """
 
+import re
 import uuid
 from typing import Any
 
@@ -22,6 +23,91 @@ from app.models.activity_log import ActivityLog
 from app.models.user import User
 
 logger = get_logger(__name__)
+
+_UUID_SEGMENT = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+
+# Routes whose handlers/services already write an explicit, fail-closed
+# ActivityLog row via ActivityService.record()/log() in the caller's
+# transaction (plan mutations, user-admin mutations, impersonation issuance,
+# plus the pre-existing admin-jobs/operations/environment-revision pockets —
+# included because /api/admin/... target parsing now resolves their targets,
+# which would otherwise duplicate the explicit row under the same target).
+# The generic middleware audit is skipped for these so one mutation yields
+# one audit row: the explicit pocket is authoritative (actor, target, reason,
+# before/after). Keep this registry in sync when adding a new explicit pocket.
+EXPLICIT_AUDIT_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (method, re.compile(pattern))
+    for method, pattern in (
+        ("POST", r"/api/plans/?"),
+        ("PUT", rf"/api/plans/{_UUID_SEGMENT}"),
+        ("DELETE", rf"/api/plans/{_UUID_SEGMENT}"),
+        ("DELETE", rf"/api/plans/{_UUID_SEGMENT}/permanent"),
+        ("POST", rf"/api/plans/{_UUID_SEGMENT}/activate"),
+        ("POST", rf"/api/plans/{_UUID_SEGMENT}/users/{_UUID_SEGMENT}"),
+        ("DELETE", rf"/api/plans/{_UUID_SEGMENT}/users/{_UUID_SEGMENT}"),
+        ("POST", rf"/api/plans/{_UUID_SEGMENT}/workspaces/{_UUID_SEGMENT}"),
+        ("DELETE", rf"/api/plans/{_UUID_SEGMENT}/workspaces/{_UUID_SEGMENT}"),
+        ("POST", r"/api/users/?"),
+        ("PUT", rf"/api/users/{_UUID_SEGMENT}"),
+        ("DELETE", rf"/api/users/{_UUID_SEGMENT}"),
+        ("POST", rf"/api/users/{_UUID_SEGMENT}/disable"),
+        ("POST", rf"/api/users/{_UUID_SEGMENT}/impersonate"),
+        ("POST", rf"/api/admin/jobs/{_UUID_SEGMENT}/cancel"),
+        ("POST", rf"/api/admin/jobs/{_UUID_SEGMENT}/reconcile"),
+        ("POST", rf"/api/admin/operations/[^/]+/{_UUID_SEGMENT}/reconcile"),
+        ("POST", rf"/api/environments/{_UUID_SEGMENT}/verify-artifacts"),
+        ("POST", rf"/api/admin/environment-revisions/{_UUID_SEGMENT}/revoke"),
+    )
+)
+
+
+def _is_explicitly_audited(method: str, path: str) -> bool:
+    """Return True when an explicit audit pocket owns this route."""
+    return any(
+        method == route_method and pattern.fullmatch(path) is not None
+        for route_method, pattern in EXPLICIT_AUDIT_ROUTES
+    )
+
+
+def _parse_target(path: str) -> tuple[str, uuid.UUID | None, str | None]:
+    """Parse ``(target_type, target_id, action_segment)`` from a request path.
+
+    ``/api/admin/<resource>/...`` takes the segment after ``admin`` as the
+    target type; other routes use the first segment after ``/api``. The
+    target id is the *last* UUID segment, so nested routes such as
+    ``/api/servers/<id>/start`` still resolve to the resource id. The action
+    segment is the first non-id segment after the resource id (or after the
+    resource when there is no id, e.g. ``bulk-action``).
+    """
+    stripped = path.strip("/")
+    if not stripped:
+        return "unknown", None, None
+    parts = stripped.split("/")
+    if parts[0] != "api" or len(parts) < 2:
+        return "unknown", None, None
+
+    resource_index = 2 if len(parts) >= 3 and parts[1] == "admin" else 1
+    if len(parts) <= resource_index:
+        return "unknown", None, None
+    target_type = parts[resource_index]
+
+    target_id: uuid.UUID | None = None
+    target_index: int | None = None
+    for idx in range(len(parts) - 1, resource_index, -1):
+        try:
+            target_id = uuid.UUID(parts[idx])
+        except ValueError:
+            continue
+        target_index = idx
+        break
+
+    action_segment: str | None = None
+    if target_index is not None and target_index + 1 < len(parts):
+        action_segment = parts[target_index + 1]
+    elif target_id is None and len(parts) > resource_index + 1:
+        action_segment = parts[resource_index + 1]
+
+    return target_type, target_id, action_segment
 
 
 class AuditMiddleware(BaseHTTPMiddleware):
@@ -55,9 +141,14 @@ class AuditMiddleware(BaseHTTPMiddleware):
         if any(path.startswith(skip) for skip in self.SKIP_PATHS):
             return await call_next(request)
 
-        # Capture before state for PUT/DELETE
+        # Explicit audit pockets already logged this mutation fail-closed in
+        # the handler transaction; a generic row would duplicate it.
+        if _is_explicitly_audited(request.method, path):
+            return await call_next(request)
+
+        # Capture before state for PUT/PATCH/DELETE
         before_state = {}
-        if request.method in ["PUT", "DELETE"]:
+        if request.method in ["PUT", "PATCH", "DELETE"]:
             before_state = await self._capture_before_state(request)
 
         # Process request
@@ -75,23 +166,13 @@ class AuditMiddleware(BaseHTTPMiddleware):
 
     async def _capture_before_state(self, request: Request) -> dict[str, Any]:
         """Capture state before modification"""
-        path = request.url.path
-
-        # Try to extract target info from path
-        # e.g., /api/users/{id} or /api/servers/{id}
-        parts = path.strip("/").split("/")
-        if len(parts) >= 3 and parts[0] == "api":
-            target_type = parts[1]
-            target_id = parts[2] if len(parts) > 2 else None
-
-            if target_id:
-                try:
-                    # Try to fetch the record before modification
-                    return await self._fetch_record(target_type, target_id)
-                except Exception:
-                    pass
-
-        return {}
+        target_type, target_id, _action_segment = _parse_target(request.url.path)
+        if target_id is None:
+            return {}
+        try:
+            return await self._fetch_record(target_type, str(target_id))
+        except Exception:
+            return {}
 
     async def _fetch_record(self, target_type: str, target_id: str) -> dict[str, Any]:
         """Fetch record from database before modification"""
@@ -120,6 +201,21 @@ class AuditMiddleware(BaseHTTPMiddleware):
                         "name": server.name,
                         "status": server.status,
                         "plan_id": str(server.plan_id) if server.plan_id else None,
+                    }
+            elif target_type == "plans":
+                from app.models.server_plan import ServerPlan
+
+                result = await db.execute(
+                    select(ServerPlan).where(ServerPlan.id == uuid.UUID(target_id))
+                )
+                plan = result.scalar_one_or_none()
+                if plan:
+                    return {
+                        "id": str(plan.id),
+                        "name": plan.name,
+                        "slug": plan.slug,
+                        "is_active": plan.is_active,
+                        "is_public": plan.is_public,
                     }
 
         return {}
@@ -161,32 +257,21 @@ class AuditMiddleware(BaseHTTPMiddleware):
         user = await self._get_user_from_token(request)
         user_id = str(user.id) if user else None
 
-        # Extract target info from path
+        # Extract target info from path (last UUID segment; /api/admin/<type>)
         path = request.url.path
-        parts = path.strip("/").split("/")
-
-        target_type = "unknown"
-        target_id = None
+        target_type, target_id, action_segment = _parse_target(path)
         action = request.method.lower()
 
-        if len(parts) >= 2 and parts[0] == "api":
-            target_type = parts[1]
-            if len(parts) >= 3:
-                try:
-                    target_id = uuid.UUID(parts[2])
-                except ValueError:
-                    target_id = None
-
-            # Refine action based on HTTP method and path
+        if target_type != "unknown":
+            # Refine action based on HTTP method and path. PATCH updates use
+            # the same ``update_<target>`` name as PUT (never bare ``patch``);
+            # a POST sub-action segment names the action (``disable_users``).
             if request.method == "POST":
-                if len(parts) > 3:
-                    action = f"{parts[3]}_{target_type}"
-                elif len(parts) == 3 and target_id is None:
-                    # e.g., /api/users/bulk-action where parts[2] is not a UUID
-                    action = f"{parts[2]}_{target_type}"
+                if action_segment:
+                    action = f"{action_segment}_{target_type}"
                 else:
                     action = f"create_{target_type}"
-            elif request.method == "PUT":
+            elif request.method in ("PUT", "PATCH"):
                 action = f"update_{target_type}"
             elif request.method == "DELETE":
                 action = f"delete_{target_type}"
@@ -225,7 +310,11 @@ class AuditMiddleware(BaseHTTPMiddleware):
                 target_id=target_id,
                 details=details,
                 before_state=before_state,
-                after_state={},  # Would need to capture after state
+                # after_state stays {} here: BaseHTTPMiddleware hands back a
+                # streaming response wrapper, so capturing the JSON body would
+                # require buffering/replaying every response. Explicit audit
+                # pockets populate after_state from bounded snapshots instead.
+                after_state={},
                 ip_address=ip_address,
                 user_agent=user_agent,
                 request_id=request_id,

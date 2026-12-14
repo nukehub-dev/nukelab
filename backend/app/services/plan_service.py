@@ -21,6 +21,7 @@ from app.models.server import Server
 from app.models.server_launch_operation import ServerLaunchOperation
 from app.models.server_plan import ServerPlan
 from app.models.shared_workspace import WorkspaceMember
+from app.services.activity_service import ActivityService
 from app.services.admission_service import acquire_admission_lock
 from app.services.server_operation_service import ACTIVE_STATES
 
@@ -30,6 +31,66 @@ class PlanService:
 
     def __init__(self, db: AsyncSession):
         self.db = db
+
+    @staticmethod
+    def _plan_snapshot(plan: ServerPlan) -> dict[str, Any]:
+        """Bounded plan state stored on explicit audit rows."""
+        return {
+            "id": str(plan.id) if plan.id else None,
+            "name": plan.name,
+            "slug": plan.slug,
+            "category": plan.category,
+            "cpu_limit": plan.cpu_limit,
+            "memory_limit": plan.memory_limit,
+            "disk_limit": plan.disk_limit,
+            "gpu_limit": plan.gpu_limit,
+            "max_servers_per_user": plan.max_servers_per_user,
+            "cost_per_hour": plan.cost_per_hour,
+            "cooldown_seconds": plan.cooldown_seconds,
+            "allow_servers": plan.allow_servers,
+            "allow_batch_jobs": plan.allow_batch_jobs,
+            "is_public": plan.is_public,
+            "visible_to_roles": list(plan.visible_to_roles or []),
+            "is_active": plan.is_active,
+            "priority": plan.priority,
+        }
+
+    async def _stage_audit(
+        self,
+        *,
+        action: str,
+        actor_id: str | None,
+        target_id: str,
+        details: dict[str, Any] | None = None,
+        before_state: dict[str, Any] | None = None,
+        after_state: dict[str, Any] | None = None,
+    ) -> None:
+        """Stage an explicit audit row in the caller's transaction (fail-closed).
+
+        The flush forces the audit insert before the caller commits, so an
+        unavailable audit trail rolls the mutation back instead of letting it
+        persist unaudited. Callers without an actor (seeding, internal reads)
+        skip the explicit row entirely.
+        """
+        if actor_id is None:
+            return
+        try:
+            ActivityService(self.db).record(
+                action=action,
+                target_type="server_plan",
+                target_id=target_id,
+                actor_id=str(actor_id),
+                details=details or {},
+                before_state=before_state or {},
+                after_state=after_state or {},
+            )
+            await self.db.flush()
+        except Exception:
+            await self.db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail={"code": "audit_unavailable"},
+            ) from None
 
     async def get_by_id(self, plan_id: str) -> ServerPlan | None:
         """Get plan by ID"""
@@ -175,8 +236,15 @@ class PlanService:
         allow_servers: bool = True,
         allow_batch_jobs: bool = False,
         priority: int = 0,
+        actor_id: str | None = None,
+        reason: str | None = None,
     ) -> ServerPlan:
-        """Create new server plan"""
+        """Create new server plan.
+
+        When ``actor_id`` is supplied (the admin API pocket) the create is
+        staged with an explicit ``plan.create`` audit row in the same
+        transaction; an audit failure blocks the create.
+        """
 
         # Check for duplicate slug
         existing = await self.get_by_slug(slug)
@@ -206,6 +274,14 @@ class PlanService:
         )
 
         self.db.add(plan)
+        await self.db.flush()
+        await self._stage_audit(
+            action="plan.create",
+            actor_id=actor_id,
+            target_id=str(plan.id),
+            details={"reason": reason} if reason is not None else {},
+            after_state=self._plan_snapshot(plan),
+        )
         await self.db.commit()
         await self.db.refresh(plan)
 
@@ -337,12 +413,25 @@ class PlanService:
                 ),
             )
 
-    async def update_plan(self, plan_id: str, **updates) -> ServerPlan:
-        """Update a plan; availability changes serialize with server reservation."""
+    async def update_plan(
+        self,
+        plan_id: str,
+        *,
+        actor_id: str | None = None,
+        reason: str | None = None,
+        audit_action: str | None = None,
+        **updates,
+    ) -> ServerPlan:
+        """Update a plan; availability changes serialize with server reservation.
+
+        With ``actor_id`` the update is staged with an explicit audit row
+        (``audit_action`` or ``plan.update``) in the same transaction.
+        """
 
         plan = await self._locked_plan(plan_id)
         if not plan:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan not found")
+        before_state = self._plan_snapshot(plan)
 
         # update_plan ignores None values, so a proposed state of None means
         # "keep the current value".
@@ -376,24 +465,52 @@ class PlanService:
                 setattr(plan, key, value)
 
         plan.updated_at = datetime.now(UTC).replace(tzinfo=None)
+        details: dict[str, Any] = {
+            "changed_fields": sorted(key for key, value in updates.items() if value is not None)
+        }
+        if reason is not None:
+            details["reason"] = reason
+        await self._stage_audit(
+            action=audit_action or "plan.update",
+            actor_id=actor_id,
+            target_id=str(plan.id),
+            details=details,
+            before_state=before_state,
+            after_state=self._plan_snapshot(plan),
+        )
         await self.db.commit()
         await self.db.refresh(plan)
 
         return plan
 
-    async def deactivate_plan(self, plan_id: str) -> ServerPlan:
+    async def deactivate_plan(
+        self, plan_id: str, *, actor_id: str | None = None, reason: str | None = None
+    ) -> ServerPlan:
         """Deactivate plan"""
-        return await self.update_plan(plan_id, is_active=False)
+        return await self.update_plan(
+            plan_id,
+            is_active=False,
+            actor_id=actor_id,
+            reason=reason,
+            audit_action="plan.deactivate",
+        )
 
-    async def activate_plan(self, plan_id: str) -> ServerPlan:
+    async def activate_plan(
+        self, plan_id: str, *, actor_id: str | None = None, reason: str | None = None
+    ) -> ServerPlan:
         """Activate plan"""
-        return await self.update_plan(plan_id, is_active=True)
+        return await self.update_plan(
+            plan_id, is_active=True, actor_id=actor_id, reason=reason, audit_action="plan.activate"
+        )
 
-    async def delete_plan(self, plan_id: str) -> None:
+    async def delete_plan(
+        self, plan_id: str, *, actor_id: str | None = None, reason: str | None = None
+    ) -> None:
         """Permanently delete a plan; serialize with server reservation."""
         plan = await self._locked_plan(plan_id)
         if not plan:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan not found")
+        before_state = self._plan_snapshot(plan)
 
         await self._ensure_plan_remains_usable(
             plan,
@@ -404,6 +521,17 @@ class PlanService:
         await self._ensure_server_plan_unused(plan.id)
 
         await self.db.delete(plan)
+        details: dict[str, Any] = {"outcome": "permanent"}
+        if reason is not None:
+            details["reason"] = reason
+        await self._stage_audit(
+            action="plan.delete",
+            actor_id=actor_id,
+            target_id=str(plan.id),
+            details=details,
+            before_state=before_state,
+            after_state={},
+        )
         await self.db.commit()
 
     async def can_user_use_plan(
@@ -478,9 +606,15 @@ class PlanService:
         return data
 
     async def grant_user_access(
-        self, plan_id: str, user_id: str, granted_by: str | None = None
+        self,
+        plan_id: str,
+        user_id: str,
+        granted_by: str | None = None,
+        *,
+        actor_id: str | None = None,
+        reason: str | None = None,
     ) -> UserPlanAccess:
-        """Grant a user access to a plan"""
+        """Grant a user access to a plan (audited when an actor is known)."""
         plan = await self.get_by_id(plan_id)
         if not plan:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan not found")
@@ -504,12 +638,30 @@ class PlanService:
             granted_at=datetime.now(UTC).replace(tzinfo=None),
         )
         self.db.add(access)
+        await self.db.flush()
+        details: dict[str, Any] = {"user_id": user_id}
+        if reason is not None:
+            details["reason"] = reason
+        await self._stage_audit(
+            action="plan.user_access.grant",
+            actor_id=actor_id or granted_by,
+            target_id=plan_id,
+            details=details,
+            after_state={"user_id": user_id, "plan_id": plan_id},
+        )
         await self.db.commit()
         await self.db.refresh(access)
         return access
 
-    async def revoke_user_access(self, plan_id: str, user_id: str) -> None:
-        """Revoke a user's access to a plan"""
+    async def revoke_user_access(
+        self,
+        plan_id: str,
+        user_id: str,
+        *,
+        actor_id: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        """Revoke a user's access to a plan (audited when an actor is known)."""
         result = await self.db.execute(
             select(UserPlanAccess).where(
                 UserPlanAccess.plan_id == uuid.UUID(plan_id),
@@ -519,6 +671,16 @@ class PlanService:
         access = result.scalar_one_or_none()
         if access:
             await self.db.delete(access)
+            details: dict[str, Any] = {"user_id": user_id}
+            if reason is not None:
+                details["reason"] = reason
+            await self._stage_audit(
+                action="plan.user_access.revoke",
+                actor_id=actor_id,
+                target_id=plan_id,
+                details=details,
+                before_state={"user_id": user_id, "plan_id": plan_id},
+            )
             await self.db.commit()
 
     # ─── Workspace Plan Access ───
@@ -552,9 +714,15 @@ class PlanService:
         return data
 
     async def grant_workspace_access(
-        self, plan_id: str, workspace_id: str, granted_by: str | None = None
+        self,
+        plan_id: str,
+        workspace_id: str,
+        granted_by: str | None = None,
+        *,
+        actor_id: str | None = None,
+        reason: str | None = None,
     ) -> WorkspacePlanAccess:
-        """Grant a workspace access to a plan"""
+        """Grant a workspace access to a plan (audited when an actor is known)."""
         plan = await self.get_by_id(plan_id)
         if not plan:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan not found")
@@ -579,12 +747,30 @@ class PlanService:
             granted_at=datetime.now(UTC).replace(tzinfo=None),
         )
         self.db.add(access)
+        await self.db.flush()
+        details: dict[str, Any] = {"workspace_id": workspace_id}
+        if reason is not None:
+            details["reason"] = reason
+        await self._stage_audit(
+            action="plan.workspace_access.grant",
+            actor_id=actor_id or granted_by,
+            target_id=plan_id,
+            details=details,
+            after_state={"workspace_id": workspace_id, "plan_id": plan_id},
+        )
         await self.db.commit()
         await self.db.refresh(access)
         return access
 
-    async def revoke_workspace_access(self, plan_id: str, workspace_id: str) -> None:
-        """Revoke a workspace's access to a plan"""
+    async def revoke_workspace_access(
+        self,
+        plan_id: str,
+        workspace_id: str,
+        *,
+        actor_id: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        """Revoke a workspace's access to a plan (audited when an actor is known)."""
         result = await self.db.execute(
             select(WorkspacePlanAccess).where(
                 WorkspacePlanAccess.plan_id == uuid.UUID(plan_id),
@@ -594,4 +780,14 @@ class PlanService:
         access = result.scalar_one_or_none()
         if access:
             await self.db.delete(access)
+            details: dict[str, Any] = {"workspace_id": workspace_id}
+            if reason is not None:
+                details["reason"] = reason
+            await self._stage_audit(
+                action="plan.workspace_access.revoke",
+                actor_id=actor_id,
+                target_id=plan_id,
+                details=details,
+                before_state={"workspace_id": workspace_id, "plan_id": plan_id},
+            )
             await self.db.commit()
