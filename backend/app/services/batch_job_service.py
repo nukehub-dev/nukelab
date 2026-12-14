@@ -27,6 +27,7 @@ from app.config import settings
 from app.core.permissions import Permission
 from app.core.security import has_permission
 from app.core.time_utils import utc_now
+from app.core.workload_secret_encryption import secrets_enabled
 from app.models.batch_job import (
     ACTIVE_JOB_STATES,
     TERMINAL_JOB_STATES,
@@ -39,6 +40,7 @@ from app.models.environment_template import EnvironmentTemplate
 from app.models.server_plan import ServerPlan
 from app.models.user import User
 from app.models.volume import Volume
+from app.models.workload_secret import USE_AUTHORIZED, USE_CLEANED, BatchJobSecretUse
 from app.schemas.batch_job import (
     BatchJobBulkCancelItem,
     BatchJobBulkCancelResponse,
@@ -60,9 +62,11 @@ from app.schemas.batch_job import (
     JobPlanSummary,
     JobResult,
     JobRuntimeLimits,
+    JobSecretSummary,
     JobVolumeSummary,
 )
 from app.schemas.environment_manifest import canonical_json
+from app.services.activity_service import ActivityService
 from app.services.admission_service import acquire_admission_lock
 from app.services.credit_hold_service import (
     HELD,
@@ -79,6 +83,12 @@ from app.services.job_output_evidence import validate_declared_outputs
 from app.services.plan_service import PlanService
 from app.services.resource_pool_service import ResourcePoolService
 from app.services.storage_capability_service import StorageCapabilityService
+from app.services.workload_secret_service import (
+    SecretPinUnavailable,
+    job_secret_summary,
+    load_secret_use,
+    resolve_secret_for_submit,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +147,7 @@ _REASON_MESSAGES = {
     "cancellation_requested": "Cancellation requested.",
     "runtime_unverifiable": "The runtime outcome could not be verified.",
     "settlement_evidence_untrusted": "Credits remain held until execution can be verified.",
+    "secret_unavailable": "The workload secret for this job is unavailable.",
 }
 
 
@@ -225,6 +236,7 @@ def _canonical_request_payload(
     max_runtime_seconds: int,
     scheduled_for: datetime | None = None,
     outputs: list[str] | None = None,
+    secret_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "name": name,
@@ -240,6 +252,10 @@ def _canonical_request_payload(
     # distinguish their activation instant.
     if scheduled_for is not None:
         payload["scheduled_for"] = scheduled_for.isoformat()
+    # Only the logical secret id enters the fingerprint (never its value or
+    # version); secret-free submissions keep the historical fingerprint.
+    if secret_id is not None:
+        payload["secret_id"] = str(secret_id)
     return payload
 
 
@@ -335,7 +351,7 @@ class BatchJobService:
             enabled=enabled,
             can_submit=can_submit,
             billing_mode=billing_mode,
-            secrets_enabled=False,
+            secrets_enabled=secrets_enabled(),
             storage_limits_enforced=storage.enforced,
             storage_enforcement_required=storage.required,
             reason_code=reason_code,
@@ -439,6 +455,7 @@ class BatchJobService:
                 max_runtime_seconds=max_runtime_seconds,
                 scheduled_for=scheduled_for,
                 outputs=outputs,
+                secret_id=request.secret_id,
             )
         )
         key_hash = _idempotency_key_hash(key)
@@ -465,6 +482,22 @@ class BatchJobService:
         template = await self.db.get(EnvironmentTemplate, revision.template_id)
         if template is None or not template.is_active:
             raise JobError("revision_unavailable", 422, field="revision_id")
+
+        # Secret pre-validation outside the lock; the pinned version is
+        # re-resolved under the admission lock below before anything commits.
+        # Missing, foreign, revoked and out-of-scope ids are one rejection.
+        if request.secret_id is not None:
+            if not secrets_enabled():
+                raise JobError("secret_unavailable", 503, field="secret_id")
+            try:
+                await resolve_secret_for_submit(
+                    self.db,
+                    owner_id=user.id,
+                    secret_id=request.secret_id,
+                    template_id=revision.template_id,
+                )
+            except SecretPinUnavailable:
+                raise JobError("secret_unavailable", 422, field="secret_id") from None
 
         now = utc_now()
         rate_per_hour = int(plan.cost_per_hour or 0)
@@ -528,6 +561,45 @@ class BatchJobService:
         self.db.add(job)
         try:
             await self.db.flush()
+            if request.secret_id is not None:
+                # Re-resolve under the admission lock and pin the exact
+                # version in this transaction; a revocation/rotation landing
+                # after the pre-check refuses the whole submission.
+                try:
+                    secret = await resolve_secret_for_submit(
+                        self.db,
+                        owner_id=user.id,
+                        secret_id=request.secret_id,
+                        template_id=revision.template_id,
+                        lock=True,
+                    )
+                except SecretPinUnavailable:
+                    await self.db.rollback()
+                    raise JobError("secret_unavailable", 422, field="secret_id") from None
+                pinned_version = int(secret.current_version)
+                self.db.add(
+                    BatchJobSecretUse(
+                        id=uuid.uuid4(),
+                        job_id=job.id,
+                        secret_id=secret.id,
+                        secret_version=pinned_version,
+                        state=USE_AUTHORIZED,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                try:
+                    ActivityService(self.db).record(
+                        action="workload_secret.use_authorized",
+                        target_type="workload_secret",
+                        target_id=str(secret.id),
+                        actor_id=str(user.id),
+                        details={"job_id": str(job.id), "version": pinned_version},
+                    )
+                    await self.db.flush()
+                except Exception:
+                    await self.db.rollback()
+                    raise JobError("audit_unavailable", 500) from None
             if billing_mode == "paid" and not dormant:
                 try:
                     # Lock order stays admission -> user -> hold; the hold and
@@ -788,6 +860,16 @@ class BatchJobService:
             if released or job.billing_state == HELD:
                 job.billing_state = RELEASED
                 job.charged_credits = 0
+            # A queued job never received its secret; nothing is staged.
+            secret_use = await self.db.scalar(
+                select(BatchJobSecretUse)
+                .where(BatchJobSecretUse.job_id == job.id)
+                .execution_options(populate_existing=True)
+            )
+            if secret_use is not None and secret_use.state == USE_AUTHORIZED:
+                secret_use.state = USE_CLEANED
+                secret_use.cleaned_at = now
+                secret_use.updated_at = now
             outcome = CANCEL_CANCELLED
         elif job.state in ("starting", "running"):
             job.state = "cancelling"
@@ -914,6 +996,12 @@ class BatchJobService:
         )
         plan_snapshot = source.plan_snapshot if isinstance(source.plan_snapshot, dict) else {}
         volume_snapshot = source.volume_snapshot if isinstance(source.volume_snapshot, dict) else {}
+        # A clone inherits the source pin's logical secret (re-resolved and
+        # re-pinned by submit) unless the caller explicitly overrides it.
+        source_secret_use = await load_secret_use(self.db, source.id)
+        clone_secret_id = overrides.secret_id or (
+            source_secret_use.secret_id if source_secret_use is not None else None
+        )
         submit_request = BatchJobSubmitRequest(
             name=overrides.name if overrides.name is not None else source.name,
             revision_id=_snapshot_uuid(revision_snapshot, "revision_id", source.revision_id),
@@ -931,6 +1019,7 @@ class BatchJobService:
                 if overrides.outputs is not None
                 else list(getattr(source, "declared_outputs", None) or [])
             ),
+            secret_id=clone_secret_id,
         )
         key = idempotency_key or f"clone-{uuid.uuid4()}"
         return await self.submit(user, key, submit_request)
@@ -957,6 +1046,7 @@ class BatchJobService:
         payload = await self.db.get(BatchJobLog, job.id, populate_existing=True)
         volume = await self.db.get(Volume, job.volume_id) if job.volume_id else None
         hold = await self.db.scalar(select(CreditHold).where(CreditHold.job_id == job.id))
+        secret_summary = await job_secret_summary(self.db, job.id)
         available = bool(
             volume is not None
             and volume.owner_id == job.user_id
@@ -970,6 +1060,7 @@ class BatchJobService:
             available=available,
             replayed=replayed,
             unpaid=int(hold.unpaid_credits or 0) if hold is not None else 0,
+            secret=secret_summary,
         )
 
     def _logs_response(self, job: BatchJob, payload: BatchJobLog | None) -> JobLogsResponse:
@@ -1103,6 +1194,7 @@ def _detail(
     available: bool,
     replayed: bool,
     unpaid: int = 0,
+    secret: JobSecretSummary | None = None,
 ) -> BatchJobDetail:
     revision_snapshot = job.revision_snapshot if isinstance(job.revision_snapshot, dict) else {}
     plan_snapshot = job.plan_snapshot if isinstance(job.plan_snapshot, dict) else {}
@@ -1176,6 +1268,7 @@ def _detail(
         ),
         declared_outputs=_declared_outputs(job),
         output_evidence=_output_evidence(job),
+        secret=secret,
     )
 
 

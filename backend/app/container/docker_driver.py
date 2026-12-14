@@ -1460,6 +1460,18 @@ class DockerDriver(ContainerDriver):
         except aiodocker.DockerError as e:
             raise _map_error(e) from e
 
+    async def put_batch_secret(self, container_id: str, data: bytes) -> None:
+        """Write the workload-secret tar into a created, unstarted container.
+
+        The destination is fixed by the pilot contract; callers cannot steer
+        the archive anywhere else, and oversized payloads fail closed before
+        any daemon call. Works on created-not-started containers through the
+        same Docker-compatible API Podman exposes.
+        """
+        if not isinstance(data, (bytes, bytearray)) or not data or len(data) > 64 * 1024:
+            raise ContainerDriverError("Invalid batch secret payload")
+        await self.put_archive(container_id, "/tmp/.nukelab-secret", bytes(data))
+
     async def ensure_volume(self, name: str, labels: dict | None = None):
         """Create a named volume if it doesn't exist."""
         try:

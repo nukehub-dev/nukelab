@@ -129,6 +129,7 @@ const JOB_REASON_COPY: Record<string, string> = {
     'The outcome needs operator verification. No retry is available until it is reconciled.',
   feature_disabled: 'Batch job submission is disabled on this deployment.',
   scheduled: 'Scheduled for a future time. It activates at the chosen start time.',
+  secret_unavailable: 'The workload secret for this job is unavailable.',
 }
 
 const JOB_FORM_FIELDS: readonly JobFormField[] = [
@@ -140,6 +141,7 @@ const JOB_FORM_FIELDS: readonly JobFormField[] = [
   'max_runtime_seconds',
   'scheduled_for',
   'outputs',
+  'secret_id',
 ]
 
 export const MAX_DECLARED_OUTPUTS = 50
@@ -176,6 +178,7 @@ const JOB_ERROR_COPY: Record<string, string> = {
   cancellation_requested: 'A stop was requested for this job.',
   scheduled_for_in_past: 'Choose a start time in the future.',
   job_schedule_not_found: 'This recurring job schedule is unavailable or no longer exists.',
+  secret_unavailable: 'That workload secret is unavailable. Choose another secret or none.',
 }
 
 const JOB_ERROR_FIELDS: Record<string, JobFormField> = {
@@ -187,6 +190,7 @@ const JOB_ERROR_FIELDS: Record<string, JobFormField> = {
   volume_unavailable: 'volume_id',
   volume_busy: 'volume_id',
   scheduled_for_in_past: 'scheduled_for',
+  secret_unavailable: 'secret_id',
 }
 
 const JOB_LOG_LABELS: Record<JobLogState, string> = {
@@ -290,6 +294,8 @@ export function jobFieldLabel(field: JobFormField): string {
       return 'Start time'
     case 'outputs':
       return 'Declared outputs'
+    case 'secret_id':
+      return 'Workload secret'
   }
 }
 
@@ -344,6 +350,7 @@ export function jobInitialValuesFromDetail(job: {
   argv: readonly string[]
   limits: { max_runtime_seconds: number }
   declared_outputs?: readonly string[]
+  secret?: { id: string } | null
 }): CreateJobRequest {
   return {
     name: job.name,
@@ -353,6 +360,7 @@ export function jobInitialValuesFromDetail(job: {
     argv: [...job.argv],
     max_runtime_seconds: job.limits.max_runtime_seconds,
     outputs: [...(job.declared_outputs ?? [])],
+    ...(job.secret ? { secret_id: job.secret.id } : {}),
   }
 }
 
@@ -469,6 +477,7 @@ export function jobRequestSignature(request: CreateJobRequest): string {
     max_runtime_seconds: request.max_runtime_seconds,
     scheduled_for: request.scheduled_for ?? null,
     outputs: request.outputs ?? [],
+    secret_id: request.secret_id ?? null,
   })
 }
 

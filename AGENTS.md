@@ -226,6 +226,12 @@ High-level layout; see the Child NAD Index below for domain-specific details.
   Existing queued and admitted jobs continue dispatch, monitoring, cleanup and
   cancellation, and owner/admin history stays readable. Drain a pilot by
   disabling submission and letting active rows finish.
+- **Workload secrets pilot is flag+key gated.** `BATCH_JOBS_SECRETS_ENABLED`
+  and `WORKLOAD_SECRET_ENCRYPTION_KEYS` must reach both `backend` (capabilities,
+  submit pinning, secrets API) and `celery-worker` (delivery/decryption);
+  configured on only one side, secrets report unavailable or jobs fail
+  `secret_unavailable` before start. Keys are dedicated AES keys, never
+  derived from `JWT_SECRET`.
 - **Batch jobs support zero-cost and gated paid plans.** Zero-cost plans always
   work. A nonzero plan requires `BATCH_JOBS_ALLOW_PAID_PLANS=true` and
   `CREDITS_ENABLED=true`; submission holds `ceil(rate × max_runtime / 3600)`

@@ -23,6 +23,17 @@ section.
   receiver never changes a job, recovery, or alert result. Cloud-metadata
   and link-local targets are blocked; private/internal receivers are
   allowed. Alert rules' webhook URLs now actually deliver.
+- Scoped workload secrets pilot for batch jobs (disabled by default):
+  owners can store named secrets (optionally scoped to one environment
+  template) through JWT-only `POST/GET /workload-secrets` routes with
+  rotate/revoke; values are AES-256-GCM encrypted with dedicated
+  `WORKLOAD_SECRET_ENCRYPTION_KEYS` and are write-only (metadata-only
+  responses, `no-store`). A job submission (`secret_id`) pins the resolved
+  version; admission and the worker revalidate the pin before start and
+  deliver the value to `/tmp/.nukelab-secret/secret` in the created container
+  just before start, removing it with container cleanup. Enable with
+  `BATCH_JOBS_SECRETS_ENABLED=true` plus configured keys on both the backend
+  and celery-worker.
 
 - Queue start estimates: owner queue entries now report a fit-based estimate
   (`eta_seconds`, `blocking_reason`, `ahead_count`) simulated against currently

@@ -25,6 +25,7 @@ ACCOUNT_REVISION = "b8c4a2f19d03"
 SCHEDULING_REVISION = "c7e5a9b2d814"
 ARTIFACTS_REVISION = "c3f9a8d2e517"
 WEBHOOK_REVISION = "e7b4c9a2d301"
+SECRETS_REVISION = "d4e8f1a2b603"
 
 REQUIRED_JOB_COLUMNS = {
     "user_id",
@@ -303,7 +304,8 @@ def test_plan_availability_migration_backfills_only_when_adding_flag(
 def test_batch_job_migration_upgrade_downgrade_and_reupgrade(migration_database):
     config, database = migration_database
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == [WEBHOOK_REVISION]
+    assert script.get_heads() == [SECRETS_REVISION]
+    assert script.get_revision(SECRETS_REVISION).down_revision == WEBHOOK_REVISION
     assert script.get_revision(WEBHOOK_REVISION).down_revision == ARTIFACTS_REVISION
     assert script.get_revision(BATCH_REVISION).down_revision == PREVIOUS_REVISION
     assert script.get_revision(ADMISSION_REVISION).down_revision == BATCH_REVISION
@@ -316,7 +318,7 @@ def test_batch_job_migration_upgrade_downgrade_and_reupgrade(migration_database)
 
     command.upgrade(config, "head")
     upgraded = asyncio.run(schema_state(database))
-    assert upgraded["revision"] == WEBHOOK_REVISION
+    assert upgraded["revision"] == SECRETS_REVISION
     assert "system_webhook_endpoints" in upgraded["tables"]
     assert {"job_schedules", "schedule_run_history"} <= upgraded["tables"]
     assert {"scheduled_for", "activated_at"} <= upgraded["columns"]
@@ -438,7 +440,7 @@ def test_batch_job_migration_upgrade_downgrade_and_reupgrade(migration_database)
 
     command.upgrade(config, "head")
     reupgraded = asyncio.run(schema_state(database))
-    assert reupgraded["revision"] == WEBHOOK_REVISION
+    assert reupgraded["revision"] == SECRETS_REVISION
     assert "system_webhook_endpoints" in reupgraded["tables"]
     assert {"batch_jobs", "batch_job_logs", "credit_holds"} <= reupgraded["tables"]
     assert REQUIRED_JOB_COLUMNS <= reupgraded["columns"]

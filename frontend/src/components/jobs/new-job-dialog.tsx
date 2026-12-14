@@ -42,6 +42,7 @@ import { cn, formatBytes, formatDate, formatDuration, parseMemoryString } from '
 import { isBatchJobPlan } from '../../lib/plan-availability'
 import { usePlans } from '../../hooks/use-plans'
 import { useEligibleJobRevisions, useCreateJob } from '../../hooks/use-jobs'
+import { useWorkloadSecrets } from '../../hooks/use-workload-secrets'
 import { useVolumes } from '../../hooks/use-volumes'
 import { PERMISSIONS, useAuthStore } from '../../stores/auth-store'
 import { useToastStore } from '../../stores/toast-store'
@@ -80,6 +81,7 @@ interface JobFormState {
   runtimeUnit: JobRuntimeUnit
   scheduledEnabled: boolean
   scheduledFor: string
+  secretId: string
 }
 
 const RUNTIME_UNIT_FACTOR: Record<JobRuntimeUnit, number> = {
@@ -102,6 +104,7 @@ function emptyForm(capabilities: JobCapabilities): JobFormState {
     runtimeUnit: runtime.unit,
     scheduledEnabled: false,
     scheduledFor: '',
+    secretId: '',
   }
 }
 
@@ -124,6 +127,7 @@ function formFromInitialValues(initial: CreateJobRequest): JobFormState {
     runtimeUnit: runtime.unit,
     scheduledEnabled: scheduledInFuture,
     scheduledFor: scheduledInFuture ? localInputValueFromIso(initial.scheduled_for ?? null) : '',
+    secretId: initial.secret_id ?? '',
   }
 }
 
@@ -178,6 +182,9 @@ export function NewJobDialog({
   const contentRef = useRef<HTMLDivElement>(null)
 
   const revisions = useEligibleJobRevisions(capabilities.enabled && capabilities.can_submit)
+  const secretsQuery = useWorkloadSecrets(
+    capabilities.enabled && capabilities.secrets_enabled && capabilities.can_submit
+  )
   const plansQuery = usePlans({ is_active: true, limit: 100 })
   const volumesQuery = useVolumes()
   const createJob = useCreateJob()
@@ -246,6 +253,22 @@ export function NewJobDialog({
   const selectedRevision = revisionsAvailable.find(
     (revision) => revision.revision_id === effectiveRevisionId
   )
+  const selectableSecrets = (secretsQuery.data?.items ?? []).filter(
+    (secret) =>
+      secret.status === 'active' &&
+      (!secret.environment_template_id ||
+        !selectedRevision ||
+        secret.environment_template_id === selectedRevision.environment_id)
+  )
+  const secretOptions: ComboboxOption[] = [
+    { value: '', label: 'No secret', testId: 'job-secret-none' },
+    ...selectableSecrets.map((secret) => ({
+      value: secret.id,
+      label: `${secret.name} · version ${secret.current_version}`,
+      testId: `job-secret-${secret.id}`,
+    })),
+  ]
+  const selectedSecret = selectableSecrets.find((secret) => secret.id === form.secretId)
   const runtimeSeconds = jobRuntimeSeconds(form.runtimeValue, form.runtimeUnit)
   const runtimeFactor = RUNTIME_UNIT_FACTOR[form.runtimeUnit]
   const runtimeMin = MIN_JOB_RUNTIME_SECONDS / runtimeFactor
@@ -284,9 +307,11 @@ export function NewJobDialog({
                   ? 'scheduled_for'
                   : key === 'outputsText'
                     ? 'outputs'
-                    : key === 'name'
-                      ? 'name'
-                      : null
+                    : key === 'secretId'
+                      ? 'secret_id'
+                      : key === 'name'
+                        ? 'name'
+                        : null
     if (!field) return
     setFieldErrors((current) => {
       if (!current[field]) return current
@@ -353,6 +378,11 @@ export function NewJobDialog({
       if (scheduledError) errors.scheduled_for = scheduledError
     }
 
+    if (capabilities.secrets_enabled && form.secretId && !selectedSecret) {
+      errors.secret_id =
+        'That secret is not available for the selected environment. Choose another secret or none.'
+    }
+
     setFieldErrors(errors)
     if (Object.keys(errors).length > 0) return null
     return {
@@ -364,6 +394,7 @@ export function NewJobDialog({
       max_runtime_seconds: runtimeSeconds,
       scheduled_for: form.scheduledEnabled ? scheduledForFromLocalInput(form.scheduledFor) : null,
       outputs,
+      secret_id: capabilities.secrets_enabled && form.secretId ? form.secretId : null,
     }
   }
 
@@ -663,6 +694,45 @@ export function NewJobDialog({
             ) : null}
             <FieldMessage id="job-volume-error" message={fieldErrors.volume_id} />
           </div>
+
+          {capabilities.secrets_enabled && (
+            <div className="space-y-1.5">
+              <Label>Workload secret (optional)</Label>
+              <Combobox
+                value={form.secretId}
+                onChange={(value) => update('secretId', value)}
+                options={secretOptions}
+                placeholder={secretsQuery.isPending ? 'Loading secrets…' : 'No secret'}
+                searchPlaceholder="Search workload secrets…"
+                disabled={secretsQuery.isPending || secretsQuery.isError}
+                data-testid="job-secret"
+              />
+              <p className="text-xs text-muted-foreground">
+                The pinned version is delivered to{' '}
+                <code className="font-mono">/tmp/.nukelab-secret/secret</code> just before the job
+                starts. Its value is never shown in the job, logs, or terminal output. Rotating or
+                revoking the secret after submission fails this job before it starts.
+              </p>
+              {secretsQuery.isError ? (
+                <p role="status" className="text-xs text-destructive">
+                  Workload secrets could not be loaded.{' '}
+                  <button
+                    type="button"
+                    className="underline underline-offset-2"
+                    onClick={() => void secretsQuery.refetch()}
+                  >
+                    Retry
+                  </button>
+                </p>
+              ) : secretsQuery.data && selectableSecrets.length === 0 ? (
+                <p role="status" className="text-xs text-muted-foreground">
+                  No active secret is available for this environment. Create one in the Workload
+                  secrets panel on the Jobs page.
+                </p>
+              ) : null}
+              <FieldMessage id="job-secret-error" message={fieldErrors.secret_id} />
+            </div>
+          )}
 
           <div className="space-y-1.5">
             <Label htmlFor="job-executable">Executable</Label>

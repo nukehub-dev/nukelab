@@ -313,6 +313,17 @@ class ContainerDriver(ABC):
     async def put_archive(self, container_id: str, path: str, data: bytes):
         """Write a tar archive of files into a container at path."""
 
+    async def put_batch_secret(self, container_id: str, data: bytes) -> None:
+        """Deliver one workload secret tar into a created batch container.
+
+        The default delegates to ``put_archive`` at the fixed pilot location
+        (``/tmp/.nukelab-secret``); drivers that cannot write into a
+        created-but-unstarted container must fail closed. ``data`` is an
+        opaque tar archive built by the caller; plaintext never travels via
+        argv, env or labels.
+        """
+        await self.put_archive(container_id, "/tmp/.nukelab-secret", data)
+
     @abstractmethod
     async def ensure_volume(self, name: str, labels: dict | None = None):
         """Create a volume if it does not exist."""

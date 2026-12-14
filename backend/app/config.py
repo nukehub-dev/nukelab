@@ -263,6 +263,12 @@ class Settings(BaseSettings):
     # prjquota/pquota and xfs_quota is usable; submission, capabilities and
     # admission then fail closed with `storage_limits_unenforced` otherwise.
     batch_jobs_require_storage_enforcement: bool = False
+    # Scoped workload secrets pilot (off by default). Requires explicit
+    # workload-secret encryption keys; never derived from other secrets.
+    batch_jobs_secrets_enabled: bool = False
+    # Comma-separated ``key_id:base64-32-byte-key`` pairs. The first entry is
+    # the current encryption key; remaining entries form the decrypt keyring.
+    workload_secret_encryption_keys: str = ""
 
     # Batch admission/runtime controls. The fleet cap counts active reservations
     # across owners; zero means unlimited. Interval and batch bounds keep
@@ -470,6 +476,25 @@ class Settings(BaseSettings):
         if value not in allowed:
             raise ValueError(f"DB_SCHEMA_GUARD must be one of {sorted(allowed)}, got {value!r}")
         return value
+
+    @field_validator("workload_secret_encryption_keys")
+    @classmethod
+    def _validate_workload_secret_keys(cls, value: str) -> str:
+        # Imported lazily: the crypto module reads settings, so a module-level
+        # import here would be circular. Empty means "not configured"; the
+        # secrets feature then reports unavailable instead of failing boot.
+        from app.core.workload_secret_encryption import parse_keyring
+
+        if not (value or "").strip():
+            return ""
+        try:
+            parse_keyring(value)
+        except ValueError:
+            raise ValueError(
+                "WORKLOAD_SECRET_ENCRYPTION_KEYS must contain comma-separated "
+                "key_id:base64 pairs with 32-byte keys"
+            ) from None
+        return value or ""
 
     @field_validator("batch_jobs_allowed_user_ids")
     @classmethod

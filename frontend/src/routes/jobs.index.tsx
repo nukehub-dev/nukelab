@@ -18,6 +18,7 @@ import {
 } from '../components/jobs/job-list'
 import { NewJobDialog } from '../components/jobs/new-job-dialog'
 import { JobSchedulesPanel } from '../components/jobs/job-schedules-panel'
+import { WorkloadSecretsPanel } from '../components/jobs/workload-secrets-panel'
 import {
   canCloneJob,
   jobCloneBlockReason,
@@ -345,6 +346,8 @@ function JobsPage() {
               />
             </>
           )}
+
+          <WorkloadSecretsPanel capabilities={capabilities.data} canWrite={canWrite} />
 
           <JobSchedulesPanel capabilities={capabilities.data} canSubmit={canSubmit} />
 
