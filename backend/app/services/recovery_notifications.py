@@ -98,6 +98,8 @@ class _Target:
     action_url: str
     destination: dict[str, str]
     reason_code: str | None
+    # Launch action; selects the server-family event. None for volumes.
+    server_action: str | None = None
 
 
 def _safe_reason_code(value) -> str | None:
@@ -344,6 +346,7 @@ class RecoveryNotifier:
                 action_url=f"/servers/{row.server_id}",
                 destination={"server_id": str(row.server_id)},
                 reason_code=_safe_reason_code(row.reason_code),
+                server_action=row.action if isinstance(row.action, str) else None,
             )
         model = VolumeBackup if kind is OperationKind.BACKUP else VolumeRestore
         row = await self.db.get(model, operation_id, populate_existing=True)
@@ -426,6 +429,54 @@ class RecoveryNotifier:
         except Exception as exc:
             logger.warning(
                 "Recovery system webhook deferred",
+                extra={
+                    "kind": kind.value,
+                    "operation_id": str(operation_id),
+                    "error_class": type(exc).__name__,
+                },
+            )
+        # Server-family counterpart for launch transitions, emitted under
+        # the same once-per-owner-notification gate as the recovery event
+        # above. Uncertain/reminder states and offline-update failures keep
+        # their prior server status, so they emit no server.* event; a
+        # completed delete is likewise covered by recovery.completed only.
+        try:
+            server_fields: tuple[str, str, str] | None = None
+            if kind is OperationKind.LAUNCH:
+                if event == RECOVERY_EVENT_COMPLETED:
+                    if target.server_action == "stop":
+                        server_fields = ("stopped", "stopped", "succeeded")
+                    elif target.server_action != "delete":
+                        server_fields = ("started", "running", "succeeded")
+                elif (
+                    event == RECOVERY_EVENT_ATTENTION
+                    and state == "failed"
+                    and target.server_action in ("create", "start", "restart")
+                ):
+                    server_fields = ("failed", "error", reason or "failed")
+            if server_fields is not None:
+                from app.services.system_webhook_service import (
+                    EVENT_SERVER_FAILED,
+                    EVENT_SERVER_STARTED,
+                    EVENT_SERVER_STOPPED,
+                    emit_server_system_webhook,
+                )
+
+                server_event = {
+                    "started": EVENT_SERVER_STARTED,
+                    "stopped": EVENT_SERVER_STOPPED,
+                    "failed": EVENT_SERVER_FAILED,
+                }[server_fields[0]]
+                await emit_server_system_webhook(
+                    self.db,
+                    server_event,
+                    server_id=target.destination.get("server_id"),
+                    state=server_fields[1],
+                    outcome_code=server_fields[2],
+                )
+        except Exception as exc:
+            logger.warning(
+                "Server system webhook deferred",
                 extra={
                     "kind": kind.value,
                     "operation_id": str(operation_id),

@@ -19,12 +19,16 @@ ciphertext, or the endpoint URL (which may embed a receiver token).
 Emission is post-commit and best-effort: ``emit_system_webhook`` enqueues
 one Celery delivery per matching active endpoint and never raises, so a
 broken endpoint or broker can never alter a committed job/recovery/alert
-result. Server lifecycle families are accepted in the filter but no server
-events are emitted yet (deferred; the server points are invasive).
+result. Server lifecycle events (``server.started``/``server.stopped``/
+``server.failed``) are emitted through ``emit_server_system_webhook`` from
+the NotificationService server helpers and the recovery launch
+transitions; their payloads carry only the server id, a bounded state, and
+a bounded outcome code (the delivery envelope adds the timestamp).
 """
 
 from __future__ import annotations
 
+import re
 import secrets
 import uuid
 from typing import Any
@@ -42,8 +46,7 @@ from app.services.webhook_service import WebhookUrlError, validate_webhook_url
 
 logger = get_logger(__name__)
 
-# System event names (prefix = family). Server events are reserved by the
-# filter but not emitted in this wave.
+# System event names (prefix = family).
 EVENT_JOB_COMPLETED = "job.completed"
 EVENT_JOB_CANCELLED = "job.cancelled"
 EVENT_JOB_RECOVERY_REQUIRED = "job.recovery_required"
@@ -51,7 +54,20 @@ EVENT_RECOVERY_ATTENTION = "recovery.attention"
 EVENT_RECOVERY_COMPLETED = "recovery.completed"
 EVENT_RECOVERY_REMINDER = "recovery.reminder"
 EVENT_ALERT_FIRED = "alert.fired"
+EVENT_SERVER_STARTED = "server.started"
+EVENT_SERVER_STOPPED = "server.stopped"
+EVENT_SERVER_FAILED = "server.failed"
 EVENT_TEST = "webhook.test"
+
+_SAFE_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,99}\Z")
+# Per-event (state, outcome_code) fallbacks for server payloads: free-text
+# reasons/errors from lifecycle callers never reach a payload verbatim.
+_SERVER_EVENT_DEFAULTS = {
+    EVENT_SERVER_STARTED: ("running", "running"),
+    EVENT_SERVER_STOPPED: ("stopped", "stopped"),
+    EVENT_SERVER_FAILED: ("error", "failed"),
+}
+_MAX_SERVER_ID_LENGTH = 255
 
 FAMILY_FIELDS = ("notify_jobs", "notify_servers", "notify_recovery", "notify_alerts")
 _MAX_NAME_LENGTH = 255
@@ -346,6 +362,49 @@ async def emit_system_webhook(db: AsyncSession, event_type: str, payload: dict[s
     return enqueued
 
 
+def _bounded_code(value: Any, fallback: str) -> str:
+    if isinstance(value, str) and _SAFE_CODE_RE.fullmatch(value):
+        return value
+    return fallback
+
+
+async def emit_server_system_webhook(
+    db: AsyncSession,
+    event_type: str,
+    *,
+    server_id: Any,
+    state: str | None = None,
+    outcome_code: str | None = None,
+) -> int:
+    """Enqueue a bounded ``server.*`` event; never raises.
+
+    The payload is exactly ``{server_id, state, outcome_code}``: no owner
+    id, server name, free-text reason/error, argv, env, or email material.
+    ``state``/``outcome_code`` values that are not safe reason codes fall
+    back to the event's defaults. Callers invoke this after their lifecycle
+    commit; a failure here never changes that committed result.
+    """
+    try:
+        defaults = _SERVER_EVENT_DEFAULTS.get(event_type) if isinstance(event_type, str) else None
+        if defaults is None or server_id is None:
+            return 0
+        bounded_id = str(server_id)
+        if not bounded_id or len(bounded_id) > _MAX_SERVER_ID_LENGTH:
+            return 0
+        payload = {
+            "server_id": bounded_id,
+            "state": _bounded_code(state, defaults[0]),
+            "outcome_code": _bounded_code(outcome_code, defaults[1]),
+        }
+        return await emit_system_webhook(db, event_type, payload)
+    except Exception as exc:
+        logger.warning(
+            "Server system webhook deferred",
+            extra={"event_type": str(event_type), "error_class": type(exc).__name__},
+        )
+        return 0
+
+
 __all__ = [
     "EVENT_ALERT_FIRED",
     "EVENT_JOB_CANCELLED",
@@ -354,9 +413,13 @@ __all__ = [
     "EVENT_RECOVERY_ATTENTION",
     "EVENT_RECOVERY_COMPLETED",
     "EVENT_RECOVERY_REMINDER",
+    "EVENT_SERVER_FAILED",
+    "EVENT_SERVER_STARTED",
+    "EVENT_SERVER_STOPPED",
     "EVENT_TEST",
     "SystemWebhookService",
     "decrypt_secret",
+    "emit_server_system_webhook",
     "emit_system_webhook",
     "generate_secret",
 ]
