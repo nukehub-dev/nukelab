@@ -14,6 +14,23 @@ section.
 
 ## [Unreleased]
 
+### Added
+
+- Shipped host-scheduled database backups: `scripts/systemd/` units (systemd
+  service/timer and a cron.d variant) run `./nukelabctl backup
+  --retention-days 30` daily. `backup` now verifies the plain-SQL dump header,
+  records and self-checks a sha256 sidecar, prunes expired routine and
+  pre-migration backups (never the newest), and records the last-success
+  epoch in `backups/.last-backup-success` plus an optional Prometheus textfile
+  gauge (`nukelab_backup_last_success`).
+- Monitoring coverage: generalized `NukeLabTargetDown` across all scrape
+  jobs, Celery queue-backlog, batch recovery/cleanup, and stale-backup alerts;
+  a provisioned **NukeLab Jobs & Recovery** Grafana dashboard (read-only
+  provider in the NukeLab folder); and an Alertmanager webhook alongside
+  email on the critical route (`ALERTMANAGER_WEBHOOK_URL`).
+- Hermetic shell regressions cover the signed-commit, base-image pinning,
+  base-image drift, backup, and monitoring-config helpers.
+
 ### Changed
 
 - Signed-commit CI now checks only the event range (pull-request base..head or
@@ -23,11 +40,6 @@ section.
 - Release attestation verification now covers all eight published images,
   including every environment image, and `scripts/bump-version.sh` prints a
   signed tag command (`git tag -s`).
-
-### Added
-
-- Hermetic shell regressions cover the signed-commit, base-image pinning, and
-  base-image drift helpers.
 
 ## [2.4.1] - 2026-12-12
 

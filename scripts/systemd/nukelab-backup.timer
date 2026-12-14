@@ -1,0 +1,16 @@
+# NukeLab scheduled database backup (systemd timer).
+#
+# Install alongside nukelab-backup.service (see that file's header), then:
+#   systemctl daemon-reload && systemctl enable --now nukelab-backup.timer
+
+[Unit]
+Description=Run NukeLab database backup daily
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+Unit=nukelab-backup.service
+
+[Install]
+WantedBy=timers.target

@@ -61,6 +61,17 @@ All files under `scripts/`, plus the top-level `nukelabctl` dispatcher.
   the snapshot when you have already arranged your own protection. `restore`
   stamps `head` by default; `--stamp <revision>` stamps the pre-migration
   revision recorded in a rollback snapshot filename.
+- `backup` (in `scripts/manage.d/backup.sh`) verifies the plain-SQL dump
+  (pg_dump header marker plus a `<dump>.sha256` sidecar that passes
+  `sha256sum -c`), records the success epoch in `backups/.last-backup-success`
+  and, when `NUKELAB_BACKUP_STATUS_DIR` is set, the Prometheus textfile gauge
+  `nukelab_backup_last_success` there. `--retention-days N` prunes routine and
+  pre-migration backups older than N days after a verified dump: the newest
+  backup is never deleted, in-retention pre-migration snapshots are kept,
+  sidecars are removed with their dump, and only file names are logged.
+  Scheduled backups are host units in `scripts/systemd/` (systemd
+  service/timer plus a cron.d variant, operator-installed); they are never
+  Celery tasks.
 
 ## Verification
 

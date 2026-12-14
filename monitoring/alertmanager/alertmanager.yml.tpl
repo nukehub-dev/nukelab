@@ -79,6 +79,12 @@ receivers:
         html: '{{ template "nukelab.email.html" . }}'
         headers:
           Subject: '[CRITICAL] {{ .GroupLabels.alertname }}'
+    # Webhook alongside email for the critical route. The URL is
+    # operator-configured (ALERTMANAGER_WEBHOOK_URL in .env); point it at
+    # your paging/chat bridge.
+    webhook_configs:
+      - url: '${ALERTMANAGER_WEBHOOK_URL}'
+        send_resolved: true
 
   - name: 'warning'
     email_configs:
