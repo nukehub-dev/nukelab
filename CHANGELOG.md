@@ -23,7 +23,12 @@ section.
   verification token (login is not gated on verification). OIDC ID tokens are
   verified against the provider JWKS, email-based account linking requires a
   verified email claim, and OAuth users store their real issuer/provider.
-
+- Programmatic batch-job access: API tokens can carry `jobs:read`, `jobs:submit`,
+  and `jobs:cancel` scopes for owner-only job routes (admin routes stay
+  JWT-only); owners can bulk-cancel up to 50 jobs with per-item results, admins
+  can bulk-cancel with one audited reason per job, and jobs can be
+  cloned/resubmitted with optional argv/runtime overrides (blocked while a job
+  needs operator verification).
 - `./nukelabctl upgrade` is a shipped controller for pinned upgrades: it runs
   the documented cutover phases (preflight, stage, drain, barrier, verified
   checkpoint, migrate, local readiness, public open) as a detached,

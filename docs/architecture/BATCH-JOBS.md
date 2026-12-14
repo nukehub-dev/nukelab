@@ -10,18 +10,25 @@ and no scoped secret injection.
 
 | Surface | Route | Requirement |
 |---|---|---|
-| Owner capabilities | `GET /api/jobs/capabilities` | JWT + `jobs:read_own` |
-| Eligible revisions | `GET /api/jobs/eligible-revisions` | JWT + `jobs:read_own` |
-| Submit | `POST /api/jobs` | JWT + `jobs:write_own`, submission enabled, cohort match, `Idempotency-Key` |
-| List/detail/logs | `GET /api/jobs`, `GET /api/jobs/{id}`, `GET /api/jobs/{id}/logs` | JWT + `jobs:read_own` |
-| Cancel | `POST /api/jobs/{id}/cancel` | JWT + `jobs:write_own` |
+| Owner capabilities | `GET /api/jobs/capabilities` | JWT or `jobs:read` API token + `jobs:read_own` |
+| Eligible revisions | `GET /api/jobs/eligible-revisions` | JWT or `jobs:read` API token + `jobs:read_own` |
+| Submit | `POST /api/jobs` | JWT or `jobs:submit` API token + `jobs:write_own`, submission enabled, cohort match, `Idempotency-Key` |
+| Clone/resubmit | `POST /api/jobs/{id}/clone` | JWT or `jobs:submit` API token + `jobs:write_own`; optional overrides, revalidated as a fresh submit |
+| List/detail/logs | `GET /api/jobs`, `GET /api/jobs/{id}`, `GET /api/jobs/{id}/logs` | JWT or `jobs:read` API token + `jobs:read_own` |
+| Cancel | `POST /api/jobs/{id}/cancel` | JWT or `jobs:cancel` API token + `jobs:write_own` |
+| Bulk cancel | `POST /api/jobs/bulk-cancel` | JWT or `jobs:cancel` API token + `jobs:write_own`; at most 50 deduped ids, per-item results |
 | Admin visibility | `GET /api/admin/jobs`, `GET /api/admin/jobs/{id}` | JWT + `ADMIN_ACCESS` + any of `jobs:read_all`, `jobs:access_others`, `operations:read_all` |
 | Safe admin cancel | `POST /api/admin/jobs/{id}/cancel` | JWT + `ADMIN_ACCESS` + (`jobs:write_all` or `operations:manage_all`) + bounded reason |
+| Admin bulk cancel | `POST /api/admin/jobs/bulk-cancel` | JWT + manage grant + bounded reason; one audit row per job |
 | Proof-only reconcile | `POST /api/admin/jobs/{id}/reconcile` | JWT + `ADMIN_ACCESS` + (`jobs:write_all` or `operations:manage_all`) + bounded reason |
 
-Owner routes are JWT-only; API-token authentication is not accepted. Foreign and
-unknown job IDs both return `job_not_found` (404). Disabling submission does not
-disable reads, logs, or cancellation.
+Owner routes accept JWT or an owner-bound API token with the matching scope
+(`jobs:read`, `jobs:submit`, or `jobs:cancel`); JWT bypasses scopes while RBAC
+still applies, and a token only ever acts on its owner's jobs. Admin routes
+remain JWT-only. Foreign and unknown job IDs both return `job_not_found` (404).
+Disabling submission does not disable reads, logs, or cancellation. Clone
+refuses `recovery_required` sources with 409 `recovery_required` so an
+unproven run is never duplicated. Saved job templates are not implemented.
 
 Jobs mirror the server cross-owner model: `jobs:read_all` grants sanitized
 cross-owner visibility, `jobs:write_all` grants cross-owner cancel/reconcile and

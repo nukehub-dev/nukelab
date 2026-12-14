@@ -36,7 +36,10 @@ import {
   jobStateLabel,
 } from '../../lib/batch-job'
 import { cn, formatBytes, formatDate, formatDuration } from '../../lib/utils'
+import { useState } from 'react'
 import { useCancelJob, useJobCapabilities, useJobDetail } from '../../hooks/use-jobs'
+import { canCloneJob, jobCloneBlockReason, jobInitialValuesFromDetail } from '../../lib/batch-job'
+import { NewJobDialog } from './new-job-dialog'
 import { usePageGuard } from '../../hooks/use-page-guard'
 import { useAuthStore, PERMISSIONS } from '../../stores/auth-store'
 import { useToastStore } from '../../stores/toast-store'
@@ -165,12 +168,17 @@ function OutcomeCard({
   canCancel,
   cancelPending,
   onCancel,
+  onClone,
+  canSubmit = false,
 }: {
   job: JobDetail
   canCancel: boolean
   cancelPending: boolean
   onCancel: () => void
+  onClone?: () => void
+  canSubmit?: boolean
 }) {
+  const cloneBlocked = jobCloneBlockReason(job)
   const reason = job.reason_message || jobReasonCopy(job.reason_code)
   const result = job.result
   return (
@@ -184,6 +192,19 @@ function OutcomeCard({
             </h2>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {onClone && (
+              <Button
+                variant="outline"
+                size="sm"
+                data-testid="job-submit-again"
+                disabled={!canSubmit || !canCloneJob(job)}
+                aria-describedby={cloneBlocked ? 'job-clone-blocked' : undefined}
+                onClick={onClone}
+              >
+                <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                Submit again
+              </Button>
+            )}
             {canCancel && (
               <Button
                 variant="outline"
@@ -198,6 +219,11 @@ function OutcomeCard({
               </Button>
             )}
           </div>
+          {cloneBlocked && (
+            <p id="job-clone-blocked" role="status" className="mt-2 text-xs text-amber-400">
+              {cloneBlocked}
+            </p>
+          )}
         </div>
 
         <p className="mt-2 max-w-3xl text-sm text-muted-foreground">
@@ -464,6 +490,8 @@ export function JobDetailView({ jobId }: { jobId: string }) {
   const detailEnabled = capabilities.data?.enabled === true
   const job = useJobDetail(jobId, detailEnabled)
   const cancelJob = useCancelJob()
+  const [cloneOpen, setCloneOpen] = useState(false)
+  const [cloneSession, setCloneSession] = useState(0)
   const { confirm, dialog } = useConfirmDialog()
 
   if (!allowed) return null
@@ -602,7 +630,25 @@ export function JobDetailView({ jobId }: { jobId: string }) {
             canCancel={canWrite && canCancelJob(job.data)}
             cancelPending={cancelJob.isPending}
             onCancel={() => void requestCancel(job.data!)}
+            canSubmit={canWrite && capabilities.data?.can_submit === true}
+            onClone={
+              canWrite
+                ? () => {
+                    setCloneSession((session) => session + 1)
+                    setCloneOpen(true)
+                  }
+                : undefined
+            }
           />
+          {capabilities.data && (
+            <NewJobDialog
+              key={`${ownerId ?? 'signed-out'}:${cloneSession}:${job.data.id}`}
+              open={cloneOpen}
+              onOpenChange={setCloneOpen}
+              capabilities={capabilities.data}
+              initialValues={jobInitialValuesFromDetail(job.data)}
+            />
+          )}
 
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
             <span className="inline-flex items-center gap-1">

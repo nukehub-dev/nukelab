@@ -6,6 +6,7 @@ import type { QueryClient } from '@tanstack/react-query'
 import {
   adminJobAccess,
   buildAdminJobsQuery,
+  bulkCancelAdminJobs,
   cancelAdminJob,
   fetchAdminJobs,
   reconcileAdminJob,
@@ -13,6 +14,7 @@ import {
 import { queryClient } from '../lib/api'
 import { useAuthStore } from '../stores/auth-store'
 import type {
+  AdminJobBulkCancelResponse,
   AdminJobCancelResult,
   AdminJobFilters,
   AdminJobPage,
@@ -81,6 +83,19 @@ export function useReconcileAdminJob() {
 interface CancelJobVariables {
   id: string
   reason: string
+}
+
+interface BulkCancelJobVariables {
+  ids: string[]
+  reason: string
+}
+
+export function useBulkCancelAdminJobs() {
+  const client = useQueryClient()
+  return useMutation<AdminJobBulkCancelResponse, Error, BulkCancelJobVariables>({
+    mutationFn: ({ ids, reason }) => bulkCancelAdminJobs(ids, reason),
+    onSuccess: () => invalidateAdminJobData(client),
+  })
 }
 
 /** Cancellation is server-owned; the list refreshes instead of patching locally. */

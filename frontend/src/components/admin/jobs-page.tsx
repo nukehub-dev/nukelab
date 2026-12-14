@@ -7,9 +7,19 @@ import { ResourcePageLayout } from '../layout/resource-page-layout'
 import { Button } from '../ui/button'
 import { Select, SelectItem } from '../ui/select'
 import { AdminJobsTable } from './jobs-table'
-import { AdminJobCancelDialog, AdminJobCancelOutcome } from './job-cancel-dialog'
+import {
+  AdminJobBulkCancelDialog,
+  AdminJobBulkCancelOutcome,
+  AdminJobCancelDialog,
+  AdminJobCancelOutcome,
+} from './job-cancel-dialog'
 import { AdminJobReconcileDialog, AdminJobReconcileOutcome } from './job-reconcile-dialog'
-import { useAdminJobs, useCancelAdminJob, useReconcileAdminJob } from '../../hooks/use-admin-jobs'
+import {
+  useAdminJobs,
+  useBulkCancelAdminJobs,
+  useCancelAdminJob,
+  useReconcileAdminJob,
+} from '../../hooks/use-admin-jobs'
 import { useDataTable } from '../../hooks/use-data-table'
 import { usePageGuard } from '../../hooks/use-page-guard'
 import {
@@ -27,6 +37,7 @@ import {
 import { PERMISSIONS, useAuthStore } from '../../stores/auth-store'
 import { useThemeStore } from '../../stores/theme-store'
 import type {
+  AdminJobBulkCancelResponse,
   AdminJobCancelResult,
   AdminJobEntry,
   AdminJobFilters,
@@ -75,6 +86,10 @@ export function AdminJobsPageContent() {
   )
   const reconcile = useReconcileAdminJob()
   const cancel = useCancelAdminJob()
+  const bulkCancel = useBulkCancelAdminJobs()
+  const [bulkEntries, setBulkEntries] = useState<AdminJobEntry[]>([])
+  const [bulkResult, setBulkResult] = useState<AdminJobBulkCancelResponse | null>(null)
+  const [bulkError, setBulkError] = useState<AdminJobErrorInfo | null>(null)
   const [reconcileEntry, setReconcileEntry] = useState<AdminJobEntry | null>(null)
   const [reconcileResult, setReconcileResult] = useState<AdminJobReconcileResult | null>(null)
   const [reconcileError, setReconcileError] = useState<AdminJobErrorInfo | null>(null)
@@ -141,6 +156,39 @@ export function AdminJobsPageContent() {
         onError: (mutationError) => {
           setCancelResult(null)
           setCancelError(adminJobCancelErrorInfo(mutationError))
+        },
+      }
+    )
+  }
+
+  const openBulkCancel = (selected: AdminJobEntry[]) => {
+    const cancellable = selected.filter((entry) => entry.can_cancel)
+    if (!canManage || cancellable.length === 0) return
+    bulkCancel.reset()
+    setBulkError(null)
+    setBulkEntries(cancellable)
+  }
+
+  const closeBulkCancel = () => {
+    if (bulkCancel.isPending) return
+    setBulkEntries([])
+    setBulkError(null)
+  }
+
+  const submitBulkCancel = (reason: string) => {
+    if (bulkEntries.length === 0) return
+    setBulkError(null)
+    bulkCancel.mutate(
+      { ids: bulkEntries.map((entry) => entry.id), reason },
+      {
+        onSuccess: (result) => {
+          setBulkError(null)
+          setBulkResult(result)
+          setBulkEntries([])
+        },
+        onError: (mutationError) => {
+          setBulkResult(null)
+          setBulkError(adminJobCancelErrorInfo(mutationError))
         },
       }
     )
@@ -218,6 +266,10 @@ export function AdminJobsPageContent() {
 
         {cancelResult && (
           <AdminJobCancelOutcome result={cancelResult} onDismiss={() => setCancelResult(null)} />
+        )}
+
+        {bulkResult && (
+          <AdminJobBulkCancelOutcome result={bulkResult} onDismiss={() => setBulkResult(null)} />
         )}
 
         {reconcileResult && (
@@ -306,6 +358,7 @@ export function AdminJobsPageContent() {
           onRetry={() => void refetch()}
           onCancel={openCancel}
           onReconcile={openReconcile}
+          onBulkCancel={openBulkCancel}
           density={density}
         />
       </ResourcePageLayout>
@@ -317,6 +370,16 @@ export function AdminJobsPageContent() {
           error={cancelError}
           onSubmit={submitCancel}
           onClose={closeCancel}
+        />
+      )}
+
+      {bulkEntries.length > 0 && (
+        <AdminJobBulkCancelDialog
+          entries={bulkEntries}
+          busy={bulkCancel.isPending}
+          error={bulkError}
+          onSubmit={submitBulkCancel}
+          onClose={closeBulkCancel}
         />
       )}
 

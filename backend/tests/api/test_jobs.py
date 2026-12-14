@@ -31,16 +31,17 @@ def enabled_jobs(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_job_routes_require_jwt(client, api_token):
+async def test_job_routes_require_auth_and_jobs_read_scope(client, api_token):
     unauthenticated = await client.get("/api/jobs/capabilities")
     assert unauthenticated.status_code == 401
 
+    # The default fixture token carries servers scopes only, not jobs:read.
     api_token_response = await client.get(
         "/api/jobs/capabilities",
         headers=auth_headers(api_token.raw_token),
     )
     assert api_token_response.status_code == 403
-    assert "JWT" in api_token_response.json()["detail"]
+    assert "jobs:read" in api_token_response.json()["detail"]
 
 
 @pytest.mark.asyncio

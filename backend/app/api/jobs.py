@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: 2023-2026 NukeHub Developers
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Owner-only single-run batch job routes. JWT authentication is mandatory."""
+"""Owner batch job routes.
+
+JWT clients keep the existing RBAC behaviour. API-token clients are bound to
+the token owner and must additionally carry the per-route scope
+(``jobs:read`` / ``jobs:submit`` / ``jobs:cancel``); ``require_scopes``
+bypasses JWT callers, so interactive sessions are unaffected.
+"""
 
 import uuid
 from typing import Annotated
@@ -9,13 +15,16 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.auth import require_jwt_auth
+from app.api.auth import require_scopes
 from app.core.permissions import Permission
 from app.core.security import has_permission
 from app.db.session import get_db
 from app.dependencies import get_current_active_user
 from app.models.user import User
 from app.schemas.batch_job import (
+    BatchJobBulkCancelRequest,
+    BatchJobBulkCancelResponse,
+    BatchJobCloneRequest,
     BatchJobDetail,
     BatchJobListResponse,
     BatchJobSubmitRequest,
@@ -25,7 +34,7 @@ from app.schemas.batch_job import (
 )
 from app.services.batch_job_service import BatchJobService, JobError
 
-router = APIRouter(dependencies=[Depends(require_jwt_auth())])
+router = APIRouter()
 
 
 def _require_job_permission(permission: str):
@@ -53,8 +62,12 @@ read_user = Annotated[User, Depends(_require_job_permission(Permission.JOBS_READ
 write_user = Annotated[User, Depends(_require_job_permission(Permission.JOBS_WRITE_OWN))]
 db_session = Annotated[AsyncSession, Depends(get_db)]
 
+read_scope = Depends(require_scopes("jobs:read"))
+submit_scope = Depends(require_scopes("jobs:submit"))
+cancel_scope = Depends(require_scopes("jobs:cancel"))
 
-@router.get("/capabilities", response_model=JobCapabilitiesResponse)
+
+@router.get("/capabilities", response_model=JobCapabilitiesResponse, dependencies=[read_scope])
 async def job_capabilities(
     current_user: read_user,
     db: db_session,
@@ -62,7 +75,9 @@ async def job_capabilities(
     return await BatchJobService(db).capabilities(current_user)
 
 
-@router.get("/eligible-revisions", response_model=EligibleRevisionsResponse)
+@router.get(
+    "/eligible-revisions", response_model=EligibleRevisionsResponse, dependencies=[read_scope]
+)
 async def eligible_revisions(
     current_user: read_user,
     db: db_session,
@@ -70,7 +85,7 @@ async def eligible_revisions(
     return await BatchJobService(db).eligible_revisions(current_user)
 
 
-@router.post("", response_model=BatchJobDetail, status_code=202)
+@router.post("", response_model=BatchJobDetail, status_code=202, dependencies=[submit_scope])
 async def submit_job(
     request: BatchJobSubmitRequest,
     response: Response,
@@ -87,7 +102,20 @@ async def submit_job(
     return detail
 
 
-@router.get("", response_model=BatchJobListResponse)
+@router.post(
+    "/bulk-cancel",
+    response_model=BatchJobBulkCancelResponse,
+    dependencies=[cancel_scope],
+)
+async def bulk_cancel_jobs(
+    request: BatchJobBulkCancelRequest,
+    current_user: write_user,
+    db: db_session,
+) -> BatchJobBulkCancelResponse:
+    return await BatchJobService(db).bulk_cancel(current_user, request.job_ids)
+
+
+@router.get("", response_model=BatchJobListResponse, dependencies=[read_scope])
 async def list_jobs(
     current_user: read_user,
     db: db_session,
@@ -106,7 +134,7 @@ async def list_jobs(
         raise _http_error(exc) from exc
 
 
-@router.get("/{job_id}", response_model=BatchJobDetail)
+@router.get("/{job_id}", response_model=BatchJobDetail, dependencies=[read_scope])
 async def get_job(
     job_id: uuid.UUID,
     current_user: read_user,
@@ -118,7 +146,7 @@ async def get_job(
         raise _http_error(exc) from exc
 
 
-@router.post("/{job_id}/cancel", response_model=BatchJobDetail)
+@router.post("/{job_id}/cancel", response_model=BatchJobDetail, dependencies=[cancel_scope])
 async def cancel_job(
     job_id: uuid.UUID,
     current_user: write_user,
@@ -130,7 +158,32 @@ async def cancel_job(
         raise _http_error(exc) from exc
 
 
-@router.get("/{job_id}/logs", response_model=JobLogsResponse)
+@router.post(
+    "/{job_id}/clone",
+    response_model=BatchJobDetail,
+    status_code=202,
+    dependencies=[submit_scope],
+)
+async def clone_job(
+    job_id: uuid.UUID,
+    response: Response,
+    current_user: write_user,
+    db: db_session,
+    request: BatchJobCloneRequest | None = None,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> BatchJobDetail:
+    try:
+        detail = await BatchJobService(db).clone(
+            current_user, job_id, request, idempotency_key=idempotency_key
+        )
+    except JobError as exc:
+        raise _http_error(exc) from exc
+    if detail.replayed:
+        response.status_code = 200
+    return detail
+
+
+@router.get("/{job_id}/logs", response_model=JobLogsResponse, dependencies=[read_scope])
 async def job_logs(
     job_id: uuid.UUID,
     current_user: read_user,

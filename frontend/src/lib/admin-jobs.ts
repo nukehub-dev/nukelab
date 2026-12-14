@@ -6,6 +6,7 @@ import { formatHeartbeatAge } from './admin-operations'
 import { formatDate, formatRelativeTime, parseUtcDate } from './utils'
 import { PERMISSIONS } from '../stores/auth-store'
 import type {
+  AdminJobBulkCancelResponse,
   AdminJobCancelOutcome,
   AdminJobCancelResult,
   AdminJobEntry,
@@ -468,6 +469,10 @@ export function adminJobCancelPath(id: string): string {
   return `/admin/jobs/${encodeURIComponent(id)}/cancel`
 }
 
+export function adminJobBulkCancelPath(): string {
+  return `/admin/jobs/bulk-cancel`
+}
+
 export function fetchAdminJobs(filters: AdminJobFilters = {}): Promise<AdminJobPage> {
   return api.get<AdminJobPage>(adminJobsPath(filters)).then((page) => sanitizeAdminJobPage(page))
 }
@@ -798,6 +803,67 @@ export async function cancelAdminJob(id: string, reason: string): Promise<AdminJ
   try {
     const body = await api.post<unknown>(adminJobCancelPath(id), { reason: normalized })
     return sanitizeAdminJobCancelResult(body)
+  } catch (error) {
+    if (error instanceof AdminJobCancelRequestError) throw error
+    const code = jobErrorCode(error)
+    const status = jobErrorStatus(error)
+    throw new AdminJobCancelRequestError(adminJobCancelErrorMessage(code, status), status, code)
+  }
+}
+
+export function sanitizeAdminJobBulkCancelResult(value: unknown): AdminJobBulkCancelResponse {
+  const record = asRecord(value)
+  if (!record || !Array.isArray(record.results)) throw invalidCancelResponse()
+  const results = record.results.map((raw) => {
+    const item = asRecord(raw)
+    const jobId = isAdminJobReference(item?.job_id) ? String(item.job_id) : ''
+    return {
+      job_id: jobId,
+      status: item?.status === 'failed' ? ('failed' as const) : ('ok' as const),
+      error: safeAdminJobCode(item?.error),
+      outcome: safeAdminJobCode(item?.outcome),
+      applied: item?.applied === true,
+      already_terminal: item?.already_terminal === true,
+    }
+  })
+  const succeeded = results.filter((r) => r.status === 'ok').map((r) => r.job_id)
+  const failed = results
+    .filter((r) => r.status === 'failed')
+    .map((r) => ({ job_id: r.job_id, error: r.error ?? 'cancellation_failed' }))
+  return {
+    results,
+    succeeded,
+    failed,
+    total: results.length,
+    success_count: succeeded.length,
+    failure_count: failed.length,
+  }
+}
+
+/** Bulk-cancel only server-marked cancellable rows, one reason for all. */
+export async function bulkCancelAdminJobs(
+  ids: string[],
+  reason: string
+): Promise<AdminJobBulkCancelResponse> {
+  const unique = [...new Set(ids.filter(isAdminJobReference))].slice(0, 50)
+  if (unique.length === 0) {
+    throw new AdminJobCancelRequestError(
+      'Select at least one cancellable job.',
+      422,
+      'invalid_job_reference'
+    )
+  }
+  const normalized = normalizeAdminJobReason(reason)
+  const validation = adminJobReasonValidationError(normalized)
+  if (validation) {
+    throw new AdminJobCancelRequestError(validation, 422, 'invalid_reason')
+  }
+  try {
+    const body = await api.post<unknown>(adminJobBulkCancelPath(), {
+      job_ids: unique,
+      reason: normalized,
+    })
+    return sanitizeAdminJobBulkCancelResult(body)
   } catch (error) {
     if (error instanceof AdminJobCancelRequestError) throw error
     const code = jobErrorCode(error)

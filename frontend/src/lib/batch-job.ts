@@ -157,6 +157,8 @@ const JOB_ERROR_COPY: Record<string, string> = {
   volume_busy: 'The selected work volume is busy with another operation.',
   job_limit_reached: 'You already have the maximum number of active or queued jobs.',
   job_not_cancellable: 'This job can no longer be cancelled.',
+  recovery_required:
+    'This job needs operator verification before it can be submitted again. Do not submit a duplicate until it is reconciled.',
   runtime_unverifiable: 'The runtime outcome could not be verified.',
   cohort_not_allowed:
     'Batch jobs are limited to an approved pilot cohort. Contact an administrator.',
@@ -303,6 +305,40 @@ export function jobProofLabel(proof: string | null | undefined): string {
 export function canCancelJob(job: { state: JobState; can_cancel?: boolean | null }): boolean {
   if (typeof job.can_cancel === 'boolean') return job.can_cancel
   return job.state === 'queued' || job.state === 'starting' || job.state === 'running'
+}
+
+/**
+ * A job can be submitted again unless its outcome still needs operator
+ * verification. Cloning a recovery-required job could duplicate a run whose
+ * runtime state is unproven, so it stays blocked with an explanation.
+ */
+export function canCloneJob(job: { state: JobState }): boolean {
+  return job.state !== 'recovery_required'
+}
+
+export function jobCloneBlockReason(job: { state: JobState }): string | null {
+  return job.state === 'recovery_required'
+    ? 'Submit again is blocked until an operator verifies this job. Do not submit a duplicate.'
+    : null
+}
+
+/** Prefill values for the new-job dialog derived from a job detail payload. */
+export function jobInitialValuesFromDetail(job: {
+  name: string
+  environment: { revision_id: string }
+  plan: { id: string }
+  volume: { id: string } | null
+  argv: readonly string[]
+  limits: { max_runtime_seconds: number }
+}): CreateJobRequest {
+  return {
+    name: job.name,
+    revision_id: job.environment.revision_id,
+    plan_id: job.plan.id,
+    volume_id: job.volume?.id ?? '',
+    argv: [...job.argv],
+    max_runtime_seconds: job.limits.max_runtime_seconds,
+  }
 }
 
 export function jobPollInterval(

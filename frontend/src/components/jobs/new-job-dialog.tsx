@@ -93,6 +93,21 @@ function emptyForm(capabilities: JobCapabilities): JobFormState {
   }
 }
 
+function formFromInitialValues(initial: CreateJobRequest): JobFormState {
+  const runtime = jobRuntimeDisplay(initial.max_runtime_seconds)
+  const argv = initial.argv ?? []
+  return {
+    name: initial.name ?? '',
+    revisionId: initial.revision_id ?? '',
+    planId: initial.plan_id ?? '',
+    volumeId: initial.volume_id ?? '',
+    executable: argv[0] ?? '',
+    argsText: argv.slice(1).join('\n'),
+    runtimeValue: runtime.value,
+    runtimeUnit: runtime.unit,
+  }
+}
+
 function FieldMessage({ id, message }: { id: string; message?: string }) {
   if (!message) return null
   return (
@@ -128,10 +143,12 @@ export function NewJobDialog({
   open,
   onOpenChange,
   capabilities,
+  initialValues = null,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   capabilities: JobCapabilities
+  initialValues?: CreateJobRequest | null
 }) {
   const navigate = useNavigate()
   const user = useAuthStore((state) => state.user)
@@ -194,7 +211,9 @@ export function NewJobDialog({
     : plans.length === 1
       ? plans[0].id
       : ''
-  const [form, setForm] = useState<JobFormState>(() => emptyForm(capabilities))
+  const [form, setForm] = useState<JobFormState>(() =>
+    initialValues ? formFromInitialValues(initialValues) : emptyForm(capabilities)
+  )
   const [fieldErrors, setFieldErrors] = useState<Partial<Record<JobFormField, string>>>({})
   const [formError, setFormError] = useState<string | null>(null)
   const keyRef = useRef<{ key: string | null; signature: string | null }>({
@@ -416,11 +435,12 @@ export function NewJobDialog({
         <DialogHeader>
           <DialogTitle id={titleId} className="flex items-center gap-2">
             <Terminal className="h-4 w-4 text-primary" aria-hidden="true" />
-            New job
+            {initialValues ? 'Submit again' : 'New job'}
           </DialogTitle>
           <DialogDescription id={descriptionId}>
-            Run one noninteractive command in an approved environment using an owned private volume.
-            The backend rechecks every choice before queueing.
+            {initialValues
+              ? 'Prefilled from the previous job. Review every choice — the backend rechecks each one before queueing.'
+              : 'Run one noninteractive command in an approved environment using an owned private volume. The backend rechecks every choice before queueing.'}
           </DialogDescription>
         </DialogHeader>
 

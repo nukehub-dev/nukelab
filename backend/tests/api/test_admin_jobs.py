@@ -960,6 +960,7 @@ async def test_admin_jobs_exposes_only_proof_backed_mutations(client, admin_toke
         "/admin/jobs/{job_id}",
         "/admin/jobs/{job_id}/cancel",
         "/admin/jobs/{job_id}/reconcile",
+        "/admin/jobs/bulk-cancel",
     }
     assert job_routes["/admin/jobs/{job_id}/reconcile"].methods == {"POST"}
     assert job_routes["/admin/jobs/{job_id}/cancel"].methods == {"POST"}

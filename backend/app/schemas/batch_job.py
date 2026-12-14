@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 JobState = Literal[
     "queued",
@@ -66,6 +66,35 @@ class EligibleRevision(BaseModel):
 
 class EligibleRevisionsResponse(BaseModel):
     items: list[EligibleRevision]
+
+
+MAX_BULK_CANCEL_IDS = 50
+
+
+class BatchJobBulkCancelRequest(BaseModel):
+    job_ids: list[UUID] = Field(min_length=1, max_length=MAX_BULK_CANCEL_IDS)
+
+
+class BatchJobBulkCancelItem(BaseModel):
+    job_id: UUID
+    status: Literal["ok", "failed"]
+    error: str | None = None
+    outcome: str | None = None
+
+
+class BatchJobBulkCancelResponse(BaseModel):
+    results: list[BatchJobBulkCancelItem]
+    succeeded: list[str] = Field(default_factory=list)
+    failed: list[dict[str, str]] = Field(default_factory=list)
+    total: int
+    success_count: int
+    failure_count: int
+
+
+class BatchJobCloneRequest(BaseModel):
+    name: str | None = None
+    argv: list[str] | None = None
+    max_runtime_seconds: int | None = None
 
 
 class BatchJobSubmitRequest(BaseModel):

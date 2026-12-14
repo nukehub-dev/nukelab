@@ -28,9 +28,11 @@ import {
   adminJobStatePresentation,
   cancelAdminJob,
   adminJobVolumeLabel,
+  adminJobBulkCancelPath,
   adminJobsLoadErrorInfo,
   adminJobsPath,
   buildAdminJobsQuery,
+  bulkCancelAdminJobs,
   canSubmitAdminJobReason,
   emptyAdminJobSummary,
   fetchAdminJobs,
@@ -39,6 +41,7 @@ import {
   normalizeAdminJobReason,
   reconcileAdminJob,
   safeAdminJobCode,
+  sanitizeAdminJobBulkCancelResult,
   sanitizeAdminJobCancelResult,
   sanitizeAdminJobEntry,
   sanitizeAdminJobPage,
@@ -575,6 +578,54 @@ describe('admin jobs cancel', () => {
 
     expect(error).toMatchObject({ status: 422, code: 'invalid_reason' })
     expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('bulk cancel dedupes ids, posts one reason, and sanitizes mixed results', async () => {
+    const otherId = '33333333-3333-4333-8333-333333333333'
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({
+        results: [
+          {
+            job_id: jobId,
+            status: 'ok',
+            error: null,
+            outcome: 'cancelled',
+            applied: true,
+            already_terminal: false,
+          },
+          {
+            job_id: otherId,
+            status: 'failed',
+            error: 'job_not_cancellable',
+            outcome: null,
+            applied: false,
+            already_terminal: false,
+          },
+        ],
+        succeeded: [jobId],
+        failed: [{ job_id: otherId, error: 'job_not_cancellable' }],
+        total: 2,
+        success_count: 1,
+        failure_count: 1,
+      })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const result = await bulkCancelAdminJobs([jobId, jobId, otherId], 'operator bulk stop reason')
+
+    expect(adminJobBulkCancelPath()).toBe('/admin/jobs/bulk-cancel')
+    expect(fetchMock.mock.calls[0][0]).toBe(`/api/admin/jobs/bulk-cancel`)
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      job_ids: [jobId, otherId],
+      reason: 'operator bulk stop reason',
+    })
+    expect(result.success_count).toBe(1)
+    expect(result.failure_count).toBe(1)
+    expect(result.results[1].error).toBe('job_not_cancellable')
+    expect(
+      sanitizeAdminJobBulkCancelResult({ results: [{ job_id: jobId, status: 'ok' }] }).results[0]
+        .status
+    ).toBe('ok')
   })
 })
 
