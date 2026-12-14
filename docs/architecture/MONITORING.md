@@ -109,6 +109,7 @@ operation, image, and executor identifiers are never labels.
 | Operation health | `nukelab_operations_active{kind}`, `nukelab_operations_recovery_required{kind}`, `nukelab_operations_stalled{kind}` | Active launch/backup/restore work, proof-blocked work, and stale operation heartbeats |
 | Recovery scan | `nukelab_recovery_scan_last_success_timestamp_seconds`, `nukelab_recovery_scan_duration_seconds`, `nukelab_recovery_scan_last_report{result}` | Last error-free scan, its duration, and scanned/finalized/deferred/errors counters |
 | Registry verification | `nukelab_registry_verification_policy{policy}`, `nukelab_registry_local_only_revisions`, `nukelab_registry_templates_without_verified_revision` | Active policy and coverage gaps in verified revisions |
+| Batch jobs | `nukelab_batch_jobs_queued`, `nukelab_batch_jobs_active`, `nukelab_batch_jobs_recovery_required`, `nukelab_batch_jobs_cleanup_pending` | Queued/active batch jobs, jobs whose runtime outcome needs operator inspection, and terminal jobs still awaiting container cleanup |
 
 The reconciler runs in the Celery process, but `/api/metrics` is served by the
 backend. Scan freshness and counters are therefore persisted in the bounded
@@ -117,7 +118,8 @@ the gauges are visible across processes.
 
 The `nukelab-recovery` alert group covers missing fresh workers, stale worker
 heartbeats, stale recovery scans, long-standing recovery-required or stalled
-operations, and registry-verification gaps. These alerts are inspection triggers,
+operations, registry-verification gaps, and batch jobs stuck in
+`recovery_required` or awaiting cleanup. These alerts are inspection triggers,
 not automatic cleanup: follow the recovery investigation flow in
 [OPERATIONS.md](../operations/OPERATIONS.md#113-investigating-uncertain-work)
 and never release a reservation from an alert alone.
@@ -126,7 +128,10 @@ and never release a reservation from an alert alone.
 
 ## Grafana Dashboards
 
-Two dashboards are provisioned automatically:
+Three dashboards are provisioned automatically under the **NukeLab** folder.
+The dashboard provider is read-only (`editable: false`): change dashboards by
+editing the JSON files under `monitoring/grafana/provisioning/dashboards/` in
+git, not in the Grafana UI.
 
 - **NukeLab API Performance** (`nukelab-api`)
   RPS, error rate, p50/p95/p99 latency, status-code breakdown, top slowest
@@ -135,6 +140,11 @@ Two dashboards are provisioned automatically:
 - **NukeLab Infrastructure** (`nukelab-infrastructure`)
   Backend memory, Postgres connections/transactions/database size, Redis
   memory/clients, volume filesystem usage, business metrics, Celery throughput.
+
+- **NukeLab Jobs & Recovery** (`nukelab-jobs-recovery`)
+  Batch job queued/active/recovery-required/cleanup-pending gauges, recovery
+  operations by kind, worker heartbeats by state, recovery-scan freshness,
+  Celery queue depth, and database-backup freshness.
 
 They appear under *Dashboards → Browse* after Grafana starts.
 
@@ -265,19 +275,31 @@ skewed earlier benchmarks.
 
 ## Adding Alerts
 
-Grafana alerting can be configured through the UI or by adding provisioning
-files under `monitoring/grafana/provisioning/alerting/`; dashboard and
-datasource provisioning already live under `monitoring/grafana/provisioning/`.
-A typical starting rule:
+Shipped alerts are **Prometheus rules**, not Grafana UI rules. Add or change
+alerts in `monitoring/prometheus/rules/nukelab.yml.tpl`, then regenerate with
+`./scripts/generate-prometheus-config.sh` (or restart via `nukelabctl`, which
+regenerates configs automatically). Do not hand-edit the generated
+`nukelab.generated.yml`. Grafana is used for dashboards only: its dashboard
+provider is read-only (`editable: false`), and no Grafana-side alert rules are
+provisioned — Alertmanager receives every alert Prometheus fires.
 
-- **High error rate**: `rate(nukelab_http_requests_total{status_code=~"5.."}[1m]) /
-  rate(nukelab_http_requests_total[1m]) > 0.05`
+Two shipped rules illustrate the patterns:
 
-- **High p99 latency**: `histogram_quantile(0.99, sum(rate(...) by (le))) > 1.0`
-  over all non-server paths plus every GET — server *write* endpoints
+- **High error rate** (`NukeLabHighErrorRate`):
+  `sum(rate(nukelab_http_requests_total{status_code=~"5.."}[5m])) /
+  sum(rate(nukelab_http_requests_total[5m])) > 0.05` for 2 minutes.
+
+- **High p99 latency** (`NukeLabHighLatency`):
+  `histogram_quantile(0.99, sum(rate(...) by (le))) > 1.0` over all
+  non-server paths plus every GET — server *write* endpoints
   (create/update/delete/start/stop/restart) are excluded because they
   legitimately take seconds waiting on the container runtime and readiness
   probes. The method-aware filter keeps the busy server-list GET in the SLI.
+
+Guard new expressions against division by zero and missing series (for
+example, a `> 0` denominator guard or an explicit label filter), and keep
+label sets bounded — never add user, server, operation, or image identifiers
+as labels.
 
 ---
 
@@ -336,6 +358,9 @@ The generated config (`monitoring/alertmanager/alertmanager.generated.yml`) is
 produced from `monitoring/alertmanager/alertmanager.yml.tpl` by `nukelabctl`.
 Adjust environment variables (e.g., `ALERTMANAGER_EMAIL_TO`, `SMTP_*`) or edit
 the template to change receivers (Slack, PagerDuty, email, Discord, etc.).
+The critical route fans out to both email and a webhook POST to
+`ALERTMANAGER_WEBHOOK_URL` (set it to your paging/chat bridge); point it at a
+real endpoint before relying on webhook delivery.
 
 Included alert rules live in `monitoring/prometheus/rules/nukelab.generated.yml`, generated from `monitoring/prometheus/rules/nukelab.yml.tpl` by `scripts/generate-prometheus-config.sh`. Edit the template and run `./scripts/generate-prometheus-config.sh` (or `./nukelabctl start`, which regenerates configs automatically) rather than editing the generated file directly.
 
@@ -343,13 +368,23 @@ Included alert rules live in `monitoring/prometheus/rules/nukelab.generated.yml`
 |-------|---------|
 | `NukeLabHighErrorRate` | 5xx rate > 5% for 2 minutes |
 | `NukeLabHighLatency` | p99 latency > 1s for 3 minutes (excludes server write endpoints — create/update/delete/start/stop/restart wait on the container runtime; read endpoints stay in the SLI) |
-| `NukeLabTargetDown` | backend scrape target down for 1 minute |
+| `NukeLabTargetDown` | any scrape target (`up{job=~".+"} == 0`, covering backend/postgres/redis/node/celery/pgbouncer jobs) down for 1 minute |
 | `NukeLabContainerStatusLookupFailures` | container runtime status lookups failing for 2 minutes (servers could appear stopped while still running) |
-| `NukeLabPostgresConnectionsHigh` | Postgres connections > 80% of max |
-| `NukeLabPostgresDatabaseGrowth` | Postgres database predicted to exceed 80% of the backing filesystem within 24 hours |
-| `NukeLabRedisMemoryHigh` | Redis memory > 85% of max |
-| `NukeLabRedisMaxMemoryNotSet` | Redis has no `maxmemory` limit configured |
-| `NukeLabFilesystemSpaceLow` | Host filesystem backing Postgres/Redis/volumes > 80% full |
+| `NukeLabPostgresConnectionsHigh` | Postgres connections > 80% of max for 5 minutes |
+| `NukeLabRedisMemoryHigh` | Redis memory > 85% of max for 5 minutes |
+| `NukeLabRedisMaxMemoryNotSet` | Redis has no `maxmemory` limit configured for 5 minutes |
+| `NukeLabFilesystemSpaceLow` | Host filesystem backing Postgres/Redis/volumes > 80% full for 5 minutes |
+| `NukeLabPostgresDatabaseGrowth` | Postgres database predicted to exceed 80% of the backing filesystem within 24 hours, sustained for 15 minutes |
+| `NukeLabCeleryQueueBacklog` | `sum(celery_queue_length) > 100` for 15 minutes |
+| `NukeLabRecoveryNoFreshWorkers` | no fresh worker heartbeats while executors are registered, for 2 minutes |
+| `NukeLabRecoveryWorkerHeartbeatsStale` | any stale worker heartbeat for 5 minutes |
+| `NukeLabRecoveryScanStale` | no error-free recovery scan within two scan intervals, for 1 minute |
+| `NukeLabOperationsRecoveryRequired` | active operations requiring recovery for 15 minutes |
+| `NukeLabOperationsStalled` | active operations with a stale operation heartbeat for 10 minutes |
+| `NukeLabRegistryVerificationGaps` | local-only/unverified registry coverage gaps under the active policy, for 15 minutes |
+| `NukeLabBatchJobsRecoveryRequired` | `nukelab_batch_jobs_recovery_required > 0` for 15 minutes |
+| `NukeLabBatchJobsCleanupPending` | `nukelab_batch_jobs_cleanup_pending > 0` for 30 minutes |
+| `NukeLabBackupStale` | `time() - nukelab_backup_last_success > 90000` (25h) for 5 minutes; requires the node-exporter textfile collector to scrape the gauge `./nukelabctl backup` writes when `NUKELAB_BACKUP_STATUS_DIR` is set — without it the rule has no series and does not fire |
 
 ---
 

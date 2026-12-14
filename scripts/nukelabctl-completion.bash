@@ -25,7 +25,7 @@ _manage_sh_complete() {
 
 	# Options that take a value — complete the value, not an option name.
 	case "$prev" in
-	--tail | -n | --timeout | -t | -k | --expected-version)
+	--tail | -n | --timeout | -t | -k | --expected-version | --retention-days)
 		return
 		;;
 	--overlay | -o)
@@ -123,7 +123,14 @@ _manage_sh_complete() {
 	update)
 		COMPREPLY=($(compgen -W "--cache --build ${global_flags[*]}" -- "$cur"))
 		;;
-	pull | e2e | db-shell | backup | selftest | install-completion | help | security | init-user-auth-keys | rotate-user-auth-key | cleanup-user-auth-keys)
+	backup)
+		if [[ "$cur" == -* ]]; then
+			COMPREPLY=($(compgen -W "--retention-days ${global_flags[*]}" -- "$cur"))
+		else
+			COMPREPLY=($(compgen -W "${global_flags[*]}" -- "$cur"))
+		fi
+		;;
+	pull | e2e | db-shell | selftest | install-completion | help | security | init-user-auth-keys | rotate-user-auth-key | cleanup-user-auth-keys)
 		COMPREPLY=($(compgen -W "${global_flags[*]}" -- "$cur"))
 		;;
 	db-migrate)

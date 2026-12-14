@@ -1,0 +1,28 @@
+# NukeLab scheduled database backup (systemd service).
+#
+# Backups run from a host timer, not from a Celery task: ./nukelabctl backup
+# dumps through the running Postgres container on this host. See
+# docs/operations/BACKUP-RESTORE.md section 4.
+#
+# Install (one-time, as root):
+#   1. Edit WorkingDirectory and ExecStart below if this checkout is not at
+#      /opt/nukelab.
+#   2. cp scripts/systemd/nukelab-backup.service \
+#         scripts/systemd/nukelab-backup.timer /etc/systemd/system/
+#   3. systemctl daemon-reload
+#   4. systemctl enable --now nukelab-backup.timer
+#
+# Optional Prometheus textfile: uncomment Environment below and point
+# NUKELAB_BACKUP_STATUS_DIR at the node-exporter textfile collector directory
+# so the nukelab_backup_last_success gauge drives NukeLabBackupStale.
+
+[Unit]
+Description=NukeLab database backup
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Placeholder: change to the directory holding this checkout (and nukelabctl).
+WorkingDirectory=/opt/nukelab
+ExecStart=/opt/nukelab/nukelabctl backup --retention-days 30
+# Environment=NUKELAB_BACKUP_STATUS_DIR=/var/lib/node_exporter/textfile_collector

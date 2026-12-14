@@ -49,6 +49,9 @@ ls -lh nukelab-backup-*.sql
 
 # Count tables in backup
 grep -c "^CREATE TABLE" nukelab-backup-*.sql
+
+# Verify a dump written by ./nukelabctl backup against its sha256 sidecar
+(cd backups && sha256sum -c nukelab_backup_YYYYMMDD_HHMMSS.sql.sha256)
 ```
 
 ### 1.2 Partial Backup (Recent Partitions Only)
@@ -215,27 +218,48 @@ done
 
 The supported backup entry point is `./nukelabctl backup`, which writes to the
 repository's `backups/` directory through the running Postgres container. Run it
-from a host timer, not from a Celery task.
+from a host timer, not from a Celery task. Shipped units live in
+`scripts/systemd/`; installing them is a one-time operator step on the host:
 
-```cron
-# /etc/cron.d/nukelab-backup
-0 2 * * * root cd /opt/nukelab && ./nukelabctl backup >> /var/log/nukelab-backup.log 2>&1
+```bash
+# systemd (preferred): edit /opt/nukelab placeholders first if needed
+cp scripts/systemd/nukelab-backup.service \
+   scripts/systemd/nukelab-backup.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now nukelab-backup.timer
+
+# cron.d alternative:
+cp scripts/systemd/nukelab-backup.cron /etc/cron.d/nukelab-backup
+chmod 644 /etc/cron.d/nukelab-backup
 ```
+
+Both variants run daily (`./nukelabctl backup --retention-days 30`; the timer
+adds up to 1h of randomized delay). Each run verifies the dump before
+recording success: the plain-SQL `pg_dump` header must be present, and a
+`sha256sum` sidecar (`<dump>.sha256`, recorded by basename) must pass
+`sha256sum -c`. A verified run always writes the success epoch to
+`backups/.last-backup-success`; when `NUKELAB_BACKUP_STATUS_DIR` points at a
+node-exporter textfile collector directory it also writes the
+`nukelab_backup_last_success` gauge there, which drives the
+`NukeLabBackupStale` alert (see [monitoring](../architecture/MONITORING.md#alertmanager-optional)).
 
 Copy completed dumps off-host with your normal backup tooling. A database dump
 inside the same host failure domain is not sufficient disaster recovery.
 
 ### 4.2 Retention
 
-`./nukelabctl backup` writes `backups/nukelab_backup_*.sql`; pre-migration
-snapshots are `backups/pre-migrate-*.dump`. Retain both patterns and keep an
-off-host copy:
+`./nukelabctl backup` writes `backups/nukelab_backup_*.sql` (plus its
+`.sha256` sidecar); pre-migration snapshots are `backups/pre-migrate-*.dump`.
+Pass `--retention-days N` to prune after a verified backup: routine and
+pre-migration backups older than `N` days are deleted (a dump's `.sha256`
+sidecar goes with it, and only file names are logged). The newest backup by
+modification time is never deleted, and backups within retention — including
+pre-migration snapshots — are kept. Retain both patterns and keep an off-host
+copy:
 
 ```bash
 # Example: keep the last 30 days of routine and pre-migration backups
-find /opt/nukelab/backups -type f \
-  \( -name "nukelab_backup_*.sql" -o -name "pre-migrate-*.dump" \) \
-  -mtime +30 -delete
+./nukelabctl backup --retention-days 30
 ```
 
 User-volume recovery retention is separate and controlled by

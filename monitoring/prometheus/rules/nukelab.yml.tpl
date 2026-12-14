@@ -42,13 +42,16 @@ groups:
           description: "p99 latency is {{ $value | humanizeDuration }} over the last 5 minutes."
 
       - alert: NukeLabTargetDown
-        expr: up{job="nukelab-backend"} == 0
+        # Covers every scrape job in prometheus.yml (backend, postgres,
+        # redis, node, celery, and pgbouncer when enabled) instead of
+        # naming jobs one at a time.
+        expr: up{job=~".+"} == 0
         for: 1m
         labels:
           severity: critical
         annotations:
-          summary: "NukeLab backend target is down"
-          description: "Prometheus has been unable to scrape the NukeLab backend for more than 1 minute."
+          summary: "NukeLab scrape target is down"
+          description: "Prometheus has been unable to scrape {{ $labels.job }} on {{ $labels.instance }} for more than 1 minute."
 
       - alert: NukeLabContainerStatusLookupFailures
         expr: |
@@ -133,6 +136,19 @@ groups:
           summary: "Postgres database predicted to exceed 80% of filesystem within 24 hours"
           description: "Database {{ $labels.datname }} on {{ $labels.instance }} is predicted to reach {{ $value | humanizePercentage }} of the host filesystem in 24h."
 
+      - alert: NukeLabCeleryQueueBacklog
+        # celery_queue_length is published by the celery-exporter scrape job
+        # (see the "Celery Workers & Queue Depth" dashboard panel). Sum over
+        # queues so the rule does not depend on per-queue label values.
+        expr: |
+          sum(celery_queue_length) > 100
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "NukeLab Celery queue depth is high"
+          description: "Celery queue depth has stayed above 100 tasks for 15 minutes (current: {{ $value }}). Check celery-worker throughput and the broker (redis-exporter) before assuming tasks are lost; queued work is not failed work."
+
   - name: nukelab-recovery
     rules:
       - alert: NukeLabRecoveryNoFreshWorkers
@@ -214,3 +230,46 @@ groups:
         annotations:
           summary: "NukeLab registry verification has coverage gaps"
           description: "Active templates or revisions are local-only under the {{ $labels.policy }} registry verification policy. Verify artifacts from Admin > Environment revisions and inspect Admin > Operations, then run ./nukelabctl doctor."
+
+      - alert: NukeLabBatchJobsRecoveryRequired
+        expr: |
+          sum(nukelab_batch_jobs_recovery_required) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "NukeLab batch jobs require recovery"
+          description: "{{ $value }} batch job(s) are in recovery_required state. Their runtime outcome could not be proved, so credit holds and volume guards are retained. Review Admin > Operations and Admin > Environment revisions, then run ./nukelabctl doctor. Do not release reservations from this alert alone."
+
+      - alert: NukeLabBatchJobsCleanupPending
+        expr: |
+          sum(nukelab_batch_jobs_cleanup_pending) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "NukeLab batch job cleanup is pending"
+          description: "{{ $value }} terminal batch job(s) still have container cleanup pending for over 30 minutes. Review Admin > Operations, then run ./nukelabctl doctor."
+
+  - name: nukelab-backup
+    rules:
+      - alert: NukeLabBackupStale
+        # nukelab_backup_last_success is written by ./nukelabctl backup as a
+        # Prometheus textfile when NUKELAB_BACKUP_STATUS_DIR points at a
+        # node-exporter textfile collector directory (the scheduled host
+        # timer/cron units in scripts/systemd/ document this). The backup
+        # command always writes the epoch to backups/.last-backup-success
+        # next to the dumps for operators without a textfile collector. When
+        # the gauge is not scraped this rule has no series and does not fire.
+        # Daily backups plus up to 1h of randomized timer delay fit inside
+        # the 25h staleness window.
+        expr: |
+          nukelab_backup_last_success > 0
+          and
+          time() - nukelab_backup_last_success > 90000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "NukeLab database backup is stale"
+          description: "No successful database backup has been recorded for more than 25 hours. Check the host backup timer/cron (scripts/systemd/nukelab-backup.*), confirm ./nukelabctl backup succeeds, and verify an off-host copy exists."
