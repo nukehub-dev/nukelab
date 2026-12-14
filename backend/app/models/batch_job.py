@@ -92,6 +92,11 @@ class BatchJob(Base):
     )
 
     argv = Column(JSONB, nullable=False)
+    # Frozen volume-relative output paths declared at submission, plus the
+    # terminal evidence recorded by the finalizer (null until a terminal
+    # result is proven; recovery-required rows never gain evidence).
+    declared_outputs = Column(JSONB, nullable=False, default=list, server_default="[]")
+    output_evidence = Column(JSONB, nullable=True)
     max_runtime_seconds = Column(Integer, nullable=False)
 
     # Public state plus the sanitized wait/proof reason.

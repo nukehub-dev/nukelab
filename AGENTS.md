@@ -226,9 +226,10 @@ High-level layout; see the Child NAD Index below for domain-specific details.
   proof-backed reconciliation. Plans must also be marked `allow_batch_jobs`;
   job-only plans stay out of server deployment.
 - **A batch reservation holds the exclusive `job_writer` volume guard.**
-  File deletion, metadata/sharing changes, backup/restore, server mount intent
-  and volume deletion must respect it; release only after terminal runtime
-  termination is proved. Recovery and cleanup never release on a timer.
+  File deletion, uploads, folder-download snapshots, metadata/sharing changes,
+  backup/restore, server mount intent and volume deletion must respect it;
+  release only after terminal runtime termination is proved. Recovery and
+  cleanup never release on a timer.
 - **`/work` ownership prep must run before the non-root job.** The bounded root
   helper fixes the single job volume; bypassing it leaves the fixed UID 65532
   job unable to write its working directory.

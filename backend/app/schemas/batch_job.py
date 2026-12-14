@@ -7,7 +7,9 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from app.services.job_output_evidence import MAX_DECLARED_OUTPUTS, validate_declared_outputs
 
 JobState = Literal[
     "queued",
@@ -95,6 +97,14 @@ class BatchJobCloneRequest(BaseModel):
     name: str | None = None
     argv: list[str] | None = None
     max_runtime_seconds: int | None = None
+    outputs: list[str] | None = None
+
+    @field_validator("outputs", mode="before")
+    @classmethod
+    def _validate_clone_outputs(cls, value):
+        if value is None:
+            return None
+        return validate_declared_outputs(value)
 
 
 class BatchJobSubmitRequest(BaseModel):
@@ -104,6 +114,15 @@ class BatchJobSubmitRequest(BaseModel):
     volume_id: UUID
     argv: list[str]
     max_runtime_seconds: int | None = None
+    # Optional volume-relative paths (under /work) the job is expected to
+    # produce. Frozen at submission; the finalizer records exists/size
+    # evidence for each at the terminal transition.
+    outputs: list[str] = Field(default_factory=list, max_length=MAX_DECLARED_OUTPUTS)
+
+    @field_validator("outputs", mode="before")
+    @classmethod
+    def _validate_outputs(cls, value):
+        return validate_declared_outputs(value)
 
 
 class JobEnvironmentSummary(BaseModel):
@@ -160,6 +179,12 @@ class JobBilling(BaseModel):
     unpaid: int = 0
 
 
+class JobOutputEvidence(BaseModel):
+    path: str
+    exists: bool
+    size_bytes: int | None = None
+
+
 class BatchJobSummary(BaseModel):
     id: UUID
     name: str
@@ -199,6 +224,8 @@ class BatchJobDetail(BaseModel):
     result: JobResult | None = None
     logs: JobLogSummary
     billing: JobBilling
+    declared_outputs: list[str] = Field(default_factory=list)
+    output_evidence: list[JobOutputEvidence] = Field(default_factory=list)
 
 
 class JobLogsResponse(BaseModel):

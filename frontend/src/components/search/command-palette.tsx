@@ -574,7 +574,7 @@ export function CommandPalette() {
         navigate({ to: '/workspaces/$workspaceId', params: { workspaceId: item.id } })
         break
       case 'volume':
-        navigate({ to: '/volumes' })
+        navigate({ to: '/volumes', search: { volume: undefined, path: undefined } })
         break
       case 'environment':
         navigate({ to: '/environments' })

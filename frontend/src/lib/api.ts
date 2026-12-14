@@ -136,6 +136,15 @@ function extractErrorDetail(body: unknown, fallback: string): string {
         queue_limit_exceeded: 'The waiting request limit has been reached. Try again later.',
         revision_unavailable: 'The selected environment revision is unavailable.',
         artifact_missing: 'A required environment image is unavailable.',
+        upload_too_large: 'This file exceeds the maximum upload size.',
+        volume_quota_exceeded: 'This file exceeds the remaining space on the volume.',
+        folder_download_too_large: 'This folder exceeds the maximum download size or entry count.',
+        unsafe_archive_path:
+          'This folder contains a link outside the volume and cannot be downloaded as an archive.',
+        invalid_filename: 'This file name cannot be used.',
+        destination_not_directory: 'The destination is not a folder.',
+        destination_is_directory: 'A folder with this name already exists.',
+        not_a_directory: 'This path is not a folder.',
         recovery_required:
           'The launch outcome needs operator verification. Check its status before submitting again.',
       }
@@ -257,6 +266,56 @@ export const api = {
     })
   },
 
+  async upload<T>(path: string, formData: FormData): Promise<T> {
+    const makeRequest = (token: string): Promise<Response> =>
+      fetch(`${API_BASE}${path}`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+        body: formData,
+      })
+
+    let response = await makeRequest(getAccessToken())
+    if (response.status === 401) {
+      const refreshed = await refreshAccessToken()
+      if (refreshed) {
+        response = await makeRequest(getAccessToken())
+      } else {
+        redirectToLogin()
+        throw new Error('Session expired. Please log in again.')
+      }
+    }
+
+    if (!response.ok) {
+      let detail = response.statusText
+      let code: string | undefined
+      let field: string | undefined
+      try {
+        const body = await response.json()
+        detail = extractErrorDetail(body, response.statusText)
+        if (body?.detail && typeof body.detail === 'object') {
+          code = typeof body.detail.code === 'string' ? body.detail.code : undefined
+          field = typeof body.detail.field === 'string' ? body.detail.field : undefined
+        }
+      } catch {
+        // ignore JSON parse errors
+      }
+      const error = new ApiError(detail, response.status)
+      error.code = code
+      error.field = field
+      if (response.status >= 500) {
+        captureException(error, {
+          tags: { api_endpoint: path, api_status: String(response.status) },
+          extra: { response_detail: detail },
+        })
+      }
+      throw error
+    }
+
+    return parseJson<T>(response)
+  },
+
   async download(path: string, filename?: string): Promise<void> {
     const response = await fetch(`${API_BASE}${path}`, {
       headers: {
@@ -276,9 +335,13 @@ export const api = {
     if (!response.ok) {
       let detail = response.statusText
       let retryAfter: number | undefined
+      let code: string | undefined
       try {
         const body = await response.json()
         detail = extractErrorDetail(body, response.statusText)
+        if (body?.detail && typeof body.detail === 'object') {
+          code = typeof body.detail.code === 'string' ? body.detail.code : undefined
+        }
         if (response.status === 429 && body.retry_after) {
           retryAfter = body.retry_after
           detail = `${detail} Retry in ${body.retry_after}s.`
@@ -287,6 +350,7 @@ export const api = {
         // ignore
       }
       const error = new ApiError(detail, response.status, retryAfter)
+      error.code = code
       // Capture server errors (5xx) in Sentry
       if (response.status >= 500) {
         captureException(error, {

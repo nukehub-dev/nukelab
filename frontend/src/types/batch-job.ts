@@ -130,6 +130,12 @@ export interface JobBilling {
   unpaid: number
 }
 
+export interface JobOutputEvidence {
+  path: string
+  exists: boolean
+  size_bytes: number | null
+}
+
 export interface JobDetail {
   id: string
   name: string
@@ -152,6 +158,8 @@ export interface JobDetail {
   result: JobResult | null
   logs: JobLogSummary
   billing: JobBilling
+  declared_outputs: string[]
+  output_evidence: JobOutputEvidence[]
 }
 
 export interface JobLogs {
@@ -186,6 +194,7 @@ export interface CreateJobRequest {
   volume_id: string
   argv: string[]
   max_runtime_seconds: number
+  outputs?: string[]
 }
 
 export type JobErrorCode =
@@ -208,4 +217,4 @@ export type JobErrorCode =
   | 'runtime_unverifiable'
 
 export type JobFormField =
-  'name' | 'revision_id' | 'plan_id' | 'volume_id' | 'argv' | 'max_runtime_seconds'
+  'name' | 'revision_id' | 'plan_id' | 'volume_id' | 'argv' | 'max_runtime_seconds' | 'outputs'

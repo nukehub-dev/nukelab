@@ -16,6 +16,13 @@ section.
 
 ### Added
 
+- Volume file transfers and declared job outputs: owners can upload files into
+  a volume folder (streamed to a hidden temp file and renamed into place under
+  the volume writer guard, with upload-size and volume-quota caps) and download
+  a whole folder as a bounded tar.gz snapshot. Batch jobs can declare expected
+  output files under `/work` at submission; the terminal result records whether
+  each declared file exists and its size, shown on the job page with per-file
+  downloads and deep links into the volume browser.
 - Password recovery and email verification: enumeration-safe reset requests
   with hashed, single-use, expiring tokens delivered by the celery worker;
   reset confirmation revokes existing sessions; admins can issue a reset for

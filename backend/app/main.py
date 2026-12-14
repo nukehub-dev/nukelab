@@ -252,7 +252,11 @@ app.add_middleware(AuditMiddleware)
 # Request body size limit (runs first — rejects oversized payloads before any processing)
 from app.middleware.request_size_limit import RequestSizeLimitMiddleware
 
-app.add_middleware(RequestSizeLimitMiddleware, max_size=settings.max_request_body_size)
+app.add_middleware(
+    RequestSizeLimitMiddleware,
+    max_size=settings.max_request_body_size,
+    upload_max_size=settings.volume_file_upload_max_bytes,
+)
 
 # CORS — strict in production, permissive but safe in development
 _cors_origins_list = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
