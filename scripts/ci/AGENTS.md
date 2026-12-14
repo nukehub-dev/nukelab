@@ -8,7 +8,9 @@ the browser suite; the same commands work on a local checkout.
 `seed-jobs-fixture.py` seeds the zero-cost and paid batch-job plans and the
 approved local-identity revision used by the job browser and drill lanes, and
 `jobs-drill.sh` runs the opt-in checkpoint interruption drill. `upgrade-rehearsal.sh`
-runs the isolated forward/fallback production-upgrade rehearsal. The same
+runs the isolated forward/fallback production-upgrade rehearsal.
+`toolchain-manifest-smoke.sh` runs the conda-base toolchain manifest generator
+against the e2e fixture activation script and asserts the manifest shape. The same
 commands work locally.
 
 ## Ownership
@@ -18,12 +20,25 @@ remain owned by `.github/workflows/` and their respective domains.
 
 ## Local Contracts
 
-- `e2e-stack.sh` takes exactly one subcommand: `build [--workspace]`, `start`,
-  `wait`, `stop`, or `fixtures`. Unknown subcommands and flags exit non-zero.
+- `e2e-stack.sh` takes exactly one subcommand: `build [--workspace] [--dev]
+  [--toolchain]`, `start`, `wait`, `stop`, or `fixtures [--toolchain]`.
+  Unknown subcommands and flags exit non-zero.
 - `build` builds the backend/frontend compose images, the volume helper, the
-  base environment, and fixture A/B; `--workspace` builds `base`, `conda-base`
-  and `workspace` instead, without the helper/fixtures the IDE suite does not
-  use. `fixtures` builds only the A/B runtime images.
+  base environment, and fixture A/B; any of `--workspace`/`--dev`/`--toolchain`
+  builds the environment chain instead (`base`, `conda-base`, plus `workspace`
+  and/or `dev`), without the helper/fixtures the IDE suites do not use, and
+  `--toolchain` additionally builds the toolchain fixture from the just-built
+  conda-base. `fixtures` builds only the A/B runtime images, or only the
+  toolchain fixture (`nukelab-e2e-toolchain:latest`, `E2E_TOOLCHAIN_IMAGE`)
+  with `--toolchain`.
+- `toolchain-manifest-smoke.sh` runs `nukelab-generate-toolchain-manifest`
+  inside the built conda-base image (`E2E_CONDA_BASE_IMAGE`, default
+  `nukelab-environment-conda-base:latest`) against
+  `frontend/e2e/fixtures/toolchain-env.sh` and asserts the generated manifest
+  (`env` scalars, `env_prepend` PATH entries, mounts). `--manifest <path>`
+  asserts an existing manifest without an engine (hermetic regressions in
+  `scripts/tests/test_toolchain_manifest_smoke.sh` use this mode); `--output
+  <path>` copies the generated manifest out of the container run.
 - `start` runs `./nukelabctl start all --no-build`; `wait` polls the backend
   health endpoint, the frontend origin, and admin login with a bounded
   deadline; `stop` uses `./nukelabctl stop all --include-servers` and then
@@ -139,17 +154,21 @@ remain owned by `.github/workflows/` and their respective domains.
 - Stop a running dev stack (`./nukelabctl dev stop`) before `start`; the dev and
   production stacks share container names and `nukelabctl start` refuses to run
   while the other mode is active.
-- The workspace browser job builds `conda-base` and `workspace` and runs the
-  `@workspace` tag before image publication.
+- The workspace browser job builds `conda-base`, `workspace`, `dev`, and the
+  toolchain fixture, runs the manifest-generator smoke, and runs the
+  `@workspace` tag (including the `@dev`/`@toolchain` environment-image
+  specs) before image publication, so environment images are gated by the
+  same lane that gates the compose images.
 
 ## Verification
 
 ```bash
-bash -n scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh scripts/ci/upgrade-rehearsal.sh
-shellcheck -x scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh scripts/ci/upgrade-rehearsal.sh
-shfmt -d scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh scripts/ci/upgrade-rehearsal.sh
+bash -n scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh scripts/ci/upgrade-rehearsal.sh scripts/ci/toolchain-manifest-smoke.sh
+shellcheck -x scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh scripts/ci/upgrade-rehearsal.sh scripts/ci/toolchain-manifest-smoke.sh
+shfmt -d scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh scripts/ci/upgrade-rehearsal.sh scripts/ci/toolchain-manifest-smoke.sh
 python3 -m py_compile scripts/ci/seed-jobs-fixture.py
 ./scripts/tests/test_rehearsal_contract.sh
+./scripts/tests/run.sh toolchain
 ```
 
 `upgrade-rehearsal.sh` is exercised by the opt-in `Upgrade Rehearsal`
