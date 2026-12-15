@@ -47,6 +47,7 @@ __all__ = [
     "SystemSetting",
     "SystemWebhookEndpoint",
     "User",
+    "UserRecoveryCode",
     "Volume",
     "VolumeBackup",
     "VolumeRestore",
@@ -103,6 +104,7 @@ from app.models.system_metric import SystemMetric as SystemMetric
 from app.models.system_setting import SystemSetting as SystemSetting
 from app.models.system_webhook_endpoint import SystemWebhookEndpoint as SystemWebhookEndpoint
 from app.models.user import User as User
+from app.models.user_recovery_code import UserRecoveryCode as UserRecoveryCode
 from app.models.volume import Volume as Volume
 from app.models.volume_backup import VolumeBackup as VolumeBackup
 from app.models.volume_operation import VolumeOperation as VolumeOperation

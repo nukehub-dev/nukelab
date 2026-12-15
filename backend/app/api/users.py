@@ -79,6 +79,8 @@ class UserResponse(BaseModel):
     credit_requests_blocked: bool = False
     credit_requests_blocked_until: str | None = None
     has_active_credit_request_block: bool = False
+    totp_enabled: bool = False
+    totp_enabled_at: str | None = None
 
 
 class UserListResponse(BaseModel):
@@ -145,6 +147,8 @@ def serialize_user(user: User, merged_preferences: dict | None = None) -> dict:
             else None
         ),
         "has_active_credit_request_block": user.has_active_credit_request_block,
+        "totp_enabled": user.totp_enabled,
+        "totp_enabled_at": user.totp_enabled_at.isoformat() if user.totp_enabled_at else None,
     }
 
 

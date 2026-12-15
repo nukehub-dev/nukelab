@@ -160,6 +160,14 @@ section.
   a provisioned **NukeLab Jobs & Recovery** Grafana dashboard (read-only
   provider in the NukeLab folder); and an Alertmanager webhook alongside
   email on the critical route (`ALERTMANAGER_WEBHOOK_URL`).
+- TOTP two-factor authentication (admin-first): users can enroll an
+  authenticator app from Profile settings (secret + setup URI shown once,
+  eight single-use recovery codes), confirm with a live code, and disable
+  again with their current password. Password sign-in then requires the
+  second factor through a short-lived pending-token challenge with replay
+  and recovery-code protection. Setting `AUTH_REQUIRE_2FA_FOR_ADMINS=true`
+  forces ADMIN_ACCESS accounts through enrollment at sign-in (via the
+  pending-token setup flow, never a lockout); it defaults to off.
 - Hermetic shell regressions cover the signed-commit, base-image pinning,
   base-image drift, backup, and monitoring-config helpers.
 - Admin audit coverage is explicit and fail-closed for plan mutations and

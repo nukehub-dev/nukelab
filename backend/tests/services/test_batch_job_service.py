@@ -896,7 +896,8 @@ def test_model_registration_and_migration_head():
     config = Config(str(root / "alembic.ini"))
     config.set_main_option("script_location", str(root / "alembic"))
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == ["a91d4c7e2f63"]
+    assert script.get_heads() == ["c21f9e8a7b42"]
+    assert script.get_revision("c21f9e8a7b42").down_revision == "a91d4c7e2f63"
     assert script.get_revision("a91d4c7e2f63").down_revision == "7c9e2a4b6d81"
     assert script.get_revision("7c9e2a4b6d81").down_revision == "b45d8e2f7a91"
     assert script.get_revision("b45d8e2f7a91").down_revision == "0a10151b165f"

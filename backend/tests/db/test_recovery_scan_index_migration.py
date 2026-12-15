@@ -23,7 +23,8 @@ RETRIES_REVISION = "23fd1dfbcab5"
 GPU_REVISION = "0a10151b165f"
 MULTIVOL_REVISION = "b45d8e2f7a91"
 PAUSE_REVISION = "7c9e2a4b6d81"
-HEAD_REVISION = "a91d4c7e2f63"
+SHARED_BACKUP_REVISION = "a91d4c7e2f63"
+HEAD_REVISION = "c21f9e8a7b42"
 INDEX_EXPECTATIONS = {
     "server_launch_operations": (
         "ix_server_launch_operations_recovery_scan",
@@ -77,7 +78,8 @@ def test_recovery_scan_indexes_upgrade_downgrade_and_reupgrade(migration_databas
     assert script.get_revision(WEBHOOK_REVISION).down_revision == DECLARED_OUTPUTS_REVISION
     assert script.get_revision(SECRETS_REVISION).down_revision == WEBHOOK_REVISION
     assert script.get_revision(STARTER_REVISION).down_revision == SECRETS_REVISION
-    assert script.get_revision(HEAD_REVISION).down_revision == PAUSE_REVISION
+    assert script.get_revision(HEAD_REVISION).down_revision == SHARED_BACKUP_REVISION
+    assert script.get_revision(SHARED_BACKUP_REVISION).down_revision == PAUSE_REVISION
     assert script.get_revision(MULTIVOL_REVISION).down_revision == GPU_REVISION
     assert script.get_revision(GPU_REVISION).down_revision == RETRIES_REVISION
     assert script.get_revision(RETRIES_REVISION).down_revision == STARTER_REVISION

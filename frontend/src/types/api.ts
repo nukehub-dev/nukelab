@@ -75,6 +75,8 @@ export interface User {
   credit_requests_blocked?: boolean
   credit_requests_blocked_until?: string | null
   has_active_credit_request_block?: boolean
+  totp_enabled?: boolean
+  totp_enabled_at?: string | null
   last_login?: string
   created_at?: string
   updated_at?: string

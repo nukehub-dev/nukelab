@@ -152,7 +152,7 @@ This document records the OWASP Top 10 audit performed against the NukeLab platf
 
 **Residual Gaps / Notes:**
 
-- MFA/TOTP is not implemented.
+- TOTP MFA is implemented (manual RFC 6238, encrypted secret storage, single-use recovery codes, replay-step rejection); enrollment is voluntary unless `AUTH_REQUIRE_2FA_FOR_ADMINS=true`. WebAuthn is not implemented.
 
 **Risk Rating:** Low
 

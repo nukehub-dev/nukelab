@@ -284,6 +284,12 @@ async def verify_access_token(token: str) -> dict[str, Any]:
     """
     payload = decode_access_token(token)
 
+    # Short-lived purpose-scoped tokens (e.g. the TOTP pending challenge)
+    # share the signing machinery but must never authenticate as access
+    # tokens; the 2FA endpoints decode them explicitly instead.
+    if payload.get("purpose"):
+        raise jwt.InvalidTokenError("Token is not an access token")
+
     jti = payload.get("jti")
     sub = payload.get("sub")
     iat = payload.get("iat")

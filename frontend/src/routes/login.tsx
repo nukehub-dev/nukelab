@@ -13,6 +13,9 @@ import {
   Eye,
   EyeOff,
   Loader2,
+  KeyRound,
+  Copy,
+  Download,
 } from 'lucide-react'
 import { useState, useEffect } from 'react'
 import { NukeLabLogo } from '../components/logo'
@@ -20,6 +23,12 @@ import { Label } from '../components/ui/label'
 import { useAuthStore } from '../stores/auth-store'
 import { useIsDesktopViewport } from '../hooks/use-is-desktop'
 import { EXTERNAL_LINKS } from '../lib/external-links'
+import {
+  copyText,
+  downloadRecoveryCodes,
+  formatTotpSecret,
+  type TwoFactorEnrollment,
+} from '../lib/two-factor'
 
 const API_BASE = import.meta.env.VITE_API_URL || '/api'
 
@@ -92,6 +101,11 @@ function LoginPage() {
   const [showPass, setShowPass] = useState(false)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+  const [pendingToken, setPendingToken] = useState<string | null>(null)
+  const [pendingMode, setPendingMode] = useState<'challenge' | 'setup_required' | null>(null)
+  const [totpCode, setTotpCode] = useState('')
+  const [useRecovery, setUseRecovery] = useState(false)
+  const [setupEnrollment, setSetupEnrollment] = useState<TwoFactorEnrollment | null>(null)
   const [authMethods, setAuthMethods] = useState<AuthMethod[]>([])
   const [authLoading, setAuthLoading] = useState(true)
   const navigate = useNavigate()
@@ -143,6 +157,22 @@ function LoginPage() {
       .finally(() => setAuthLoading(false))
   }, [])
 
+  const completeWithTokens = (data: { access_token: string; refresh_token?: string }) => {
+    localStorage.setItem('nukelab-token', data.access_token)
+    if (data.refresh_token) localStorage.setItem('nukelab-refresh', data.refresh_token)
+    document.cookie = `nukelab_token=${data.access_token}; path=/; SameSite=Lax`
+    navigate({ to: getSafeNextPath() || '/' })
+  }
+
+  const cancelTwoFactor = () => {
+    setPendingToken(null)
+    setPendingMode(null)
+    setSetupEnrollment(null)
+    setTotpCode('')
+    setUseRecovery(false)
+    setError('')
+  }
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     setError('')
@@ -158,12 +188,80 @@ function LoginPage() {
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(data.detail || 'Login failed')
-      localStorage.setItem('nukelab-token', data.access_token)
-      if (data.refresh_token) localStorage.setItem('nukelab-refresh', data.refresh_token)
-      document.cookie = `nukelab_token=${data.access_token}; path=/; SameSite=Lax`
-      navigate({ to: getSafeNextPath() || '/' })
+      if (data.requires_2fa && data.pending_token) {
+        setPendingToken(data.pending_token)
+        setPendingMode(data.setup_required ? 'setup_required' : 'challenge')
+        setSetupEnrollment(null)
+        setTotpCode('')
+        setUseRecovery(false)
+        return
+      }
+      completeWithTokens(data)
     } catch (err) {
       setError((err instanceof Error ? err.message : String(err)) || 'Login failed')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handleTotpVerify = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!pendingToken) return
+    setError('')
+    setLoading(true)
+    try {
+      const res = await fetch(`${API_BASE}/auth/2fa/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pending_token: pendingToken, code: totpCode.trim() }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data.detail || 'Verification failed')
+      completeWithTokens(data)
+    } catch (err) {
+      setError((err instanceof Error ? err.message : String(err)) || 'Verification failed')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handleTotpEnrollStart = async () => {
+    if (!pendingToken) return
+    setError('')
+    setLoading(true)
+    try {
+      const res = await fetch(`${API_BASE}/auth/2fa/enroll`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pending_token: pendingToken }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data.detail || 'Could not start enrollment')
+      setSetupEnrollment(data)
+      setTotpCode('')
+    } catch (err) {
+      setError((err instanceof Error ? err.message : String(err)) || 'Could not start enrollment')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handleTotpSetupConfirm = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!pendingToken) return
+    setError('')
+    setLoading(true)
+    try {
+      const res = await fetch(`${API_BASE}/auth/2fa/confirm`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pending_token: pendingToken, code: totpCode.trim() }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data.detail || 'Confirmation failed')
+      completeWithTokens(data)
+    } catch (err) {
+      setError((err instanceof Error ? err.message : String(err)) || 'Confirmation failed')
     } finally {
       setLoading(false)
     }
@@ -232,6 +330,19 @@ function LoginPage() {
             showPass={showPass}
             setShowPass={setShowPass}
             loading={loading}
+            twoFactor={{
+              pendingToken,
+              pendingMode,
+              totpCode,
+              setTotpCode,
+              useRecovery,
+              setUseRecovery,
+              setupEnrollment,
+              onVerify: handleTotpVerify,
+              onEnrollStart: handleTotpEnrollStart,
+              onSetupConfirm: handleTotpSetupConfirm,
+              onCancel: cancelTwoFactor,
+            }}
           />
         </motion.div>
 
@@ -368,12 +479,39 @@ function LoginPage() {
               showPass={showPass}
               setShowPass={setShowPass}
               loading={loading}
+              twoFactor={{
+                pendingToken,
+                pendingMode,
+                totpCode,
+                setTotpCode,
+                useRecovery,
+                setUseRecovery,
+                setupEnrollment,
+                onVerify: handleTotpVerify,
+                onEnrollStart: handleTotpEnrollStart,
+                onSetupConfirm: handleTotpSetupConfirm,
+                onCancel: cancelTwoFactor,
+              }}
             />
           </motion.div>
         </div>
       </div>
     </div>
   )
+}
+
+interface TwoFactorLoginProps {
+  pendingToken: string | null
+  pendingMode: 'challenge' | 'setup_required' | null
+  totpCode: string
+  setTotpCode: (v: string) => void
+  useRecovery: boolean
+  setUseRecovery: (v: boolean) => void
+  setupEnrollment: TwoFactorEnrollment | null
+  onVerify: (e: React.FormEvent) => Promise<void>
+  onEnrollStart: () => Promise<void>
+  onSetupConfirm: (e: React.FormEvent) => Promise<void>
+  onCancel: () => void
 }
 
 interface LoginCardProps {
@@ -390,6 +528,7 @@ interface LoginCardProps {
   showPass: boolean
   setShowPass: (v: boolean) => void
   loading: boolean
+  twoFactor: TwoFactorLoginProps
 }
 
 function LoginCard({
@@ -406,10 +545,12 @@ function LoginCard({
   showPass,
   setShowPass,
   loading,
+  twoFactor,
 }: LoginCardProps) {
   const showBoth = hasLocal && hasOAuth
   const oauthMethod = authMethods.find((m) => m.type === 'oauth')
   const oauthName = oauthMethod?.name || 'OAuth'
+  const setupEnrollment = twoFactor.setupEnrollment
 
   return (
     <div className="relative rounded-2xl border border-border/50 bg-card/60 backdrop-blur-xl shadow-2xl shadow-black/20 overflow-hidden">
@@ -439,8 +580,182 @@ function LoginCard({
           )}
         </AnimatePresence>
 
+        {/* Two-factor challenge / forced setup (replaces the password form) */}
+        {twoFactor.pendingToken && twoFactor.pendingMode === 'challenge' && (
+          <form
+            onSubmit={twoFactor.onVerify}
+            className="space-y-4"
+            data-testid="totp-challenge-form"
+          >
+            <div className="flex flex-col items-center gap-2 text-center">
+              <KeyRound className="w-8 h-8 text-primary" />
+              <p className="text-sm text-muted-foreground">
+                {twoFactor.useRecovery
+                  ? 'Enter one of your one-time recovery codes.'
+                  : 'Enter the 6-digit code from your authenticator app.'}
+              </p>
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
+                {twoFactor.useRecovery ? 'Recovery code' : 'Authenticator code'}
+              </Label>
+              <input
+                type="text"
+                data-testid="totp-code-input"
+                value={twoFactor.totpCode}
+                onChange={(e) => twoFactor.setTotpCode(e.target.value)}
+                placeholder={twoFactor.useRecovery ? 'XXXX-XXXX' : '123456'}
+                autoComplete="one-time-code"
+                inputMode={twoFactor.useRecovery ? 'text' : 'numeric'}
+                className="w-full px-3.5 py-2.5 rounded-lg bg-input/60 border border-border/60 text-sm placeholder:text-muted-foreground/60 focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary/50 transition-all"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => twoFactor.setUseRecovery(!twoFactor.useRecovery)}
+              className="text-xs text-primary font-medium hover:underline"
+              data-testid="totp-toggle-recovery"
+            >
+              {twoFactor.useRecovery
+                ? 'Use an authenticator code instead'
+                : 'Use a recovery code instead'}
+            </button>
+            <button
+              type="submit"
+              data-testid="totp-verify-submit"
+              disabled={loading || !twoFactor.totpCode.trim()}
+              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-primary text-primary-foreground font-medium text-sm hover:bg-primary/90 active:scale-[0.98] transition-all duration-150 disabled:opacity-50 disabled:pointer-events-none shadow-lg shadow-primary/20"
+            >
+              {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Verify and sign in'}
+            </button>
+            <button
+              type="button"
+              onClick={twoFactor.onCancel}
+              className="w-full text-center text-xs text-muted-foreground hover:text-foreground"
+            >
+              Back to sign in
+            </button>
+          </form>
+        )}
+
+        {twoFactor.pendingToken && twoFactor.pendingMode === 'setup_required' && (
+          <div className="space-y-4" data-testid="totp-setup-form">
+            <div className="flex flex-col items-center gap-2 text-center">
+              <KeyRound className="w-8 h-8 text-primary" />
+              <p className="text-sm text-muted-foreground">
+                This administrator account must enable two-factor authentication before signing in.
+                Set it up now — you will be signed in as soon as you confirm a live code.
+              </p>
+            </div>
+            {!setupEnrollment ? (
+              <button
+                type="button"
+                onClick={() => void twoFactor.onEnrollStart()}
+                disabled={loading}
+                data-testid="totp-enroll-start"
+                className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-primary text-primary-foreground font-medium text-sm hover:bg-primary/90 active:scale-[0.98] transition-all duration-150 disabled:opacity-50 disabled:pointer-events-none shadow-lg shadow-primary/20"
+              >
+                {loading ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  'Set up authenticator app'
+                )}
+              </button>
+            ) : (
+              <>
+                <div className="space-y-3 rounded-lg border border-border/50 bg-muted/30 p-3 text-sm">
+                  <div>
+                    <p className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
+                      Secret (manual entry)
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <code className="break-all font-mono" data-testid="totp-setup-secret">
+                        {formatTotpSecret(setupEnrollment.secret)}
+                      </code>
+                      <button
+                        type="button"
+                        aria-label="Copy secret"
+                        onClick={() => void copyText(setupEnrollment.secret)}
+                        className="shrink-0 text-muted-foreground hover:text-foreground"
+                      >
+                        <Copy className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <p className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
+                      Recovery codes (shown once, one-time use)
+                    </p>
+                    <div
+                      className="grid grid-cols-2 gap-1.5"
+                      data-testid="totp-setup-recovery-codes"
+                    >
+                      {setupEnrollment.recovery_codes.map((code) => (
+                        <code
+                          key={code}
+                          className="rounded bg-background px-2 py-1 text-center font-mono"
+                        >
+                          {code}
+                        </code>
+                      ))}
+                    </div>
+                    <div className="flex gap-3 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => void copyText(setupEnrollment.recovery_codes.join('\n'))}
+                        className="inline-flex items-center gap-1 text-xs text-primary font-medium hover:underline"
+                      >
+                        <Copy className="w-3.5 h-3.5" /> Copy codes
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => downloadRecoveryCodes(setupEnrollment.recovery_codes)}
+                        className="inline-flex items-center gap-1 text-xs text-primary font-medium hover:underline"
+                      >
+                        <Download className="w-3.5 h-3.5" /> Download codes
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <form onSubmit={twoFactor.onSetupConfirm} className="space-y-3">
+                  <div className="space-y-1.5">
+                    <Label className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
+                      Confirm with a live code
+                    </Label>
+                    <input
+                      type="text"
+                      data-testid="totp-setup-code-input"
+                      value={twoFactor.totpCode}
+                      onChange={(e) => twoFactor.setTotpCode(e.target.value)}
+                      placeholder="123456"
+                      autoComplete="one-time-code"
+                      inputMode="numeric"
+                      className="w-full px-3.5 py-2.5 rounded-lg bg-input/60 border border-border/60 text-sm placeholder:text-muted-foreground/60 focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary/50 transition-all"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    data-testid="totp-setup-confirm-submit"
+                    disabled={loading || !twoFactor.totpCode.trim()}
+                    className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-primary text-primary-foreground font-medium text-sm hover:bg-primary/90 active:scale-[0.98] transition-all duration-150 disabled:opacity-50 disabled:pointer-events-none shadow-lg shadow-primary/20"
+                  >
+                    {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Confirm and sign in'}
+                  </button>
+                </form>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={twoFactor.onCancel}
+              className="w-full text-center text-xs text-muted-foreground hover:text-foreground"
+            >
+              Back to sign in
+            </button>
+          </div>
+        )}
+
         {/* OAuth Only Mode */}
-        {hasOAuth && !hasLocal && (
+        {!twoFactor.pendingToken && hasOAuth && !hasLocal && (
           <div className="space-y-4">
             <button
               onClick={handleOAuth}
@@ -457,7 +772,7 @@ function LoginCard({
         )}
 
         {/* Both or Local Only Mode */}
-        {(hasLocal || showBoth) && (
+        {!twoFactor.pendingToken && (hasLocal || showBoth) && (
           <>
             {/* OAuth (when both enabled) */}
             {hasOAuth && hasLocal && (
