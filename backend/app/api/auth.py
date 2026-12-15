@@ -740,6 +740,7 @@ async def two_factor_verify(
 @router.delete("/2fa")
 @limiter.limit("5/minute")
 async def two_factor_disable(
+    request: Request,
     body: TotpDisableRequest,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),

@@ -13,7 +13,7 @@ the normal backup retention lifecycle and are not deleted eagerly.
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -66,6 +66,7 @@ async def _snapshot_service(db):
 )
 @limiter.limit("10/minute")
 async def create_server_snapshot(
+    request: Request,
     server_id: UUID,
     body: ServerSnapshotCreateRequest,
     current_user: WriteActor,
@@ -137,6 +138,7 @@ async def delete_server_snapshot(
 )
 @limiter.limit("10/minute")
 async def restore_server_snapshot(
+    request: Request,
     server_id: UUID,
     snapshot_id: UUID,
     body: ServerSnapshotRestoreRequest,
