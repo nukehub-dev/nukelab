@@ -252,6 +252,78 @@ class JobScheduleListResponse(BaseModel):
     items: list[JobScheduleDetail]
 
 
+class BatchJobTemplateCreateRequest(BaseModel):
+    """Reusable submit payload.
+
+    Deliberately has no ``scheduled_for``: templates are timeless and the
+    start time is a per-submission choice. ``secret_id`` is a logical
+    reference only; submission re-pins the secret's current version.
+    """
+
+    name: str
+    revision_id: UUID
+    plan_id: UUID
+    volume_id: UUID
+    argv: list[str]
+    max_runtime_seconds: int | None = None
+    outputs: list[str] = Field(default_factory=list, max_length=MAX_DECLARED_OUTPUTS)
+    retry_policy: RetryPolicy | None = None
+    secret_id: UUID | None = None
+    input_volumes: list[JobInputVolume] = Field(default_factory=list, max_length=MAX_INPUT_VOLUMES)
+
+    @field_validator("outputs", mode="before")
+    @classmethod
+    def _validate_template_outputs(cls, value):
+        return validate_declared_outputs(value)
+
+
+class BatchJobTemplateUpdateRequest(BaseModel):
+    """Partial template update; omitted fields keep their stored values.
+
+    An explicit ``null`` for ``secret_id``/``retry_policy`` clears that
+    reference; other fields must carry real values when present.
+    """
+
+    name: str | None = None
+    revision_id: UUID | None = None
+    plan_id: UUID | None = None
+    volume_id: UUID | None = None
+    argv: list[str] | None = None
+    max_runtime_seconds: int | None = None
+    outputs: list[str] | None = None
+    retry_policy: RetryPolicy | None = None
+    secret_id: UUID | None = None
+    input_volumes: list[JobInputVolume] | None = Field(default=None, max_length=MAX_INPUT_VOLUMES)
+
+    @field_validator("outputs", mode="before")
+    @classmethod
+    def _validate_template_outputs(cls, value):
+        if value is None:
+            return None
+        return validate_declared_outputs(value)
+
+
+class BatchJobTemplateDetail(BaseModel):
+    id: UUID
+    owner_id: UUID
+    name: str
+    revision_id: UUID | None = None
+    plan_id: UUID | None = None
+    volume_id: UUID | None = None
+    argv: list[str]
+    max_runtime_seconds: int
+    outputs: list[str] = Field(default_factory=list)
+    input_volumes: list[JobInputVolume] = Field(default_factory=list)
+    retry_policy: RetryPolicy | None = None
+    secret_id: UUID | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class BatchJobTemplateListResponse(BaseModel):
+    items: list[BatchJobTemplateDetail]
+
+
 class ScheduleRunHistoryItem(BaseModel):
     id: UUID
     schedule_kind: str

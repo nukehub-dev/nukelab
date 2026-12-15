@@ -19,6 +19,7 @@ import { PERMISSIONS, useAuthStore } from '../stores/auth-store'
 import type {
   CreateJobRequest,
   CreateJobScheduleRequest,
+  CreateJobTemplateRequest,
   CreateJobSweepRequest,
   EligibleJobRevisionList,
   JobBulkCancelResponse,
@@ -32,6 +33,8 @@ import type {
   JobPage,
   JobSchedule,
   JobScheduleList,
+  JobTemplate,
+  JobTemplateList,
   ScheduleRunHistoryList,
 } from '../types/batch-job'
 
@@ -51,6 +54,9 @@ export const jobKeys = {
   group: (ownerId: string | undefined, id: string | undefined) =>
     ['batch-jobs', ownerId, 'group', id] as const,
   schedules: (ownerId: string | undefined) => ['batch-jobs', ownerId, 'schedules'] as const,
+  templates: (ownerId: string | undefined) => ['batch-jobs', ownerId, 'templates'] as const,
+  template: (ownerId: string | undefined, id: string | undefined) =>
+    ['batch-jobs', ownerId, 'template', id] as const,
   scheduleRuns: (ownerId: string | undefined, id: string | undefined) =>
     ['batch-jobs', ownerId, 'schedule-runs', id] as const,
 }
@@ -386,6 +392,59 @@ export function useDeleteJobSchedule() {
       if (!context?.ownerId || useAuthStore.getState().user?.id !== context.ownerId) return
       void client.invalidateQueries({ queryKey: jobKeys.schedules(context.ownerId) })
       void client.invalidateQueries({ queryKey: jobKeys.scheduleRuns(context.ownerId, scheduleId) })
+    },
+  })
+}
+
+export function useJobTemplates(enabled: boolean) {
+  const ownerId = useAuthStore((state) => state.user?.id)
+  const canRead = useCanReadJobs()
+  return useQuery<JobTemplateList>({
+    queryKey: jobKeys.templates(ownerId),
+    queryFn: () => api.get<JobTemplateList>('/jobs/templates'),
+    enabled: !!ownerId && canRead && enabled,
+    retry: false,
+    staleTime: 30_000,
+  })
+}
+
+export function useCreateJobTemplate() {
+  const ownerId = useAuthStore((state) => state.user?.id)
+  const client = useQueryClient()
+  return useMutation<JobTemplate, Error, CreateJobTemplateRequest, { ownerId?: string }>({
+    mutationFn: (request) => {
+      if (useAuthStore.getState().user?.id !== ownerId) {
+        return Promise.reject(new Error('Account changed. Refresh the page.'))
+      }
+      return api.post<JobTemplate>('/jobs/templates', request)
+    },
+    onMutate: () => ({ ownerId: useAuthStore.getState().user?.id }),
+    onSuccess: (template, _request, context) => {
+      if (!context?.ownerId || useAuthStore.getState().user?.id !== context.ownerId) return
+      client.setQueryData(jobKeys.template(context.ownerId, template.id), template)
+    },
+    onSettled: (_data, _error, _request, context) => {
+      if (!context?.ownerId || useAuthStore.getState().user?.id !== context.ownerId) return
+      void client.invalidateQueries({ queryKey: jobKeys.templates(context.ownerId) })
+    },
+  })
+}
+
+export function useDeleteJobTemplate() {
+  const ownerId = useAuthStore((state) => state.user?.id)
+  const client = useQueryClient()
+  return useMutation<unknown, Error, string, { ownerId?: string }>({
+    mutationFn: (templateId) => {
+      if (useAuthStore.getState().user?.id !== ownerId) {
+        return Promise.reject(new Error('Account changed. Refresh the page.'))
+      }
+      return api.delete(`/jobs/templates/${templateId}`)
+    },
+    onMutate: () => ({ ownerId: useAuthStore.getState().user?.id }),
+    onSettled: (_data, _error, templateId, context) => {
+      if (!context?.ownerId || useAuthStore.getState().user?.id !== context.ownerId) return
+      void client.invalidateQueries({ queryKey: jobKeys.templates(context.ownerId) })
+      void client.invalidateQueries({ queryKey: jobKeys.template(context.ownerId, templateId) })
     },
   })
 }

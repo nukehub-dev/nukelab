@@ -32,6 +32,10 @@ from app.schemas.batch_job import (
     BatchJobListResponse,
     BatchJobSubmitRequest,
     BatchJobSweepRequest,
+    BatchJobTemplateCreateRequest,
+    BatchJobTemplateDetail,
+    BatchJobTemplateListResponse,
+    BatchJobTemplateUpdateRequest,
     EligibleRevisionsResponse,
     JobCapabilitiesResponse,
     JobLogsResponse,
@@ -43,6 +47,7 @@ from app.schemas.batch_job import (
     ScheduleRunHistoryResponse,
 )
 from app.services.batch_job_service import BatchJobService, JobError
+from app.services.batch_job_template_service import BatchJobTemplateService, to_template_detail
 from app.services.job_schedule_service import JobScheduleService
 
 router = APIRouter()
@@ -181,6 +186,86 @@ async def list_job_schedule_runs(
     except JobError as exc:
         raise _http_error(exc) from exc
     return ScheduleRunHistoryResponse(items=[ScheduleRunHistoryItem(**run) for run in runs])
+
+
+# Saved job templates. These literal routes must stay above ``/{job_id}``
+# so the "templates" segment is never parsed as a job identifier. Using a
+# template is dialog prefill plus the normal submit path; there is no
+# server-side use endpoint (clone already covers resubmitting a stored job).
+@router.get("/templates", response_model=BatchJobTemplateListResponse, dependencies=[read_scope])
+async def list_job_templates(
+    current_user: read_user,
+    db: db_session,
+) -> BatchJobTemplateListResponse:
+    templates = await BatchJobTemplateService(db).list_templates(current_user)
+    return BatchJobTemplateListResponse(items=[to_template_detail(t) for t in templates])
+
+
+@router.post(
+    "/templates",
+    response_model=BatchJobTemplateDetail,
+    status_code=201,
+    dependencies=[submit_scope],
+)
+async def create_job_template(
+    request: BatchJobTemplateCreateRequest,
+    current_user: write_user,
+    db: db_session,
+) -> BatchJobTemplateDetail:
+    try:
+        template = await BatchJobTemplateService(db).create_template(current_user, request)
+    except JobError as exc:
+        raise _http_error(exc) from exc
+    return to_template_detail(template)
+
+
+@router.get(
+    "/templates/{template_id}",
+    response_model=BatchJobTemplateDetail,
+    dependencies=[read_scope],
+)
+async def get_job_template(
+    template_id: uuid.UUID,
+    current_user: read_user,
+    db: db_session,
+) -> BatchJobTemplateDetail:
+    try:
+        template = await BatchJobTemplateService(db).get_template(current_user, template_id)
+    except JobError as exc:
+        raise _http_error(exc) from exc
+    return to_template_detail(template)
+
+
+@router.put(
+    "/templates/{template_id}",
+    response_model=BatchJobTemplateDetail,
+    dependencies=[submit_scope],
+)
+async def update_job_template(
+    template_id: uuid.UUID,
+    request: BatchJobTemplateUpdateRequest,
+    current_user: write_user,
+    db: db_session,
+) -> BatchJobTemplateDetail:
+    try:
+        template = await BatchJobTemplateService(db).update_template(
+            current_user, template_id, request
+        )
+    except JobError as exc:
+        raise _http_error(exc) from exc
+    return to_template_detail(template)
+
+
+@router.delete("/templates/{template_id}", dependencies=[submit_scope])
+async def delete_job_template(
+    template_id: uuid.UUID,
+    current_user: write_user,
+    db: db_session,
+) -> dict[str, str]:
+    deleted = await BatchJobTemplateService(db).delete_template(current_user, template_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail={"code": "job_template_not_found"})
+    return {"message": "Job template deleted", "template_id": str(template_id)}
 
 
 # Parameter sweeps. These literal routes must stay above ``/{job_id}`` for

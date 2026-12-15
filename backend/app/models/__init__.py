@@ -9,6 +9,7 @@ __all__ = [
     "ApiToken",
     "BatchJob",
     "BatchJobLog",
+    "BatchJobTemplate",
     "CreditHold",
     "CreditRequest",
     "CreditRequestMessage",
@@ -66,6 +67,7 @@ from app.models.api_token import ApiToken as ApiToken
 from app.models.batch_job import BatchJob as BatchJob
 from app.models.batch_job import BatchJobGroup as BatchJobGroup
 from app.models.batch_job import BatchJobLog as BatchJobLog
+from app.models.batch_job_template import BatchJobTemplate as BatchJobTemplate
 from app.models.credit_hold import CreditHold as CreditHold
 from app.models.credit_request import CreditRequest as CreditRequest
 from app.models.credit_request import CreditRequestMessage as CreditRequestMessage

@@ -358,6 +358,46 @@ export interface JobScheduleList {
   items: JobSchedule[]
 }
 
+/**
+ * Saved job template: a reusable submit payload with current logical ids.
+ * There is deliberately no ``scheduled_for`` — templates are timeless and
+ * scheduling is chosen per submission. ``secret_id`` is a logical reference;
+ * submitting re-pins the secret's current version.
+ */
+export interface JobTemplate {
+  id: string
+  owner_id: string
+  name: string
+  revision_id: string | null
+  plan_id: string | null
+  volume_id: string | null
+  argv: string[]
+  max_runtime_seconds: number
+  outputs: string[]
+  input_volumes: JobInputVolumeRequest[]
+  retry_policy: RetryPolicy | null
+  secret_id: string | null
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface CreateJobTemplateRequest {
+  name: string
+  revision_id: string
+  plan_id: string
+  volume_id: string
+  argv: string[]
+  max_runtime_seconds?: number | null
+  outputs?: string[]
+  retry_policy?: RetryPolicy | null
+  secret_id?: string | null
+  input_volumes?: JobInputVolumeRequest[]
+}
+
+export interface JobTemplateList {
+  items: JobTemplate[]
+}
+
 export interface ScheduleRunHistoryItem {
   id: string
   schedule_kind: string
@@ -401,6 +441,8 @@ export type JobErrorCode =
   | 'retry_cost_cap_exceeded'
   | 'queue_full'
   | 'job_group_not_found'
+  | 'job_template_not_found'
+  | 'job_template_name_conflict'
 
 export type JobFormField =
   | 'name'

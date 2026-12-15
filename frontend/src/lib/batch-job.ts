@@ -4,6 +4,7 @@
 import type {
   CreateJobRequest,
   CreateJobSweepRequest,
+  CreateJobTemplateRequest,
   JobBilling,
   JobBillingMode,
   JobCapabilities,
@@ -14,6 +15,7 @@ import type {
   JobLogState,
   JobOutcomeCode,
   JobState,
+  JobTemplate,
   RetryPolicy,
 } from '../types/batch-job'
 
@@ -249,6 +251,8 @@ const JOB_ERROR_COPY: Record<string, string> = {
   queue_full:
     'This sweep would exceed your queued job limit. Cancel queued jobs or submit fewer parameters.',
   job_group_not_found: 'This job group is unavailable or no longer exists.',
+  job_template_not_found: 'This job template is unavailable or no longer exists.',
+  job_template_name_conflict: 'A template with that name already exists. Choose another name.',
 }
 
 const JOB_ERROR_FIELDS: Record<string, JobFormField> = {
@@ -263,6 +267,7 @@ const JOB_ERROR_FIELDS: Record<string, JobFormField> = {
   secret_unavailable: 'secret_id',
   invalid_retry_policy: 'retry_policy',
   retry_cost_cap_exceeded: 'retry_policy',
+  job_template_name_conflict: 'name',
 }
 
 const JOB_LOG_LABELS: Record<JobLogState, string> = {
@@ -450,6 +455,48 @@ export function jobInitialValuesFromDetail(job: {
           })),
         }
       : {}),
+  }
+}
+
+/**
+ * Prefill values for the new-job dialog derived from a saved template.
+ * Templates carry no start time, so the result never sets ``scheduled_for``;
+ * the user picks scheduling per submission in the dialog.
+ */
+export function jobInitialValuesFromTemplate(template: JobTemplate): CreateJobRequest {
+  return {
+    name: template.name,
+    revision_id: template.revision_id ?? '',
+    plan_id: template.plan_id ?? '',
+    volume_id: template.volume_id ?? '',
+    argv: [...template.argv],
+    max_runtime_seconds: template.max_runtime_seconds,
+    outputs: [...template.outputs],
+    ...(template.secret_id ? { secret_id: template.secret_id } : {}),
+    retry_policy: template.retry_policy ? { ...template.retry_policy } : undefined,
+    input_volumes: template.input_volumes.map((input) => ({ ...input })),
+  }
+}
+
+/**
+ * Build a template-save request from a validated single-job submit request.
+ * The start time is dropped on purpose: templates are timeless.
+ */
+export function jobTemplateRequestFromSubmit(
+  request: CreateJobRequest,
+  templateName: string
+): CreateJobTemplateRequest {
+  return {
+    name: templateName.trim(),
+    revision_id: request.revision_id,
+    plan_id: request.plan_id,
+    volume_id: request.volume_id,
+    argv: [...request.argv],
+    max_runtime_seconds: request.max_runtime_seconds,
+    outputs: [...(request.outputs ?? [])],
+    secret_id: request.secret_id ?? null,
+    retry_policy: request.retry_policy ? { ...request.retry_policy } : null,
+    input_volumes: (request.input_volumes ?? []).map((input) => ({ ...input })),
   }
 }
 

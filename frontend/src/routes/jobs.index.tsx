@@ -18,12 +18,14 @@ import {
 } from '../components/jobs/job-list'
 import { NewJobDialog } from '../components/jobs/new-job-dialog'
 import { JobGroupsPanel } from '../components/jobs/job-groups-panel'
+import { JobTemplatesPanel } from '../components/jobs/job-templates-panel'
 import { JobSchedulesPanel } from '../components/jobs/job-schedules-panel'
 import { WorkloadSecretsPanel } from '../components/jobs/workload-secrets-panel'
 import {
   canCloneJob,
   jobCloneBlockReason,
   jobInitialValuesFromDetail,
+  jobInitialValuesFromTemplate,
   parseJobListSearch,
   jobErrorMessage,
   JOB_LIST_FILTERS,
@@ -35,7 +37,13 @@ import { usePageGuard } from '../hooks/use-page-guard'
 import { useConfirmDialog } from '../components/ui/confirm-dialog'
 import { useToastStore } from '../stores/toast-store'
 import { cn } from '../lib/utils'
-import type { CreateJobRequest, JobDetail, JobListFilter, JobSummary } from '../types/batch-job'
+import type {
+  CreateJobRequest,
+  JobDetail,
+  JobListFilter,
+  JobSummary,
+  JobTemplate,
+} from '../types/batch-job'
 
 export const Route = createFileRoute('/jobs/')({
   component: JobsPage,
@@ -56,6 +64,7 @@ function JobsPage() {
   const [newJobOpen, setNewJobOpen] = useState(false)
   const [newJobSession, setNewJobSession] = useState(0)
   const [cloneInitialValues, setCloneInitialValues] = useState<CreateJobRequest | null>(null)
+  const [dialogSource, setDialogSource] = useState<'job' | 'template'>('job')
   const [selectedJobIds, setSelectedJobIds] = useState<string[]>([])
   const bulkCancel = useBulkCancelJobs()
   const { confirm, dialog } = useConfirmDialog()
@@ -63,6 +72,14 @@ function JobsPage() {
   const previousOwner = useRef(ownerId)
   const openNewJob = () => {
     setCloneInitialValues(null)
+    setDialogSource('job')
+    setNewJobSession((session) => session + 1)
+    setNewJobOpen(true)
+  }
+
+  const openTemplate = (template: JobTemplate) => {
+    setCloneInitialValues(jobInitialValuesFromTemplate(template))
+    setDialogSource('template')
     setNewJobSession((session) => session + 1)
     setNewJobOpen(true)
   }
@@ -81,6 +98,7 @@ function JobsPage() {
       const detail = await api.get<JobDetail>(`/jobs/${item.id}`)
       if (useAuthStore.getState().user?.id !== ownerId) return
       setCloneInitialValues(jobInitialValuesFromDetail(detail))
+      setDialogSource('job')
       setNewJobSession((session) => session + 1)
       setNewJobOpen(true)
     } catch {
@@ -152,6 +170,7 @@ function JobsPage() {
     // Close and discard a draft when the authorized account changes.
     setNewJobOpen(false)
     setCloneInitialValues(null)
+    setDialogSource('job')
     setSelectedJobIds([])
     setNewJobSession((session) => session + 1)
   }, [ownerId])
@@ -351,6 +370,13 @@ function JobsPage() {
           <WorkloadSecretsPanel capabilities={capabilities.data} canWrite={canWrite} />
           <JobGroupsPanel enabled={jobsEnabled} canWrite={canWrite} />
 
+          <JobTemplatesPanel
+            enabled={jobsEnabled}
+            canSubmit={canSubmit}
+            canWrite={canWrite}
+            onUse={openTemplate}
+          />
+
           <JobSchedulesPanel capabilities={capabilities.data} canSubmit={canSubmit} />
 
           <NewJobDialog
@@ -359,6 +385,7 @@ function JobsPage() {
             onOpenChange={setNewJobOpen}
             capabilities={capabilities.data}
             initialValues={cloneInitialValues}
+            submissionSource={dialogSource}
           />
           {dialog}
         </div>

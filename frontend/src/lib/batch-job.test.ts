@@ -24,6 +24,8 @@ import {
   jobLogStateDescription,
   jobLogStateLabel,
   jobInitialValuesFromDetail,
+  jobInitialValuesFromTemplate,
+  jobTemplateRequestFromSubmit,
   jobChainMaximumCost,
   jobMaximumCost,
   jobPaidBillingSummary,
@@ -50,7 +52,7 @@ import {
   validateDeclaredOutputs,
   validateJobArgv,
 } from './batch-job'
-import type { CreateJobRequest } from '../types/batch-job'
+import type { CreateJobRequest, JobTemplate } from '../types/batch-job'
 
 const limits = { max_argv_items: 4, max_input_bytes: 16 }
 const request: CreateJobRequest = {
@@ -141,6 +143,93 @@ describe('clone / submit again', () => {
       ],
     })
     expect(values.input_volumes).toEqual([{ volume_id: 'volume-2', mount_path: 'inputs/dataset' }])
+  })
+})
+
+describe('saved job templates', () => {
+  const template: JobTemplate = {
+    id: 'template-1',
+    owner_id: 'owner-1',
+    name: 'Nightly checksum',
+    revision_id: 'revision-1',
+    plan_id: 'plan-1',
+    volume_id: 'volume-1',
+    argv: ['python', '/work/input.py', '--checksum'],
+    max_runtime_seconds: 900,
+    outputs: ['results/out.json'],
+    input_volumes: [{ volume_id: 'volume-2', mount_path: 'inputs/dataset' }],
+    retry_policy: { max_attempts: 3, backoff_base_seconds: 30, backoff_cap_seconds: 600 },
+    secret_id: 'secret-1',
+    created_at: '2026-12-01T00:00:00',
+    updated_at: '2026-12-01T00:00:00',
+  }
+
+  it('derives dialog prefill carrying outputs, inputs, retry, and secret — but no start time', () => {
+    const values = jobInitialValuesFromTemplate(template)
+    expect(values).toEqual({
+      name: 'Nightly checksum',
+      revision_id: 'revision-1',
+      plan_id: 'plan-1',
+      volume_id: 'volume-1',
+      argv: ['python', '/work/input.py', '--checksum'],
+      max_runtime_seconds: 900,
+      outputs: ['results/out.json'],
+      secret_id: 'secret-1',
+      retry_policy: { max_attempts: 3, backoff_base_seconds: 30, backoff_cap_seconds: 600 },
+      input_volumes: [{ volume_id: 'volume-2', mount_path: 'inputs/dataset' }],
+    })
+    expect(values.scheduled_for).toBeUndefined()
+    // Prefill copies collections so editing the dialog cannot mutate the template.
+    values.argv.push('mutated')
+    values.input_volumes?.push({ volume_id: 'volume-9', mount_path: 'inputs/extra' })
+    expect(template.argv).toHaveLength(3)
+    expect(template.input_volumes).toHaveLength(1)
+  })
+
+  it('tolerates stale nulled ids from a deleted plan or volume', () => {
+    const values = jobInitialValuesFromTemplate({
+      ...template,
+      plan_id: null,
+      volume_id: null,
+      secret_id: null,
+      retry_policy: null,
+    })
+    expect(values.plan_id).toBe('')
+    expect(values.volume_id).toBe('')
+    expect(values.secret_id).toBeUndefined()
+    expect(values.retry_policy).toBeUndefined()
+  })
+
+  it('builds a save request from a validated submit, dropping scheduled_for', () => {
+    const saved = jobTemplateRequestFromSubmit(
+      {
+        ...request,
+        scheduled_for: '2026-12-20T03:00:00.000Z',
+        secret_id: 'secret-1',
+        retry_policy: { max_attempts: 2 },
+        input_volumes: [{ volume_id: 'volume-2', mount_path: 'inputs/dataset' }],
+      },
+      '  Nightly checksum  '
+    )
+    expect(saved).toEqual({
+      name: 'Nightly checksum',
+      revision_id: 'revision-1',
+      plan_id: 'plan-1',
+      volume_id: 'volume-1',
+      argv: ['python', '/work/input.py'],
+      max_runtime_seconds: 1800,
+      outputs: ['results/out.json'],
+      secret_id: 'secret-1',
+      retry_policy: { max_attempts: 2 },
+      input_volumes: [{ volume_id: 'volume-2', mount_path: 'inputs/dataset' }],
+    })
+    expect(saved).not.toHaveProperty('scheduled_for')
+  })
+
+  it('reports template name conflicts on the name field', () => {
+    expect(jobErrorMessage('job_template_name_conflict', 'fallback')).toContain('already exists')
+    expect(jobErrorField('job_template_name_conflict')).toBe('name')
+    expect(jobErrorMessage('job_template_not_found', 'fallback')).toContain('no longer exists')
   })
 })
 

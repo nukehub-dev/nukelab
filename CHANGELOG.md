@@ -16,6 +16,12 @@ section.
 
 ### Added
 
+- Saved job templates: owners can save a reusable batch-job payload (revision,
+  plan, volumes, command, declared outputs, retry policy, and logical workload
+  secret) from the new-job dialog via “Save as template”, list/use/delete them
+  from the Jobs page, and prefill a new submission from one. Templates store
+  current logical ids only — no frozen snapshots and no start time — name
+  conflicts return 409, and every choice is revalidated at submission.
 - GPU batch jobs: plans with `gpu_limit > 0` and `allow_batch_jobs` can now
   run batch jobs. Admission reserves exclusive devices from the shared GPU
   pool inside the admission transaction (journaled as
