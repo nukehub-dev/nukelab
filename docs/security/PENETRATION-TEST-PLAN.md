@@ -2,7 +2,7 @@
 
 > **Status:** Draft — Ready for review and scheduling  
 > **Version:** 1.0  
-> **Last Updated:** 2026-06-28  
+> **Last Updated:** 2026-11-19  
 > **Target:** Pre-production security validation before public launch  
 > **Engagement Type:** Full-stack black-box, grey-box, and white-box assessment  
 
@@ -10,7 +10,7 @@
 
 ## 1. Executive Summary
 
-NukeLab v2.0 is a multi-user scientific-computing platform built on **Vite + React 19 SPA**, **FastAPI**, **PostgreSQL 18**, **Redis**, **Traefik v3**, and **Docker/Podman**. The platform manages user identity, role-based access control, resource quotas, containerized IDE environments (NukeIDE/Theia), credit billing, audit logging, real-time monitoring, and shared workspaces.
+NukeLab v2.0 is a multi-user scientific-computing platform built on **Vite + React 19 SPA**, **FastAPI**, **PostgreSQL 17**, **Redis**, **Traefik v3**, and **Docker/Podman**. The platform manages user identity, role-based access control, resource quotas, containerized IDE environments (NukeIDE/Theia), credit billing, audit logging, real-time monitoring, and shared workspaces.
 
 An internal OWASP Top 10 audit (`OWASP-AUDIT.md`) has already been performed and rates the platform as **Pass ✅** with one medium residual risk (A08 — signed commits / artifact signing). However, a formal, independent penetration test is required before production launch to validate:
 
@@ -56,7 +56,7 @@ This document defines scope, methodology, test cases, tools, timeline, deliverab
 
 | Layer | Target | Notes |
 |-------|--------|-------|
-| **Frontend SPA** | `https://nukelab.example.com/app/*` | Vite + React 19, TanStack Router, TanStack Query, shadcn/ui |
+| **Frontend SPA** | `https://nukelab.example.com/app/*` | Vite + React 19, TanStack Router, TanStack Query, custom Tailwind components |
 | **Backend API** | `https://nukelab.example.com/api/*` | FastAPI, Pydantic v2, SQLAlchemy async |
 | **Auth Endpoints** | `/api/auth/*`, OAuth2 callback, refresh, logout | Local + NukeHub OAuth modes |
 | **User Containers** | `/user/{username}/{serverName}/*` | NukeIDE (Theia + Nginx JWT proxy) |
@@ -64,7 +64,7 @@ This document defines scope, methodology, test cases, tools, timeline, deliverab
 | **Metrics/Prometheus** | `/api/metrics` | Gated by Traefik ForwardAuth |
 | **Reverse Proxy** | Traefik v3 static + dynamic config | `infrastructure/traefik/` |
 | **Container Runtime** | Docker/Podman daemon, user containers, networks, volumes | Including capability drops, seccomp, AppArmor/SELinux |
-| **Database** | PostgreSQL 18 + PgBouncer | Credential storage, connection strings, access controls |
+| **Database** | PostgreSQL 17 + PgBouncer | Credential storage, connection strings, access controls |
 | **Cache/Queue** | Redis | Session storage, Celery broker, pub/sub |
 | **CI/CD** | `.github/workflows/*.yml`, container images, GHCR registry | Supply-chain and secret-exposure review |
 | **Source Code** | Full monorepo (white-box review) | `backend/`, `frontend/`, `environments/`, `scripts/` |
@@ -140,9 +140,9 @@ Phase 10: Remediation Support & Retest
 | CFG-05 | Review CSRF double-submit protection | `backend/app/middleware/csrf.py` | State-changing cookie-authenticated requests require matching token |
 | CFG-06 | Review IP allowlist/blocklist middleware | `backend/app/middleware/ip_restriction.py` | CIDR support; self-block prevention; auth/health exempt |
 | CFG-07 | Review request size limits | `backend/app/middleware/request_size_limit.py` | 10 MB default; chunked-transfer abort |
-| CFG-08 | Review path traversal prevention | `backend/app/core/security.py::secure_path()` | `Path.resolve()` + `relative_to()` validation; whitelist for avatars |
+| CFG-08 | Review path traversal prevention | `backend/app/core/filesystem.py::secure_path()` | `Path.resolve()` + `relative_to()` validation; whitelist for avatars |
 | CFG-09 | Review Docker spawner security options | `backend/app/container/spawner.py` | Non-root user, read-only root fs, no new privileges, capability drop, seccomp |
-| CFG-10 | Review Traefik TLS and middleware config | `infrastructure/traefik/traefik.yml`, `dynamic/*.yml` | TLS 1.3, no insecure dashboard, no browserXssFilter |
+| CFG-10 | Review Traefik TLS and middleware config | `infrastructure/traefik/traefik.yml`, `dynamic/*.yml` | TLS 1.3, no insecure dashboard, no browserXssFilter, supported release, alias-header deletion, bounded ForwardAuth response |
 | CFG-11 | Review environment variable and secret handling | `.env.example`, compose files, CI secrets | No hardcoded secrets; production validation refuses defaults |
 
 ### 5.3 Phase 3 — Authentication & Session Management
@@ -249,15 +249,15 @@ Phase 10: Remediation Support & Retest
 | ID | Test | Target | Expected Result |
 |----|------|--------|-----------------|
 | CICD-01 | Dependency vulnerability scanning | `./nukelabctl security` | `pip-audit` and `npm audit` pass; no ignored criticals |
-| CICD-02 | Container image scanning in CI | `.github/workflows/security.yml` | Trivy/Grype gate on backend/frontend/env images |
+| CICD-02 | Container image scanning in CI | `.github/workflows/security.yml` | Non-blocking Trivy SARIF scans for backend, frontend and volume-helper images; Grype and environment-image scans are not integrated |
 | CICD-03 | Secret scanning in repository | Gitleaks/TruffleHog scan | No active secrets in git history. TruffleHog runs with `--exclude-detectors=Lob`: its `test_` key pattern false-positives on Python test function names and NukeLab never uses the Lob API |
-| CICD-04 | Signed commits / artifact signing | Git config, GHCR images | Commits signed; images signed with Cosign (target state). Implemented: signed-commits check warns until enforced; Cosign signing workflow in `.github/workflows/security.yml` |
-| CICD-04a | Git commit signing verification | `.github/workflows/security.yml` | CI runs `./nukelabctl security --signed-commits` on every push/PR; warns during transition, fails once branch protection requires signed commits |
-| CICD-04b | Container image signing with Cosign | `.github/workflows/security.yml` | Built backend/frontend/auth-sidecar images are signed with Cosign keyless signing using GitHub OIDC; signatures published to GHCR |
-| CICD-04c | Cosign signature verification | `.github/workflows/security.yml` / downstream consumers | Published image signatures can be verified with `cosign verify --certificate-identity-regexp` and policy enforced in deployment workflows |
+| CICD-04 | Signed commits / artifact signing | Git config, GHCR images | Target state: signed commits and Cosign-signed images. Implemented: signed-commits check warns until enforced. Cosign signing is not implemented. |
+| CICD-04a | Git commit signing verification | `.github/workflows/security.yml` | CI runs `./nukelabctl security --signed-commits` on every push/PR and warns during the transition; `continue-on-error` keeps it non-blocking until enforcement is enabled |
+| CICD-04b | Container image signing with Cosign | `.github/workflows/security.yml` | Target state: built backend/frontend/auth-sidecar/volume-helper images are signed with Cosign keyless signing using GitHub OIDC; signatures published to GHCR. Not yet implemented |
+| CICD-04c | Cosign signature verification | `.github/workflows/security.yml` / downstream consumers | Future requirement once Cosign signing exists: verify with `cosign verify --certificate-identity-regexp` and enforce policy in deployment workflows |
 | CICD-05 | Workflow permissions | `.github/workflows/*.yml` | Minimal `permissions`, no `pull_request_target` abuse |
-| CICD-06 | Base image pinning | Dockerfiles | All external base images pinned by digest; verified by `./nukelabctl security --check-base-images` |
-| CICD-07 | SBOM generation | CI artifacts | CycloneDX/SPDX SBOM produced per release |
+| CICD-06 | Base image pinning | Dockerfiles | All external base images pinned by digest; verified strictly by the `Base Image Pinning` job in `.github/workflows/security.yml` and included in `Security Gate` |
+| CICD-07 | SBOM generation | CI artifacts | Deterministic CycloneDX SBOM produced for every published release image and attached as a build attestation; the release workflow verifies the SBOM and provenance predicates |
 
 ### 5.9 Phase 9 — WebSocket & Real-Time Channel Testing
 
@@ -303,12 +303,15 @@ Phase 10: Remediation Support & Retest
 
 ### 6.3 Custom NukeLab Test Scripts
 
-The following scripts should be created as part of the engagement to enable repeatable retests:
+Existing and planned NukeLab test scripts for repeatable retests:
 
 - `backend/tests/security/test_bola.py` — automated BOLA sweeps across server/volume/workspace/credit endpoints.
 - `backend/tests/security/test_bfla.py` — privilege-escalation matrix across all roles.
 - `backend/tests/security/test_auth_tokens.py` — JWT manipulation and token-scope abuse.
 - `backend/tests/security/test_credit_race.py` — concurrent credit/spawn race tests.
+- `backend/tests/container/test_image_identity.py` and `test_reserved_spawner.py` — immutable identity/cache, fail-closed required toolchain/readiness, existing-data preservation and uncertain helper regressions. Creation APIs and queue workers select the reserved orchestration boundary; the combined browser/worker/runtime scenario verifies admitted identity.
+- Queue, schedule and health tasks run in `celery-worker`; verify its Compose environment carries the same hardening/auth/runtime settings as `backend`, then inspect a queue-admitted container with `./nukelabctl verify-hardening`.
+- `backend/tests/security/test_volume_archive.py` — implemented helper regressions for checksum corruption, path/link traversal, special members, metadata/expansion quotas, and private staging. Recovery API/runtime integration adds owner/scope checks, durable writer exclusion, all-container attachment checks and fixed hardened helpers. Verify disabled capability behavior, restore pins, uncertain executor protection and bounded storage in the focused recovery tests; the combined isolated runtime scenario and corrupt-artifact drill pass locally and are wired into required CI.
 - `backend/tests/security/test_container_isolation.py` — runtime container escape/isolation checks.
 - `scripts/run-pentest-scans.sh` — orchestrates Trivy, ZAP, Nuclei, and custom pytest suites. Implemented.
 - `frontend/e2e/security/*.spec.ts` — Playwright tests for CSRF, XSS, and role-based UI hiding. Implemented (`frontend/e2e/security/frontend-security.spec.ts`).
@@ -415,11 +418,11 @@ Use CVSS 4.0 with the following mapping:
 | Rate Limiting | `backend/app/middleware/rate_limit.py` | Confirm tier enforcement and bypass resistance |
 | CSRF | `backend/app/middleware/csrf.py` | Validate double-submit on all state-changing routes |
 | Security Headers | `backend/app/core/security_headers_asgi.py` | Confirm headers on 200/400/500 responses |
-| Path Traversal | `backend/app/core/security.py::secure_path()` | Test traversal in file endpoints |
+| Path Traversal | `backend/app/core/filesystem.py::secure_path()` | Test traversal in file endpoints |
 | Container Security | `backend/app/container/spawner.py` | Verify non-root, capability drop, no docker socket |
 | Audit Logging | `backend/app/middleware/audit.py` | Confirm all privilege tests are logged |
 | Credit System | `backend/app/services/credit_service.py` | Race-condition and logic-abuse tests |
-| CORS | `backend/app/middleware/cors.py` / config | Verify production origin whitelist |
+| CORS | `backend/app/main.py` (`CORSMiddleware`) / config | Verify production origin whitelist |
 | IP Restrictions | `backend/app/middleware/ip_restriction.py` | Test CIDR matching and self-block prevention |
 
 ---
@@ -451,3 +454,88 @@ Use CVSS 4.0 with the following mapping:
 **Prepared for:** NukeLab Security Review  
 **Prepared by:** Security Engineering  
 **Date:** 2026-06-28
+
+## Lifecycle admission and queue concurrency checks
+
+- Race delayed list/detail runtime probes against start, stop and replacement;
+  verify reservations and newer generations remain authoritative (PENT-NKL-014).
+- Race queue cancellation against dispatch claims; verify owner scoping and a
+  single executor, including repeated delivery and account switches in the UI.
+- Kill a worker at each persisted journal boundary. Confirm uncertain runtime
+  outcomes retain GPU/mount/resource protection without TTL takeover.
+- Verify wrong owner/server runtime labels fail closed and predecessor removal
+  is proven before replacement guards or allocations are released.
+- Run runtime races only on an isolated daemon. Unit/database regressions do not
+  replace the combined browser/runtime acceptance exercise.
+
+## Provenance and manifest recreation checks
+
+- Verify read/manage scopes and separate read/write permissions on metadata
+  preview, including management-only tokens and dynamic role overrides (PENT-NKL-016).
+- Tamper image identity, environment names, toolchain layout, schema version,
+  privileged fields and raw environment values. Reject before runtime side effects.
+- Confirm owned source IDs, JWT/reason/audit requirements for foreign history,
+  saved redaction and historical readability after revocation.
+- Verify submitted volume paths/modes match the preview and remain explicitly
+  bound to currently permitted volumes. Reject system/toolchain mount overlaps.
+- Revoke approval or remove pinned images between preview and submit; revalidate
+  without mutable-tag fallback or accidental reservations on preflight failure.
+- Exercise account changes during preview, export and accepted recreation so late
+  responses cannot populate another actor's UI or navigate for that account.
+- Rehearse tag/template changes and actual file/image identities against an
+  isolated runtime; mocked browser responses do not prove artifact portability.
+
+### Private-volume recovery controls
+
+- Reject foreign/private-workspace/shared/live or stopped-container-attached sources;
+  inspect unmanaged containers too and fail closed on unknown runtime state.
+- Race backup admission against launch, file deletion, sharing, metadata and deletion;
+  only one exclusive operation may commit. No locks span runtime I/O.
+- Restore corrupted/path-traversing/oversized archives only into new protected targets;
+  verify failed and incomplete destinations cannot be browsed or mounted.
+- Verify fixed immutable helper image, UID/GID 65532, no network/capabilities/socket,
+  read-only root/source mounts, resource limits and timeout termination proof.
+- Crash or lose daemon responses at create/start/wait/delete; retained guards and
+  reservations require explicit verified recovery, never elapsed-time takeover.
+- Verify active restores pin retention/deletion, broker redelivery is idempotent,
+  and no API response exposes host paths, archive bytes or helper diagnostics.
+
+## Batch job controls
+
+Single-run batch jobs add an owner command surface, a headless runtime, and a
+sanitized operator view with proof-only reconcile. Test each control without
+treating a unit test as runtime proof.
+
+| Control | Test focus | Regression evidence |
+|---|---|---|
+| JWT owner authorization | API tokens are rejected; guest/foreign IDs return 403/404 without confirming existence; capabilities/history/logs remain readable while submission is disabled | [test_jobs.py](../../backend/tests/api/test_jobs.py), [test_job_ownership.py](../../backend/tests/security/test_job_ownership.py) |
+| Plan availability | Server launch rejects plans with `allow_servers=false`; job submission and admission reject CPU plans without `allow_batch_jobs`; availability mutations serialize with server assignment; a stopped move that loses eligibility preserves the original plan; job rate and flags are rechecked at admission | [test_plan_service.py](../../backend/tests/services/test_plan_service.py), [test_server_launch_service.py](../../backend/tests/services/test_server_launch_service.py), [test_batch_job_service.py](../../backend/tests/services/test_batch_job_service.py) |
+| Submission policy | Startup rejects malformed pilot allowlists. Cohort removal, revoked revision/permission, changed plan snapshot, GPU plan, foreign/busy volume, oversized argv/runtime, and paid flag/hold rejection fail without a reservation | [test_job_ownership.py](../../backend/tests/security/test_job_ownership.py), [test_batch_job_admission.py](../../backend/tests/services/test_batch_job_admission.py), [test_batch_job_service.py](../../backend/tests/services/test_batch_job_service.py) |
+| Credit hold and settlement | Paid submission creates one hold under the admission/user lock; insufficient spendable balance returns 402 with no row; foreign owners cannot release a hold; admission requires a held authorization matching the frozen charge; terminal results settle actual runtime with a one-credit minimum after a proved start, refund unused authorization, record unpaid instead of raising, preserve hold, balance and ledger when the start or interval is unproven | [test_credit_holds.py](../../backend/tests/services/test_credit_holds.py), [test_batch_job_billing.py](../../backend/tests/services/test_batch_job_billing.py), [test_paid_job_holds.py](../../backend/tests/security/test_paid_job_holds.py) |
+| Runtime release proof | Terminal release rechecks fence, reservation, state, executor claim, container identity, preparation/create/start checkpoints, helper absence, and observation age under the finalization lock; a stale, changed, conflicting, or ambiguous proof releases nothing; the same live executor may witness absence only while it still holds the row claim; created-but-unstarted objects are removed by exact identity and fence before zero-usage settlement | [test_batch_job_finalizer.py](../../backend/tests/services/test_batch_job_finalizer.py), [test_batch_job_runtime.py](../../backend/tests/services/test_batch_job_runtime.py), [test_batch_job_monitor.py](../../backend/tests/services/test_batch_job_monitor.py), [test_batch_job_recovery.py](../../backend/tests/services/test_batch_job_recovery.py) |
+| Idempotency and replay | Reuse a key with the same payload returns the original job; a changed payload returns 409; broker redelivery cannot create a second runtime | [test_batch_job_admission.py](../../backend/tests/services/test_batch_job_admission.py), [test_batch_job_dispatch.py](../../backend/tests/services/test_batch_job_dispatch.py) |
+| Admin cross-owner privacy | `ADMIN_ACCESS` + a cross-owner job read grant (`jobs:read_all`, `jobs:access_others`, or the legacy `operations:read_all`) + JWT are required; owner names are bounded; argv, logs, environment values, image references, runtime identity, volume paths and fencing tokens never appear | [test_admin_jobs.py](../../backend/tests/api/test_admin_jobs.py), [test_admin_jobs_privacy.py](../../backend/tests/security/test_admin_jobs_privacy.py) |
+| Safe admin cancellation | `ADMIN_ACCESS` + (`jobs:write_all` or legacy `operations:manage_all`) + JWT and a bounded reason are required; queued jobs release the full hold, started jobs retain reservation/guard/hold until proof, `recovery_required` is refused, terminal rows are idempotent, audit failure blocks mutation, and force/release fields are rejected | [test_admin_jobs.py](../../backend/tests/api/test_admin_jobs.py), [test_admin_jobs_privacy.py](../../backend/tests/security/test_admin_jobs_privacy.py) |
+| Proof-only reconcile authorization | `ADMIN_ACCESS` + (`jobs:write_all` or legacy `operations:manage_all`) + JWT and a bounded reason are required; ambiguous/running/non-recovery rows return 409 and release nothing; terminal rows are idempotent; audit failure blocks mutation; no force/override input is accepted | [test_admin_jobs.py](../../backend/tests/api/test_admin_jobs.py), [test_batch_job_recovery.py](../../backend/tests/services/test_batch_job_recovery.py), [test_admin_jobs_privacy.py](../../backend/tests/security/test_admin_jobs_privacy.py) |
+| Storage enforcement truthfulness | Capabilities report kernel enforcement; required-but-unenforced submission fails closed; admission proves the exact daemon volume, project ownership, inheritance and hard cap through a read-only probe; conflicting ownership blocks quota mutation | [test_batch_job_storage_capability.py](../../backend/tests/services/test_batch_job_storage_capability.py) |
+| Retention and completion delivery | Expired payloads are physically removed without altering the result; completion notifications are deduplicated, bounded, and best effort; delivery failure leaves the result and guard release intact | [test_batch_job_retention.py](../../backend/tests/services/test_batch_job_retention.py), [test_batch_job_notifications.py](../../backend/tests/services/test_batch_job_notifications.py) |
+| Exclusive volume writer guard | `job_writer` conflicts with file mutation, sharing/metadata changes, launch mounts, backup/restore, and deletion; an unrelated volume is unaffected; release requires termination proof | [test_batch_job_volume_guard.py](../../backend/tests/services/test_batch_job_volume_guard.py) |
+| Hardened headless runtime | Fixed UID 65532, read-only rootfs, `CapDrop=ALL`, no-new-privileges, no network/ports/restart, bounded pids/memory/tmpfs, literal argv, and `/work` preparation before the job; reject malformed mounts/labels/env | [test_batch_driver.py](../../backend/tests/container/test_batch_driver.py), [test_batch_job_runtime.py](../../backend/tests/services/test_batch_job_runtime.py) |
+| Bounded input, logs and deadlines | Argument/runtime bounds reject before admission; logs keep only the newest byte-bounded tail; the deadline starts at observed start and stop/settle precedence preserves a natural early exit | [test_batch_job_service.py](../../backend/tests/services/test_batch_job_service.py), [test_batch_job_monitor.py](../../backend/tests/services/test_batch_job_monitor.py) |
+| Cleanup and recovery | Lost create/start responses retain the reservation; stale heartbeats only inspect; `recovery_required` keeps the guard; worker termination can unblock exact helper recovery once daemon create is resolved; unresolved operation outcomes retain protection; the recovery scan rotates unresolved rows fairly; cleanup failure is recorded and retried without reopening the result | [test_batch_job_runtime.py](../../backend/tests/services/test_batch_job_runtime.py), [test_batch_job_recovery.py](../../backend/tests/services/test_batch_job_recovery.py), [test_batch_job_scale_bounds.py](../../backend/tests/services/test_batch_job_scale_bounds.py), [test_batch_job_workers.py](../../backend/tests/tasks/test_batch_job_workers.py) |
+
+Run runtime races only on an isolated daemon. The current release has a real
+API→PostgreSQL/Redis/Celery/Docker `@jobs-runtime` scenario on a disposable
+Docker stack plus worker and broker interruption drills that prove one create,
+one start, one terminal result, one released guard, and zero billing. The same
+stack also proved a paid job end to end: a 2-NUKE hold, 1 NUKE charged for
+observed runtime, one `batch_job_usage` ledger entry, and a released hold. Paid
+integration, concurrency, and migration suites pass locally. The explicit CI
+browser jobs and the checkpoint-selectable interruption drill also pass on
+hosted GitHub Actions; the drill exercised pre-admission broker loss, reserved,
+prepared, created-before-start, start-requested, post-execution, and paid
+running interruption with zero duplicate starts and one released guard. A real
+XFS project-quota host rejected an over-cap write at a 64 MiB hard limit while
+an 8 MiB control write succeeded. Mixed-load scale and staging rehearsals
+remain; an external assessment must not treat the mocked browser or service
+suites as those proofs.

@@ -14,19 +14,345 @@ section.
 
 ## [Unreleased]
 
+## [2.4.1] - 2026-12-12
+
+### Added
+
+- Read-only `./nukelabctl doctor --pre-upgrade` verifies the requested release
+  image identity (tags or verified digests, baked backend version, consistent
+  backend/worker/Beat and frontend artifacts), rendered production settings,
+  schema compatibility, maintenance state, the effective proxy configuration,
+  and the full live-work/recovery drain guard before downtime.
+- An isolated forward/fallback upgrade rehearsal and an opt-in `Upgrade
+  Rehearsal` workflow exercise the strict shipped operator path with the
+  production Compose CLI version and upload image, revision, checkpoint and
+  timing evidence.
+- A hermetic shell regression suite under `scripts/tests/` runs in `selftest`
+  and the `Test Scripts` CI gate; shell linting is also a required CI job.
+
+### Changed
+
+- `./nukelabctl doctor --post-upgrade` retries transient ingress connection
+  failures, bounds the whole run with a deadline, detaches stdin from every
+  probe, verifies digest-pinned image identity, and can probe the backend
+  container locally when ingress is closed. Local mode verifies only the data
+  and application services (no Traefik, frontend or frontend image identity)
+  and reads the release version from the running backend process.
+  `--allow-maintenance` applies to the local probe only; public verification
+  requires a healthy `200` through ingress. Worker readiness requires a fresh
+  heartbeat whose container ID and exact start time match the currently running
+  Celery worker; historical rows never satisfy it.
+- `./nukelabctl doctor --pre-upgrade` binds frontend identity to the requested
+  release through the OCI `org.opencontainers.image.version` label. For
+  unlabeled images, the local expected-version tag must resolve to the same
+  image.
+- `./nukelabctl update` verifies pinned candidate images and effective Compose
+  rendering before reporting success. `db-migrate` keeps its snapshot contract
+  and detaches stdin for non-interactive probes.
+- The upgrade runbook keeps ingress closed through a verified checkpoint and
+  the local readiness gate, then clears maintenance through the private backend
+  path and re-verifies locally before starting the frontend and proxy. It
+  closes ingress after a public verification failure and rolls back the images
+  on a compatible live schema, preserving writes since the checkpoint. This
+  release shares Alembic revision `d42cf30ea917` with v2.4.0.
+- The upgrade rehearsal runs in strict mode by default and requires the shipped
+  preflight, migration and post-upgrade verifier; skips and direct-migration
+  fallbacks fail the release rehearsal. It stops and verifies ingress and
+  writers before the checkpoint, uses the shipped plain-SQL checkpoint verified by loading it into a
+  scratch database, uses `--pull never` for targeted startup, exercises busy and
+  drained preflight, cold maintenance, historical-heartbeat rejection, private
+  clear and public recovery, and records lifecycle state at each gate.
+- Application image publication in CI now depends on the shell lint and script
+  test jobs; a failing or cancelled shell gate leaves image pushes unreachable.
+  Published and rehearsal app images carry the OCI version label.
+
+### Fixed
+
+- The backend Docker healthcheck accepts HTTP 200 `healthy` and the expected
+  HTTP 503 `maintenance` response, so Celery worker and Beat can cold-start
+  while persisted maintenance is enabled. Shutdown, transport failures,
+  malformed bodies and unrelated 503s remain unhealthy.
+- The upgrade runbook clears persisted maintenance through a tested private
+  backend command plus a backend recreate, because each uvicorn worker caches
+  the flag and the admin UI/API only updates the worker that handled the
+  request.
+- A stale frontend tag or digest fails preflight. A conflicting OCI version
+  label fails even when an expected-version local tag points to that image.
+- A fresh historical Celery heartbeat row no longer satisfies readiness; the
+  verifier requires the current worker container ID and exact start time and
+  rejects a worker that changes during verification.
+- Ingress-stop and checkpoint failures now abort the rehearsal before any
+  candidate writer starts; stop errors are no longer ignored.
+- The interrupted-readiness rehearsal requires a terminated waiter and a
+  successful retry against live ingress.
+- Production Compose now passes `SESSION_SECRET` to `celery-worker` and
+  `celery-beat`, and gives Beat the same `APP_ENV`, `DEV_MODE`, and
+  `JWT_SECRET` semantics as the worker, so production settings validation no
+  longer requires a worker-only overlay.
+- `check-env` accepts the supported optional keys that `.env.example`
+  comments out (`COMPOSE_OVERLAYS`, `NUKELAB_IMAGE_TAG`, `NUKELAB_VERSION`,
+  `XFS_QUOTA_DEVICE_PATH`) while still reporting missing, unknown and retired
+  keys; messages list key names only.
+- `nukelabctl` resolves a usable home directory when `HOME` is unset, so
+  detached operator and service-managed launchers do not abort before running
+  the verifier.
+
+## [2.4.0] - 2026-12-01
+
+### Added
+
+- Single-run batch jobs for approved environments, CPU plans, and private work
+  volumes. Owners can submit and cancel jobs, follow their status, and read
+  retained results and logs from Jobs.
+- Opt-in paid batch plans reserve the maximum cost at submission, charge for
+  verified runtime, and release the unused authorization.
+- Admin Jobs gives authorized operators a cross-owner view and reason-audited
+  cancellation and reconciliation.
+- Plans can be configured for servers, batch jobs, or both. The deploy dialog
+  and dashboard preselect current catalog defaults for guided first launch.
+- Batch job completion notifications, bounded log retention, and recovery
+  metrics.
+- `./nukelabctl doctor --post-upgrade` checks deployment health, image and schema
+  compatibility, workers, and unresolved recovery rows.
+
+### Fixed
+
+- Interrupted batch operations retain reservations, volume guards, and paid
+  holds until resolved. Recovery can remove an identified preparation helper
+  or never-started container when the daemon evidence supports release.
+- XFS quota ownership keeps project IDs and hard limits independent across
+  volumes. Required batch admission verifies the exact Docker volume and its
+  kernel-enforced cap.
+- Stopped-server plan changes recheck eligibility before committing and
+  preserve the original configuration if interrupted or rejected.
+- Queued paid jobs release their credit holds at expiry even when storage
+  verification is unavailable. Server stop billing settles against locked
+  spendable credits and leaves existing job holds intact.
+- Deleting a verified legacy XFS volume clears its quota and project mapping.
+
+### Security
+
+- Batch workloads use approved immutable images, bounded resources, a
+  read-only root filesystem, and no network. The work volume is reserved for
+  the job until runtime termination is proved.
+- Job access is owner-scoped by default. Cross-owner operations require
+  explicit permissions, and interactive credit charges respect active holds.
+- Malformed batch pilot allowlists are rejected during configuration loading.
+
+Batch submission and paid plans default to disabled. See the
+[batch job rollout and drain guide](docs/operations/OPERATIONS.md#115-batch-job-rollout-and-drain).
+
+## [2.3.0] - 2026-11-22
+
+### Added
+
+- Crash-safe recovery foundation: per-process worker heartbeats with container
+  incarnation identity, fenced operation heartbeats, and active approval reuse.
+  Heartbeat age is an inspection trigger only; it never releases reservations
+  or proves termination by itself.
+- Registry-verified environment identity: bounded OCI/Docker registry
+  resolution with Bearer/Basic authentication, exact platform manifest digest
+  proof, optional registry-verified pulls, and a portable environment
+  fingerprint for cross-install matching. Tag movement never creates a new
+  approval automatically.
+- A range-scoped signed-commit check for pull requests, pushes and release
+  tags, so legacy unsigned history does not block new work.
+- Cross-install environment manifests now match destination approvals by the
+  portable fingerprint only; local-only manifests keep strict local revision
+  matching. Admin operations visibility adds sanitized list/detail views and a
+  proof-only reconcile action with no force path.
+- `doctor` now reports recovery-journal, heartbeat, registry-verification,
+  credential, and legacy-row state without mutating the stack.
+- External Dockerfile base images are now checked by a strict `Base Image
+  Pinning` security job included in `Security Gate`; a weekly review reports
+  upstream tag drift in one tracked issue.
+- Tagged release CI publishes deterministic CycloneDX SBOMs plus build
+  provenance and SBOM attestations for every image, then verifies them with
+  `gh attestation verify`. Normal branch CI does not run the release-only
+  scans.
+- Operators get a read-only cross-owner queue view, and owners get deduplicated
+  recovery attention/completion notifications plus a bounded daily reminder
+  for unresolved recovery-required work. Queue rows include sanitized
+  owner/environment/plan names, requested resources and status summaries; the
+  owner filter uses a directory picker when the operator can read users.
+- Recovery operations show sanitized target and owner names, and environment
+  revision history supports loaded-page portability/revocation filters, search,
+  and copyable full IDs, fingerprints and manifest digests.
+- Recovery metrics and alerts cover worker-heartbeat freshness, recovery-scan
+  health, stalled or recovery-required operations, and registry-verification
+  gaps. Scan freshness is persisted so the backend scrape reports work that ran
+  in the Celery process.
+- Queue `starting` requests are mapped to their launch operation. An orphaned
+  request stays operator-visible until runtime absence is proved, and work is
+  never blindly requeued or cancelled.
+- A backup artifact cleanup interrupted after its durable `delete:<uuid>` claim
+  is recovered only after the claimant is proven stopped; the retry rechecks
+  mounts and either removes the artifact or records `delete_failed`.
+- Volume backup/restore execution now heartbeats under its fenced operation,
+  and proof-backed completion is applied by the reconciler only after artifact
+  and helper-termination checks. The admin UI adds environment-revision and
+  recovery-operation consoles; the console has no force or override path.
+- A launch left `uncertain` by a crash may be adopted as success only when
+  complete runtime and public-readiness proof is available; otherwise it stays
+  protected for operator reconciliation.
+
+### Changed
+
+- Mobile page content and the bottom navigation dock respect iOS safe-area
+  insets, so the last controls remain scrollable above the dock.
+- Recovery scans now use partial indexes matching the active launch, backup and
+  restore selection order. On a 100k/50k/50k seeded journal the three-query
+  p95 dropped from 16.9 ms to 2.4 ms, so the 30-second scan no longer reads
+  completed history.
+- The root README architecture map is now a generated light/dark SVG pair
+  selected by `<picture>`, with local brand icons embedded as data URIs and no
+  CDN or runtime network dependency. The old HTML/PNG source was removed and
+  docs CI verifies the generated SVGs against their checked-in generator.
+
+### Security
+
+- Updated the frontend nginx base to 1.31.9 with Alpine package upgrades, moved
+  the shared environment base to Debian 13.7 and require
+  `nginx >= 1.26.3-3+deb13u11`, and rebuilt the auth sidecar with Go 1.27.4.
+  This picks up the nginx2root and related DSA-6642-1 fixes (CVE-2026-123007,
+  CVE-2026-123633, CVE-2026-121810, CVE-2026-123634, CVE-2026-113425,
+  CVE-2026-118899) plus current Go standard-library fixes.
+- Upgraded Traefik from the end-of-life 3.6 line to 3.7.19, including fixes for
+  the HTTP/1 opaque request-target routing/auth bypass, CONNECT connection-pool
+  poisoning, and ReplacePathRegex traversal advisories. Enabled
+  `global.aliasHeadersStrategy: delete` and bounded monitoring ForwardAuth
+  response bodies.
+- Refreshed frontend lockfile dependencies to clear all `npm audit` findings,
+  including the seroval deserialization issue.
+- Updated the backend runtime base to Python 3.13.18 on Debian 13.7, PyJWT
+  2.14.0, and msgpack 1.2.3, and removed the unused pip/setuptools tools from
+  shipped backend and volume-helper images. Trivy now reports no fixed
+  HIGH/CRITICAL vulnerabilities in either image.
+
+## [2.2.0] - 2026-11-20
+
+### Added
+
+- Required frontend test CI: Vitest units, Vite-only account-switch specs, a
+  disposable real-stack browser suite (including direct gateway access), and the
+  workspace/IDE gateway image job now block image publication. The browser jobs
+  build the real base runtime, approve A/B fixture images, publish Playwright
+  failure artifacts and clean up only their own stack resources.
+- A combined real-stack acceptance scenario covers approved environment A, an
+  offline private-volume backup and restore into a new volume, queued recreation
+  with a capacity wait, owner/privacy checks, actual runtime identity, restored
+  file hashes and a corrupted-artifact failure drill.
+- The trusted volume helper is built, scanned, version-tagged and published as
+  `ghcr.io/nukehub-dev/nukelab-volume-helper`; `pull`/`update` fetch an explicitly
+  configured remote helper image.
+- Owner-scoped offline private-volume backups and restore into new private volumes,
+  with bounded storage, retention, protected recovery history and capability-gated UI.
+  Requires an operator-configured private artifact bind and trusted local helper image.
+- Saved launch provenance and sanitized environment export, with owner recreation
+  and manifest import through currently approved revisions, plans and explicit
+  volume choices. The UI shows the last verified launch and local-only limits.
+- Owner-scoped waiting requests with typed queued acceptance, capability-gated
+  queue polling, pending cancellation and duplicate-request navigation.
+- Dashboard first-run guidance for users without servers, with a direct link
+  that opens the deploy flow instead of leaving new users to find it.
+- Admin first-run `/admin/setup` checklist for publishing an active public
+  environment, making plans available to users and testing the first launch.
+  Dashboard and deploy dialogs now show truthful prerequisite states when the
+  catalog is incomplete.
+- Fresh installs seed Small/Medium/Large plans visible to the `user` role;
+  XLarge remains admin-only. Re-seeding never overwrites admin edits.
+- Durable fenced lifecycle operations for start, restart, resize, stop and delete;
+  pinned launch generations and reservations survive uncertain runtime outcomes.
+- Shared launch orchestration reserves server, GPU and volume-mount identities
+  before provisioning, with pinned runtime/toolchain artifacts and bounded queue
+  dispatch selected by creation APIs and queue workers.
+- Immutable toolchain cache preparation verifies artifact, platform and layout;
+  live caches are never repopulated and uncertain helpers retain their locks.
+  An opt-in isolated container test rehearses tag replacement while a reader
+  keeps the original cache mounted.
+- Backend foundations for durable queue requests, approved environment revisions,
+  launch provenance, transaction-owned admission, and exclusive volume operations.
+- Bounded archive validation and extraction into fresh destinations, with checksum,
+  path/link, metadata, expansion and ownership checks.
+- Configurable allocatable CPU, memory and disk budgets and queue policy settings.
+
+### Changed
+
+- The new waiting-request, environment-provenance and volume-recovery surfaces
+  now follow the platform's bubble cards, semantic status pills, compact
+  metadata, responsive drawers and mobile layouts.
+- Volume recovery history uses full-width Backups/Restores tabs, opens
+  restore-only volumes on Restores and avoids duplicating the summary grid.
+- Plan administration now refuses to remove the last active plan, or the last
+  active plan available to users, so the catalog cannot be made un-deployable.
+  Admins can still edit resources, pricing, names and other plan fields.
+
+### Fixed
+
+- Notification toasts deduplicate by notification id and suppress recent replay
+  on shell remounts, so queue/usage/volume page switches no longer repeat the
+  same server-start event.
+- Admin deep links and refreshes wait for the first profile fetch instead of
+  redirecting to the dashboard while the persisted auth store is still empty.
+- `./nukelabctl restore` accepts `--stamp <revision>` so a pre-migration rollback
+  snapshot is stamped with the previous release's Alembic head instead of the
+  running image's head. Compose now passes `DB_SCHEMA_GUARD` from `.env`.
+- Queue-, schedule- and health-admitted servers now receive the same container
+  hardening, server-auth, public URL and runtime settings as API-created
+  servers; the Celery worker no longer silently spawns unhardened runtimes.
+- A newly created empty private volume selected by a launch is initialized for
+  the non-root runtime once; existing data volumes keep their permissions.
+- Read-only runtime root filesystems provide a writable `/home`, so servers that
+  mount only explicit data volumes can start.
+- Recovery attachment/artifact checks ignore trusted platform containers that
+  bind the private storage root, so child volumes can detach and retained
+  backups can be deleted.
+- Traefik is upgraded to a release compatible with Docker Engine 29's minimum
+  API version, and Kombu is pinned to the version compatible with the pinned
+  redis-py.
+- Frontend permission evaluation now expands `*_read_all`/`*_write_all` grants
+  into their owner-scoped implications, matching backend RBAC so admins can use
+  queue, provenance and recovery controls, while a wildcard grant still covers
+  future permissions.
+- Admin bulk server actions now require server-write authority, a cross-user
+  reason and the shared audit/notification path; they no longer bypass the
+  owner bulk authorization contract.
+- Offline server edits initialize newly selected empty volumes for the hardened
+  runtime and refresh plan allocations and quota usage immediately.
+- Runtime volume data ignores no longer hide volume API regression tests.
+- Backup retention skips active restore pins and unsupported artifacts before
+  applying its batch limit, so older pinned copies cannot block later cleanup.
+- Recreation preview requires read and manage permissions/scopes so management
+  tokens cannot read saved manifests through a metadata preview.
+- Data mounts cannot shadow platform security paths or approved toolchain roots.
+- Home-volume sharing warnings survive lifecycle edits and server deletion;
+  resumed legacy mounts retain their usage history.
+- Delayed runtime status reads cannot overwrite a newer lifecycle reservation.
+- Queue scans rotate through bounded batches so an early non-fitting batch does
+  not permanently hide later requests.
+- Queue positions now use deterministic priority ordering and return no position
+  for missing or terminal requests.
+- Fresh runtime drivers close partially initialized clients after connection failure.
+- Lint commands now propagate backend and frontend tool failures out of their
+  subshells, including `--fix`, so later successful checks cannot mask failures.
+- The CPU-mask write-open regression compares native kernel behavior with and
+  without the library, allowing the test to run correctly as root in containers.
+
 ## [2.1.0] - 2026-08-22
 
 ### Added
 
 - Pull-based production deploys: pin `NUKELAB_VERSION` or `NUKELAB_IMAGE_TAG`
-  to switch `nukelabctl up` / `update` from source builds to pulling tagged
+  to switch `nukelabctl start` / `update` from source builds to pulling tagged
   `ghcr.io/nukehub-dev/nukelab-backend` and `-frontend` images. The three
   backend services share one backend image; `update --build` forces a source
   rebuild even in pull mode. Unpinned deploys keep today's source-build
   behavior.
 - Release versioning: git tags (`vX.Y.Z`) are the single source of truth.
-  `scripts/bump-version.sh` syncs the version across `VERSION`,
-  `backend/app/version.py`, `frontend/package.json`, and this changelog.
+  `scripts/bump-version.sh` syncs `VERSION`, `frontend/package.json`,
+  `frontend/package-lock.json`, and this changelog. The backend version stays
+  dynamic through `APP_VERSION`; `backend/app/version.py` remains the
+  `0.0.0-dev` fallback.
 - Dynamic version injection: CI image builds pass the resolved tag as the
   `APP_VERSION` build arg (`backend/Dockerfile`), so running containers
   report the exact image tag (`2.1.0`, `main`, `pr-42`). The API root,

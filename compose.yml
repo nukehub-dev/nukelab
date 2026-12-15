@@ -1,7 +1,7 @@
 services:
     # Reverse Proxy
     traefik:
-        image: docker.io/library/traefik:v3.1
+        image: docker.io/library/traefik:v3.7.19
         container_name: nukelab-traefik
         command:
             - --configFile=/etc/traefik/traefik.yml
@@ -78,6 +78,16 @@ services:
         image: ghcr.io/nukehub-dev/nukelab-backend:${NUKELAB_IMAGE_TAG:-latest}
         container_name: nukelab-backend
         environment:
+            - VOLUME_BACKUP_HOST_PATH=${VOLUME_BACKUP_HOST_PATH:-}
+            - VOLUME_BACKUP_STORAGE_PATH=${VOLUME_BACKUP_STORAGE_PATH:-}
+            - VOLUME_BACKUP_HELPER_IMAGE=${VOLUME_BACKUP_HELPER_IMAGE:-nukelab-volume-helper:latest}
+            - VOLUME_BACKUP_RETENTION_DAYS=${VOLUME_BACKUP_RETENTION_DAYS:-30}
+            - VOLUME_BACKUP_MAX_PER_VOLUME=${VOLUME_BACKUP_MAX_PER_VOLUME:-20}
+            - VOLUME_BACKUP_MAX_OWNER_BYTES=${VOLUME_BACKUP_MAX_OWNER_BYTES:-107374182400}
+            - VOLUME_BACKUP_MAX_TOTAL_BYTES=${VOLUME_BACKUP_MAX_TOTAL_BYTES:-1099511627776}
+            - VOLUME_BACKUP_MAX_LOGICAL_BYTES=${VOLUME_BACKUP_MAX_LOGICAL_BYTES:-68719476736}
+            - VOLUME_BACKUP_MAX_MEMBERS=${VOLUME_BACKUP_MAX_MEMBERS:-100000}
+            - VOLUME_BACKUP_TIMEOUT_SECONDS=${VOLUME_BACKUP_TIMEOUT_SECONDS:-1800}
             - APP_NAME=${APP_NAME:-NukeLab}
             - APP_ENV=${APP_ENV:-development}
             - APP_DEBUG=${APP_DEBUG:-true}
@@ -155,6 +165,7 @@ services:
             - DATABASE_QUERY_TIMEOUT_SECONDS=${DATABASE_QUERY_TIMEOUT_SECONDS:-30}
             - DATABASE_ECHO=${DATABASE_ECHO:-false}
             - AUTO_CREATE_TABLES=${AUTO_CREATE_TABLES:-true}
+            - DB_SCHEMA_GUARD=${DB_SCHEMA_GUARD:-auto}
             - OBSERVABILITY_SLOW_QUERY_THRESHOLD_MS=${OBSERVABILITY_SLOW_QUERY_THRESHOLD_MS:-100}
             - OBSERVABILITY_PG_STAT_STATEMENTS_ENABLED=${OBSERVABILITY_PG_STAT_STATEMENTS_ENABLED:-true}
             - PROMETHEUS_ENABLED=${PROMETHEUS_ENABLED:-true}
@@ -163,6 +174,25 @@ services:
             - REDIS_DB=${REDIS_DB:-0}
             - DOCKER_NETWORK=${DOCKER_NETWORK:-nukelab-network}
             - TRAEFIK_INTERNAL_URL=${TRAEFIK_INTERNAL_URL:-http://traefik:80}
+            # Registry verification/credentials. The credentials file is
+            # mounted read-only at a fixed path; REGISTRY_CREDENTIALS_FILE_HOST
+            # selects the host file (default /dev/null = anonymous).
+            - REGISTRY_VERIFICATION_POLICY=${REGISTRY_VERIFICATION_POLICY:-off}
+            - REGISTRY_PULL_POLICY=${REGISTRY_PULL_POLICY:-on_demand}
+            - REGISTRY_ALLOWED_HOSTS=${REGISTRY_ALLOWED_HOSTS:-}
+            - REGISTRY_CREDENTIALS_FILE=/run/registry-credentials/config.json
+            # Worker/executor heartbeat cadence used by crash recovery.
+            - WORKER_HEARTBEAT_INTERVAL_SECONDS=${WORKER_HEARTBEAT_INTERVAL_SECONDS:-5}
+            - WORKER_HEARTBEAT_STALE_SECONDS=${WORKER_HEARTBEAT_STALE_SECONDS:-20}
+            # Operation heartbeat and recovery scan settings used by crash recovery.
+            - OPERATION_HEARTBEAT_INTERVAL_SECONDS=${OPERATION_HEARTBEAT_INTERVAL_SECONDS:-10}
+            - OPERATION_HEARTBEAT_STALE_SECONDS=${OPERATION_HEARTBEAT_STALE_SECONDS:-90}
+            - RECOVERY_SCAN_INTERVAL_SECONDS=${RECOVERY_SCAN_INTERVAL_SECONDS:-30}
+            - RECOVERY_INITIAL_DELAY_SECONDS=${RECOVERY_INITIAL_DELAY_SECONDS:-60}
+            - RECOVERY_PREPARED_GRACE_SECONDS=${RECOVERY_PREPARED_GRACE_SECONDS:-60}
+            - RECOVERY_SCAN_BATCH_SIZE=${RECOVERY_SCAN_BATCH_SIZE:-200}
+            - RECOVERY_STALL_WARNING_SECONDS=${RECOVERY_STALL_WARNING_SECONDS:-300}
+            - RECOVERY_LEGACY_DRAIN_CONFIRMED=${RECOVERY_LEGACY_DRAIN_CONFIRMED:-false}
             - LOG_LEVEL=${LOG_LEVEL:-INFO}
             - LOG_FORMAT=${LOG_FORMAT:-json}
             - DEV_RELOAD=${DEV_RELOAD:-true}
@@ -181,6 +211,43 @@ services:
             - GPU_ENABLED=${GPU_ENABLED:-false}
             - GPU_CDI_DEVICE=${GPU_CDI_DEVICE:-nvidia.com/gpu=all}
             - GPU_DEVICES=${GPU_DEVICES:-}
+            - RESOURCE_POOL_CPU=${RESOURCE_POOL_CPU:-34}
+            - RESOURCE_POOL_MEMORY_MIB=${RESOURCE_POOL_MEMORY_MIB:-69632}
+            - RESOURCE_POOL_DISK_MIB=${RESOURCE_POOL_DISK_MIB:-2048000}
+            - SERVER_LAUNCH_TIMEOUT_SECONDS=${SERVER_LAUNCH_TIMEOUT_SECONDS:-1800}
+            - QUEUE_DISPATCH_BATCH_SIZE=${QUEUE_DISPATCH_BATCH_SIZE:-20}
+            - QUEUE_TICK_SECONDS=${QUEUE_TICK_SECONDS:-30}
+            - QUEUE_TIMEOUT_SECONDS=${QUEUE_TIMEOUT_SECONDS:-3600}
+            - QUEUE_MAX_PENDING_PER_OWNER=${QUEUE_MAX_PENDING_PER_OWNER:-5}
+            - QUEUE_MAX_PENDING_TOTAL=${QUEUE_MAX_PENDING_TOTAL:-500}
+            # Single-run batch jobs: the API owns submission capabilities and
+            # the worker must read the same rollout/limit values at dispatch.
+            - BATCH_JOBS_SUBMISSION_ENABLED=${BATCH_JOBS_SUBMISSION_ENABLED:-false}
+            - BATCH_JOBS_ALLOW_PAID_PLANS=${BATCH_JOBS_ALLOW_PAID_PLANS:-false}
+            - BATCH_JOBS_ALLOWED_USER_IDS=${BATCH_JOBS_ALLOWED_USER_IDS:-}
+            - BATCH_JOBS_MAX_ACTIVE_PER_OWNER=${BATCH_JOBS_MAX_ACTIVE_PER_OWNER:-1}
+            - BATCH_JOBS_MAX_QUEUED_PER_OWNER=${BATCH_JOBS_MAX_QUEUED_PER_OWNER:-3}
+            - BATCH_JOBS_DEFAULT_RUNTIME_SECONDS=${BATCH_JOBS_DEFAULT_RUNTIME_SECONDS:-1800}
+            - BATCH_JOBS_MAX_RUNTIME_SECONDS=${BATCH_JOBS_MAX_RUNTIME_SECONDS:-7200}
+            - BATCH_JOBS_QUEUE_TTL_SECONDS=${BATCH_JOBS_QUEUE_TTL_SECONDS:-86400}
+            - BATCH_JOBS_MAX_ARGV_ITEMS=${BATCH_JOBS_MAX_ARGV_ITEMS:-64}
+            - BATCH_JOBS_MAX_INPUT_BYTES=${BATCH_JOBS_MAX_INPUT_BYTES:-16384}
+            - BATCH_JOBS_LOG_TAIL_BYTES=${BATCH_JOBS_LOG_TAIL_BYTES:-262144}
+            - BATCH_JOBS_LOG_RETENTION_SECONDS=${BATCH_JOBS_LOG_RETENTION_SECONDS:-604800}
+            - BATCH_JOBS_LOG_PURGE_INTERVAL_SECONDS=${BATCH_JOBS_LOG_PURGE_INTERVAL_SECONDS:-3600}
+            - BATCH_JOBS_LOG_PURGE_BATCH_SIZE=${BATCH_JOBS_LOG_PURGE_BATCH_SIZE:-100}
+            - BATCH_JOBS_REQUIRE_STORAGE_ENFORCEMENT=${BATCH_JOBS_REQUIRE_STORAGE_ENFORCEMENT:-false}
+            - BATCH_JOBS_MAX_ACTIVE_FLEET=${BATCH_JOBS_MAX_ACTIVE_FLEET:-5}
+            - BATCH_JOBS_HEARTBEAT_STALE_SECONDS=${BATCH_JOBS_HEARTBEAT_STALE_SECONDS:-90}
+            - BATCH_JOBS_STOP_TIMEOUT_SECONDS=${BATCH_JOBS_STOP_TIMEOUT_SECONDS:-30}
+            - BATCH_JOBS_MONITOR_BATCH_SIZE=${BATCH_JOBS_MONITOR_BATCH_SIZE:-20}
+            - BATCH_JOBS_DISPATCH_BATCH_SIZE=${BATCH_JOBS_DISPATCH_BATCH_SIZE:-10}
+            - BATCH_JOBS_DISPATCH_INTERVAL_SECONDS=${BATCH_JOBS_DISPATCH_INTERVAL_SECONDS:-5}
+            - BATCH_JOBS_MONITOR_INTERVAL_SECONDS=${BATCH_JOBS_MONITOR_INTERVAL_SECONDS:-10}
+            - BATCH_JOBS_RECOVERY_INTERVAL_SECONDS=${BATCH_JOBS_RECOVERY_INTERVAL_SECONDS:-30}
+            - BATCH_JOBS_RECOVERY_BATCH_SIZE=${BATCH_JOBS_RECOVERY_BATCH_SIZE:-50}
+            - BATCH_JOBS_PIDS_LIMIT=${BATCH_JOBS_PIDS_LIMIT:-256}
+            - BATCH_JOBS_TMPFS_BYTES=${BATCH_JOBS_TMPFS_BYTES:-67108864}
             # Container runtime driver (docker covers Podman; kubernetes reserved)
             - CONTAINER_RUNTIME=${CONTAINER_RUNTIME:-docker}
             # Email / SMTP configuration
@@ -212,6 +279,7 @@ services:
             - XFS_PROJECT_ID_START=${XFS_PROJECT_ID_START:-10000}
             - XFS_PROJECTS_FILE=${XFS_PROJECTS_FILE:-/data/xfs/projects.nukelab}
         volumes:
+            - ${VOLUME_BACKUP_HOST_PATH:-./backups/user-volumes}:${VOLUME_BACKUP_STORAGE_PATH:-/var/lib/nukelab/volume-backups}:rw
             - ${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock:Z
             - /var/lib/lxcfs:/var/lib/lxcfs:ro
             - ${VOLUME_STORAGE_PATH:?VOLUME_STORAGE_PATH must be set in .env}:${VOLUME_STORAGE_PATH}:rw
@@ -219,6 +287,7 @@ services:
             - user-secrets:${USER_AUTH_SECRETS_DIR:-/run/user-secrets}
             - server-secrets:${SERVER_AUTH_SECRETS_DIR:-/run/server-secrets}
             - xfs-projects:/data/xfs
+            - ${REGISTRY_CREDENTIALS_FILE_HOST:-/dev/null}:/run/registry-credentials/config.json:ro
         devices:
             - ${XFS_QUOTA_DEVICE_PATH:-/dev/null}:${XFS_QUOTA_DEVICE_PATH:-/dev/null}:r
         cap_add:
@@ -228,6 +297,51 @@ services:
         depends_on:
             - postgres
             - redis
+        # Celery worker/Beat wait for this check, so it must pass only after
+        # the API has finished startup (schema creation and seeding).
+        #
+        # The root /health route reports healthy, maintenance and
+        # shutting_down. Accept a healthy 200 and the expected maintenance
+        # 503 so a cold start with persisted maintenance can admit the
+        # workers. Startup, shutdown, transport errors, malformed bodies and
+        # unrelated 503 responses keep the container unhealthy.
+        healthcheck:
+            test:
+                - CMD
+                - python
+                - -c
+                - |
+                    import json
+                    import sys
+                    import urllib.error
+                    import urllib.request
+
+                    url = "http://127.0.0.1:8000/health"
+                    try:
+                        with urllib.request.urlopen(url, timeout=3) as response:
+                            code = response.status
+                            body = response.read()
+                    except urllib.error.HTTPError as exc:
+                        code = exc.code
+                        body = exc.read()
+                    except Exception:
+                        sys.exit(1)
+
+                    try:
+                        payload = json.loads(body)
+                    except (TypeError, ValueError):
+                        sys.exit(1)
+
+                    status = payload.get("status") if isinstance(payload, dict) else None
+                    if code == 200 and status == "healthy":
+                        sys.exit(0)
+                    if code == 503 and status == "maintenance":
+                        sys.exit(0)
+                    sys.exit(1)
+            interval: 10s
+            timeout: 5s
+            retries: 18
+            start_period: 60s
         labels:
             - "traefik.enable=true"
             - "traefik.http.routers.backend.rule=PathPrefix(`/api`)"
@@ -354,6 +468,16 @@ services:
         container_name: nukelab-celery-worker
         command: celery -A app.worker worker --loglevel=info -P threads -c 4
         environment:
+            - VOLUME_BACKUP_HOST_PATH=${VOLUME_BACKUP_HOST_PATH:-}
+            - VOLUME_BACKUP_STORAGE_PATH=${VOLUME_BACKUP_STORAGE_PATH:-}
+            - VOLUME_BACKUP_HELPER_IMAGE=${VOLUME_BACKUP_HELPER_IMAGE:-nukelab-volume-helper:latest}
+            - VOLUME_BACKUP_RETENTION_DAYS=${VOLUME_BACKUP_RETENTION_DAYS:-30}
+            - VOLUME_BACKUP_MAX_PER_VOLUME=${VOLUME_BACKUP_MAX_PER_VOLUME:-20}
+            - VOLUME_BACKUP_MAX_OWNER_BYTES=${VOLUME_BACKUP_MAX_OWNER_BYTES:-107374182400}
+            - VOLUME_BACKUP_MAX_TOTAL_BYTES=${VOLUME_BACKUP_MAX_TOTAL_BYTES:-1099511627776}
+            - VOLUME_BACKUP_MAX_LOGICAL_BYTES=${VOLUME_BACKUP_MAX_LOGICAL_BYTES:-68719476736}
+            - VOLUME_BACKUP_MAX_MEMBERS=${VOLUME_BACKUP_MAX_MEMBERS:-100000}
+            - VOLUME_BACKUP_TIMEOUT_SECONDS=${VOLUME_BACKUP_TIMEOUT_SECONDS:-1800}
             - DATABASE_USER=${DATABASE_USER:-nukelab}
             - DATABASE_PASSWORD=${DATABASE_PASSWORD:-nukelab123}
             - DATABASE_NAME=${DATABASE_NAME:-nukelab}
@@ -363,7 +487,25 @@ services:
             - PGBOUNCER_ENABLED=${PGBOUNCER_ENABLED:-false}
             - DATABASE_PGBOUNCER_URL=${DATABASE_PGBOUNCER_URL:-}
             - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
+            - APP_ENV=${APP_ENV:-development}
+            - DEV_MODE=${DEV_MODE:-true}
+            - APP_URL=${APP_URL:-http://localhost:8080}
+            - PUBLIC_URL=${APP_URL:-http://localhost:8080}
+            - DOCKER_NETWORK=${DOCKER_NETWORK:-nukelab-network}
+            - TRAEFIK_INTERNAL_URL=${TRAEFIK_INTERNAL_URL:-http://traefik:80}
+            # Container runtime hardening must match the API container:
+            # queue, schedule, health and bulk tasks create servers here.
+            - CONTAINER_HARDENING_ENABLED=${CONTAINER_HARDENING_ENABLED:-true}
+            # Server auth configuration used when spawning scheduled/queued runtimes.
+            - SERVER_AUTH_ENABLED=${SERVER_AUTH_ENABLED:-true}
+            - SERVER_AUTH_SECRETS_DIR=${SERVER_AUTH_SECRETS_DIR:-/run/server-secrets}
+            - SERVER_AUTH_TOKEN_TTL=${SERVER_AUTH_TOKEN_TTL:-300}
+            - SERVER_AUTH_KEY_ALGORITHM=${SERVER_AUTH_KEY_ALGORITHM:-RS256}
+            - SERVER_AUTH_KEY_ROTATION_DAYS=${SERVER_AUTH_KEY_ROTATION_DAYS:-30}
+            - SERVER_AUTH_MAX_TOKENS_PER_MINUTE=${SERVER_AUTH_MAX_TOKENS_PER_MINUTE:-10}
+            - SERVER_AUTH_AUDIT_LOG=${SERVER_AUTH_AUDIT_LOG:-true}
             - JWT_SECRET=${JWT_SECRET:-dev-jwt-secret}
+            - SESSION_SECRET=${SESSION_SECRET:-dev-session-secret-change-in-production}
             # User auth - asymmetric EdDSA (Ed25519) signing for access tokens
             - USER_AUTH_KEY_ALGORITHM=${USER_AUTH_KEY_ALGORITHM:-EdDSA}
             - USER_AUTH_SECRETS_DIR=${USER_AUTH_SECRETS_DIR:-/run/user-secrets}
@@ -386,7 +528,64 @@ services:
             - GPU_ENABLED=${GPU_ENABLED:-false}
             - GPU_CDI_DEVICE=${GPU_CDI_DEVICE:-nvidia.com/gpu=all}
             - GPU_DEVICES=${GPU_DEVICES:-}
+            - RESOURCE_POOL_CPU=${RESOURCE_POOL_CPU:-34}
+            - RESOURCE_POOL_MEMORY_MIB=${RESOURCE_POOL_MEMORY_MIB:-69632}
+            - RESOURCE_POOL_DISK_MIB=${RESOURCE_POOL_DISK_MIB:-2048000}
+            - SERVER_LAUNCH_TIMEOUT_SECONDS=${SERVER_LAUNCH_TIMEOUT_SECONDS:-1800}
+            - QUEUE_DISPATCH_BATCH_SIZE=${QUEUE_DISPATCH_BATCH_SIZE:-20}
+            - QUEUE_TICK_SECONDS=${QUEUE_TICK_SECONDS:-30}
+            - QUEUE_TIMEOUT_SECONDS=${QUEUE_TIMEOUT_SECONDS:-3600}
+            - QUEUE_MAX_PENDING_PER_OWNER=${QUEUE_MAX_PENDING_PER_OWNER:-5}
+            - QUEUE_MAX_PENDING_TOTAL=${QUEUE_MAX_PENDING_TOTAL:-500}
+            # Single-run batch jobs: keep rollout/limit values identical to the
+            # API container so background admission applies the same policy.
+            - BATCH_JOBS_SUBMISSION_ENABLED=${BATCH_JOBS_SUBMISSION_ENABLED:-false}
+            - BATCH_JOBS_ALLOW_PAID_PLANS=${BATCH_JOBS_ALLOW_PAID_PLANS:-false}
+            - BATCH_JOBS_ALLOWED_USER_IDS=${BATCH_JOBS_ALLOWED_USER_IDS:-}
+            - BATCH_JOBS_MAX_ACTIVE_PER_OWNER=${BATCH_JOBS_MAX_ACTIVE_PER_OWNER:-1}
+            - BATCH_JOBS_MAX_QUEUED_PER_OWNER=${BATCH_JOBS_MAX_QUEUED_PER_OWNER:-3}
+            - BATCH_JOBS_DEFAULT_RUNTIME_SECONDS=${BATCH_JOBS_DEFAULT_RUNTIME_SECONDS:-1800}
+            - BATCH_JOBS_MAX_RUNTIME_SECONDS=${BATCH_JOBS_MAX_RUNTIME_SECONDS:-7200}
+            - BATCH_JOBS_QUEUE_TTL_SECONDS=${BATCH_JOBS_QUEUE_TTL_SECONDS:-86400}
+            - BATCH_JOBS_MAX_ARGV_ITEMS=${BATCH_JOBS_MAX_ARGV_ITEMS:-64}
+            - BATCH_JOBS_MAX_INPUT_BYTES=${BATCH_JOBS_MAX_INPUT_BYTES:-16384}
+            - BATCH_JOBS_LOG_TAIL_BYTES=${BATCH_JOBS_LOG_TAIL_BYTES:-262144}
+            - BATCH_JOBS_LOG_RETENTION_SECONDS=${BATCH_JOBS_LOG_RETENTION_SECONDS:-604800}
+            - BATCH_JOBS_LOG_PURGE_INTERVAL_SECONDS=${BATCH_JOBS_LOG_PURGE_INTERVAL_SECONDS:-3600}
+            - BATCH_JOBS_LOG_PURGE_BATCH_SIZE=${BATCH_JOBS_LOG_PURGE_BATCH_SIZE:-100}
+            - BATCH_JOBS_REQUIRE_STORAGE_ENFORCEMENT=${BATCH_JOBS_REQUIRE_STORAGE_ENFORCEMENT:-false}
+            - BATCH_JOBS_MAX_ACTIVE_FLEET=${BATCH_JOBS_MAX_ACTIVE_FLEET:-5}
+            - BATCH_JOBS_HEARTBEAT_STALE_SECONDS=${BATCH_JOBS_HEARTBEAT_STALE_SECONDS:-90}
+            - BATCH_JOBS_STOP_TIMEOUT_SECONDS=${BATCH_JOBS_STOP_TIMEOUT_SECONDS:-30}
+            - BATCH_JOBS_MONITOR_BATCH_SIZE=${BATCH_JOBS_MONITOR_BATCH_SIZE:-20}
+            - BATCH_JOBS_DISPATCH_BATCH_SIZE=${BATCH_JOBS_DISPATCH_BATCH_SIZE:-10}
+            - BATCH_JOBS_DISPATCH_INTERVAL_SECONDS=${BATCH_JOBS_DISPATCH_INTERVAL_SECONDS:-5}
+            - BATCH_JOBS_MONITOR_INTERVAL_SECONDS=${BATCH_JOBS_MONITOR_INTERVAL_SECONDS:-10}
+            - BATCH_JOBS_RECOVERY_INTERVAL_SECONDS=${BATCH_JOBS_RECOVERY_INTERVAL_SECONDS:-30}
+            - BATCH_JOBS_RECOVERY_BATCH_SIZE=${BATCH_JOBS_RECOVERY_BATCH_SIZE:-50}
+            - BATCH_JOBS_PIDS_LIMIT=${BATCH_JOBS_PIDS_LIMIT:-256}
+            - BATCH_JOBS_TMPFS_BYTES=${BATCH_JOBS_TMPFS_BYTES:-67108864}
             - CONTAINER_RUNTIME=${CONTAINER_RUNTIME:-docker}
+            # Registry verification/credentials — required: queue, schedule and
+            # health launches execute in this worker too. The file is mounted
+            # read-only at the fixed container path; the host file is selected
+            # by REGISTRY_CREDENTIALS_FILE_HOST (default /dev/null = anonymous).
+            - REGISTRY_VERIFICATION_POLICY=${REGISTRY_VERIFICATION_POLICY:-off}
+            - REGISTRY_PULL_POLICY=${REGISTRY_PULL_POLICY:-on_demand}
+            - REGISTRY_ALLOWED_HOSTS=${REGISTRY_ALLOWED_HOSTS:-}
+            - REGISTRY_CREDENTIALS_FILE=/run/registry-credentials/config.json
+            # Worker/executor heartbeat cadence used by crash recovery.
+            - WORKER_HEARTBEAT_INTERVAL_SECONDS=${WORKER_HEARTBEAT_INTERVAL_SECONDS:-5}
+            - WORKER_HEARTBEAT_STALE_SECONDS=${WORKER_HEARTBEAT_STALE_SECONDS:-20}
+            # Operation heartbeat and recovery scan settings used by crash recovery.
+            - OPERATION_HEARTBEAT_INTERVAL_SECONDS=${OPERATION_HEARTBEAT_INTERVAL_SECONDS:-10}
+            - OPERATION_HEARTBEAT_STALE_SECONDS=${OPERATION_HEARTBEAT_STALE_SECONDS:-90}
+            - RECOVERY_SCAN_INTERVAL_SECONDS=${RECOVERY_SCAN_INTERVAL_SECONDS:-30}
+            - RECOVERY_INITIAL_DELAY_SECONDS=${RECOVERY_INITIAL_DELAY_SECONDS:-60}
+            - RECOVERY_PREPARED_GRACE_SECONDS=${RECOVERY_PREPARED_GRACE_SECONDS:-60}
+            - RECOVERY_SCAN_BATCH_SIZE=${RECOVERY_SCAN_BATCH_SIZE:-200}
+            - RECOVERY_STALL_WARNING_SECONDS=${RECOVERY_STALL_WARNING_SECONDS:-300}
+            - RECOVERY_LEGACY_DRAIN_CONFIRMED=${RECOVERY_LEGACY_DRAIN_CONFIRMED:-false}
             # Email / SMTP configuration — required: notification emails are
             # sent by Celery tasks running in this worker, not by the API.
             - SMTP_HOST=${SMTP_HOST:-}
@@ -403,11 +602,13 @@ services:
             - VAPID_PRIVATE_KEY=${VAPID_PRIVATE_KEY:-}
             - VAPID_SUBJECT=${VAPID_SUBJECT:-}
         volumes:
+            - ${VOLUME_BACKUP_HOST_PATH:-./backups/user-volumes}:${VOLUME_BACKUP_STORAGE_PATH:-/var/lib/nukelab/volume-backups}:rw
             - ${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
             - ${VOLUME_STORAGE_PATH:-/var/lib/docker/volumes}:${VOLUME_STORAGE_PATH:-/var/lib/docker/volumes}:rw
             - user-secrets:${USER_AUTH_SECRETS_DIR:-/run/user-secrets}
             - server-secrets:${SERVER_AUTH_SECRETS_DIR:-/run/server-secrets}
             - xfs-projects:/data/xfs
+            - ${REGISTRY_CREDENTIALS_FILE_HOST:-/dev/null}:/run/registry-credentials/config.json:ro
         devices:
             - ${XFS_QUOTA_DEVICE_PATH:-/dev/null}:${XFS_QUOTA_DEVICE_PATH:-/dev/null}:r
         cap_add:
@@ -415,8 +616,12 @@ services:
         networks:
             - nukelab-network
         depends_on:
-            - redis
-            - postgres
+            postgres:
+                condition: service_healthy
+            redis:
+                condition: service_healthy
+            backend:
+                condition: service_healthy
         restart: unless-stopped
         stop_grace_period: 20s
 
@@ -431,6 +636,23 @@ services:
         container_name: nukelab-celery-beat
         command: celery -A app.worker beat --loglevel=info --schedule /tmp/celerybeat-schedule
         environment:
+            - VOLUME_BACKUP_HOST_PATH=${VOLUME_BACKUP_HOST_PATH:-}
+            - VOLUME_BACKUP_STORAGE_PATH=${VOLUME_BACKUP_STORAGE_PATH:-}
+            - VOLUME_BACKUP_HELPER_IMAGE=${VOLUME_BACKUP_HELPER_IMAGE:-nukelab-volume-helper:latest}
+            - VOLUME_BACKUP_RETENTION_DAYS=${VOLUME_BACKUP_RETENTION_DAYS:-30}
+            - VOLUME_BACKUP_MAX_PER_VOLUME=${VOLUME_BACKUP_MAX_PER_VOLUME:-20}
+            - VOLUME_BACKUP_MAX_OWNER_BYTES=${VOLUME_BACKUP_MAX_OWNER_BYTES:-107374182400}
+            - VOLUME_BACKUP_MAX_TOTAL_BYTES=${VOLUME_BACKUP_MAX_TOTAL_BYTES:-1099511627776}
+            - VOLUME_BACKUP_MAX_LOGICAL_BYTES=${VOLUME_BACKUP_MAX_LOGICAL_BYTES:-68719476736}
+            - VOLUME_BACKUP_MAX_MEMBERS=${VOLUME_BACKUP_MAX_MEMBERS:-100000}
+            - VOLUME_BACKUP_TIMEOUT_SECONDS=${VOLUME_BACKUP_TIMEOUT_SECONDS:-1800}
+            - QUEUE_TICK_SECONDS=${QUEUE_TICK_SECONDS:-30}
+            # Batch job periodic scan cadence; task bodies are bounded in the worker.
+            - BATCH_JOBS_ALLOWED_USER_IDS=${BATCH_JOBS_ALLOWED_USER_IDS:-}
+            - BATCH_JOBS_DISPATCH_INTERVAL_SECONDS=${BATCH_JOBS_DISPATCH_INTERVAL_SECONDS:-5}
+            - BATCH_JOBS_MONITOR_INTERVAL_SECONDS=${BATCH_JOBS_MONITOR_INTERVAL_SECONDS:-10}
+            - BATCH_JOBS_RECOVERY_INTERVAL_SECONDS=${BATCH_JOBS_RECOVERY_INTERVAL_SECONDS:-30}
+            - BATCH_JOBS_LOG_PURGE_INTERVAL_SECONDS=${BATCH_JOBS_LOG_PURGE_INTERVAL_SECONDS:-3600}
             - DATABASE_USER=${DATABASE_USER:-nukelab}
             - DATABASE_PASSWORD=${DATABASE_PASSWORD:-nukelab123}
             - DATABASE_NAME=${DATABASE_NAME:-nukelab}
@@ -440,6 +662,14 @@ services:
             - PGBOUNCER_ENABLED=${PGBOUNCER_ENABLED:-false}
             - DATABASE_PGBOUNCER_URL=${DATABASE_PGBOUNCER_URL:-}
             - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
+            # Production settings imported through app.worker. The user-auth
+            # path is validated at startup in production and must match the
+            # mounted secrets volume used by the backend and worker.
+            - APP_ENV=${APP_ENV:-development}
+            - DEV_MODE=${DEV_MODE:-true}
+            - JWT_SECRET=${JWT_SECRET:-dev-jwt-secret}
+            - SESSION_SECRET=${SESSION_SECRET:-dev-session-secret-change-in-production}
+            - USER_AUTH_SECRETS_DIR=${USER_AUTH_SECRETS_DIR:-/run/user-secrets}
             - SENTRY_DSN=${SENTRY_DSN:-}
             - SENTRY_RELEASE=${SENTRY_RELEASE:-}
             # OpenTelemetry distributed tracing
@@ -454,15 +684,28 @@ services:
             - XFS_PROJECT_ID_START=${XFS_PROJECT_ID_START:-10000}
             - XFS_PROJECTS_FILE=${XFS_PROJECTS_FILE:-/data/xfs/projects.nukelab}
         volumes:
+            - ${VOLUME_BACKUP_HOST_PATH:-./backups/user-volumes}:${VOLUME_BACKUP_STORAGE_PATH:-/var/lib/nukelab/volume-backups}:rw
             - user-secrets:${USER_AUTH_SECRETS_DIR:-/run/user-secrets}
             - server-secrets:${SERVER_AUTH_SECRETS_DIR:-/run/server-secrets}
         networks:
             - nukelab-network
         depends_on:
-            - redis
-            - postgres
+            postgres:
+                condition: service_healthy
+            redis:
+                condition: service_healthy
+            backend:
+                condition: service_healthy
         restart: unless-stopped
         stop_grace_period: 20s
+
+    volume-helper:
+        profiles: [recovery-build]
+        image: ${VOLUME_BACKUP_HELPER_IMAGE:-nukelab-volume-helper:latest}
+        build:
+            context: .
+            dockerfile: services/volume-helper/Dockerfile
+        network_mode: none
 
 volumes:
     postgres-data:

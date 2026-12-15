@@ -6,6 +6,7 @@
 import uuid as uuid_mod
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import select
 
 from app.models.server import Server
@@ -295,12 +296,66 @@ class TestUserServiceUpdate:
 
     @pytest.mark.asyncio
     async def test_update_user_credits_by_admin(self, db_session, test_user, admin_user):
-        """Admin should be able to update credits."""
+        """Admin should be able to update credits through the ledger."""
+        from app.models.credit_transaction import CreditTransaction
+
         service = UserService(db_session)
         updated = await service.update_user(
-            str(test_user.id), {"nuke_balance": 9999}, updated_by=admin_user
+            str(test_user.id), {"nuke_balance": 400}, updated_by=admin_user
         )
-        assert updated.nuke_balance == 9999
+        assert updated.nuke_balance == 400
+        transaction = await db_session.scalar(
+            select(CreditTransaction).where(
+                CreditTransaction.user_id == test_user.id,
+                CreditTransaction.type == "admin_grant",
+            )
+        )
+        assert transaction is not None
+        assert transaction.amount == 300
+        assert transaction.balance_after == 400
+        assert transaction.actor_id == admin_user.id
+
+    @pytest.mark.asyncio
+    async def test_rejected_combined_update_rolls_back_credit_and_profile(
+        self, db_session, test_user, admin_user
+    ):
+        """A later field rejection must not persist a flushed credit adjustment."""
+        from app.models.credit_hold import CreditHold
+        from app.models.credit_transaction import CreditTransaction
+        from app.services.credit_hold_service import CreditHoldService
+        from tests.services.test_credit_holds import _make_job
+
+        user_id = test_user.id
+        job = await _make_job(db_session, test_user)
+        job_id = job.id
+        await CreditHoldService.create_hold(db_session, user_id=user_id, job_id=job_id, amount=40)
+        await db_session.commit()
+        original_allowance = test_user.daily_allowance
+
+        with pytest.raises(HTTPException) as exc_info:
+            await UserService(db_session).update_user(
+                str(user_id),
+                {
+                    "first_name": "HalfApplied",
+                    "nuke_balance": 150,
+                    "daily_allowance_override": -1,
+                },
+                updated_by=admin_user,
+            )
+        assert exc_info.value.status_code == 400
+        await db_session.rollback()
+
+        user = await db_session.get(User, user_id, populate_existing=True)
+        assert user.first_name == "Test"
+        assert user.nuke_balance == 100
+        assert user.daily_allowance == original_allowance
+        hold = await db_session.scalar(select(CreditHold).where(CreditHold.job_id == job_id))
+        assert hold.state == "held"
+        transactions = await db_session.scalar(
+            select(CreditTransaction).where(CreditTransaction.user_id == user_id)
+        )
+        assert transactions is None
+        assert await CreditHoldService.spendable_balance(db_session, user_id) == 60
 
     @pytest.mark.asyncio
     async def test_update_user_daily_allowance_by_admin(self, db_session, test_user, admin_user):

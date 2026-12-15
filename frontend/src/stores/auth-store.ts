@@ -30,6 +30,11 @@ export const PERMISSIONS = {
   SERVERS_READ_ALL: 'servers:read_all',
   SERVERS_WRITE_ALL: 'servers:write_all',
   SERVERS_ACCESS_OTHERS: 'servers:access_others',
+  JOBS_READ_OWN: 'jobs:read_own',
+  JOBS_WRITE_OWN: 'jobs:write_own',
+  JOBS_READ_ALL: 'jobs:read_all',
+  JOBS_WRITE_ALL: 'jobs:write_all',
+  JOBS_ACCESS_OTHERS: 'jobs:access_others',
   ENVIRONMENT_CREATE: 'environment:create',
   ENVIRONMENT_READ: 'environment:read',
   ENVIRONMENT_UPDATE: 'environment:update',
@@ -54,6 +59,8 @@ export const PERMISSIONS = {
   VOLUMES_WRITE_OWN: 'volumes:write_own',
   VOLUMES_READ_ALL: 'volumes:read_all',
   VOLUMES_WRITE_ALL: 'volumes:write_all',
+  OPERATIONS_READ_ALL: 'operations:read_all',
+  OPERATIONS_MANAGE_ALL: 'operations:manage_all',
 
   AUDIT_READ: 'audit:read',
   ADMIN_ACCESS: 'admin:access',
@@ -106,14 +113,107 @@ function getRoleLevel(role?: string): number {
  * First checks actual permissions array from backend (supports dynamic permission changes).
  * Falls back to role-based checks for backwards compatibility.
  */
+// Mirror backend permission implications (app/core/roles.py). The API sends
+// the raw role grants, so an admin with servers:read_all must still satisfy
+// owner-scoped UI checks such as servers:read_own.
+const PERMISSION_IMPLICATIONS: Record<string, string[]> = {
+  [PERMISSIONS.ALL]: [
+    PERMISSIONS.USERS_READ,
+    PERMISSIONS.USERS_CREATE,
+    PERMISSIONS.USERS_UPDATE,
+    PERMISSIONS.USERS_DELETE,
+    PERMISSIONS.USERS_IMPERSONATE,
+    PERMISSIONS.SERVERS_READ_OWN,
+    PERMISSIONS.SERVERS_WRITE_OWN,
+    PERMISSIONS.SERVERS_READ_ALL,
+    PERMISSIONS.SERVERS_WRITE_ALL,
+    PERMISSIONS.SERVERS_ACCESS_OTHERS,
+    PERMISSIONS.JOBS_READ_OWN,
+    PERMISSIONS.JOBS_WRITE_OWN,
+    PERMISSIONS.JOBS_READ_ALL,
+    PERMISSIONS.JOBS_WRITE_ALL,
+    PERMISSIONS.JOBS_ACCESS_OTHERS,
+    PERMISSIONS.ENVIRONMENT_CREATE,
+    PERMISSIONS.ENVIRONMENT_READ,
+    PERMISSIONS.ENVIRONMENT_UPDATE,
+    PERMISSIONS.ENVIRONMENT_DELETE,
+    PERMISSIONS.PLAN_CREATE,
+    PERMISSIONS.PLAN_READ,
+    PERMISSIONS.PLAN_UPDATE,
+    PERMISSIONS.PLAN_DELETE,
+    PERMISSIONS.QUOTA_READ,
+    PERMISSIONS.QUOTA_UPDATE,
+    PERMISSIONS.CREDITS_READ_OWN,
+    PERMISSIONS.CREDITS_READ_ALL,
+    PERMISSIONS.CREDITS_GRANT,
+    PERMISSIONS.CREDITS_DEDUCT,
+    PERMISSIONS.ANALYTICS_READ_OWN,
+    PERMISSIONS.ANALYTICS_READ,
+    PERMISSIONS.WORKSPACES_READ_OWN,
+    PERMISSIONS.WORKSPACES_WRITE_OWN,
+    PERMISSIONS.WORKSPACES_READ_ALL,
+    PERMISSIONS.WORKSPACES_WRITE_ALL,
+    PERMISSIONS.VOLUMES_READ_OWN,
+    PERMISSIONS.VOLUMES_WRITE_OWN,
+    PERMISSIONS.VOLUMES_READ_ALL,
+    PERMISSIONS.VOLUMES_WRITE_ALL,
+    PERMISSIONS.AUDIT_READ,
+    PERMISSIONS.ADMIN_ACCESS,
+  ],
+  [PERMISSIONS.SERVERS_READ_ALL]: [PERMISSIONS.SERVERS_READ_OWN],
+  [PERMISSIONS.SERVERS_WRITE_ALL]: [
+    PERMISSIONS.SERVERS_WRITE_OWN,
+    PERMISSIONS.SERVERS_READ_ALL,
+    PERMISSIONS.SERVERS_READ_OWN,
+  ],
+  [PERMISSIONS.SERVERS_ACCESS_OTHERS]: [PERMISSIONS.SERVERS_READ_ALL, PERMISSIONS.SERVERS_READ_OWN],
+  [PERMISSIONS.JOBS_READ_ALL]: [PERMISSIONS.JOBS_READ_OWN],
+  [PERMISSIONS.JOBS_WRITE_ALL]: [
+    PERMISSIONS.JOBS_WRITE_OWN,
+    PERMISSIONS.JOBS_READ_ALL,
+    PERMISSIONS.JOBS_READ_OWN,
+  ],
+  [PERMISSIONS.JOBS_ACCESS_OTHERS]: [PERMISSIONS.JOBS_READ_ALL, PERMISSIONS.JOBS_READ_OWN],
+  [PERMISSIONS.VOLUMES_READ_ALL]: [PERMISSIONS.VOLUMES_READ_OWN],
+  [PERMISSIONS.VOLUMES_WRITE_ALL]: [
+    PERMISSIONS.VOLUMES_WRITE_OWN,
+    PERMISSIONS.VOLUMES_READ_ALL,
+    PERMISSIONS.VOLUMES_READ_OWN,
+  ],
+  [PERMISSIONS.WORKSPACES_READ_ALL]: [PERMISSIONS.WORKSPACES_READ_OWN],
+  [PERMISSIONS.WORKSPACES_WRITE_ALL]: [
+    PERMISSIONS.WORKSPACES_WRITE_OWN,
+    PERMISSIONS.WORKSPACES_READ_ALL,
+    PERMISSIONS.WORKSPACES_READ_OWN,
+  ],
+  [PERMISSIONS.CREDITS_READ_ALL]: [PERMISSIONS.CREDITS_READ_OWN],
+}
+
+function expandPermissions(permissions: string[]): Set<string> {
+  const expanded = new Set(permissions)
+  const pending = [...permissions]
+  while (pending.length > 0) {
+    const current = pending.pop()
+    if (!current) continue
+    for (const implied of PERMISSION_IMPLICATIONS[current] ?? []) {
+      if (!expanded.has(implied)) {
+        expanded.add(implied)
+        pending.push(implied)
+      }
+    }
+  }
+  return expanded
+}
+
 function checkPermission(user: User | null, permission: string): boolean {
   if (!user || !user.is_active) return false
 
-  // If backend sent permissions, use them (robust, supports dynamic changes)
+  // If backend sent permissions, use them (robust, supports dynamic changes).
+  // Keep the wildcard check independent of the implication map so a newly
+  // added backend permission is still available to super admins.
   if (user.permissions && user.permissions.length > 0) {
-    // Super admin wildcard
     if (user.permissions.includes(PERMISSIONS.ALL)) return true
-    return user.permissions.includes(permission)
+    return expandPermissions(user.permissions).has(permission)
   }
 
   // Fallback: role-based check (for backwards compatibility or if permissions not loaded yet)
@@ -135,6 +235,15 @@ function checkPermission(user: User | null, permission: string): boolean {
       return roleLevel >= ROLE_LEVELS.user
     case PERMISSIONS.SERVERS_READ_OWN:
       return roleLevel >= ROLE_LEVELS.guest
+    case PERMISSIONS.JOBS_READ_OWN:
+    case PERMISSIONS.JOBS_WRITE_OWN:
+      return roleLevel >= ROLE_LEVELS.user
+    case PERMISSIONS.JOBS_READ_ALL:
+      return roleLevel >= ROLE_LEVELS.support
+    case PERMISSIONS.JOBS_WRITE_ALL:
+      return roleLevel >= ROLE_LEVELS.moderator
+    case PERMISSIONS.JOBS_ACCESS_OTHERS:
+      return roleLevel >= ROLE_LEVELS.admin
     case PERMISSIONS.ENVIRONMENT_CREATE:
     case PERMISSIONS.ENVIRONMENT_UPDATE:
     case PERMISSIONS.ENVIRONMENT_DELETE:

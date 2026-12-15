@@ -6,8 +6,9 @@
 from unittest import mock
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 
-from app.services.metrics_collector import MetricsCollector
+from app.services.metrics_collector import MetricsCollector, parse_nvidia_smi_csv
 
 
 class TestParseContainerStats:
@@ -463,3 +464,233 @@ class TestParseContainerStatsMemoryCache:
 
         assert result["memory_used"] == 0
         assert result["memory_percent"] == 0.0
+
+
+class TestParseNvidiaSmiCsv:
+    @pytest.mark.parametrize(
+        "output",
+        [None, "", "   ", "gpu,1", "not,enough,fields", "a,b,c,d", "50,1,2"],
+    )
+    def test_malformed_output_is_none(self, output):
+        assert parse_nvidia_smi_csv(output) is None
+
+    def test_first_csv_row_is_parsed(self):
+        assert parse_nvidia_smi_csv(" 37, 2048, 8192, 61 \nignored") == {
+            "gpu_percent": 37.0,
+            "gpu_memory_used": 2048,
+            "gpu_memory_total": 8192,
+            "gpu_temperature": 61.0,
+        }
+
+
+class TestGpuMetrics:
+    @pytest.mark.asyncio
+    async def test_gpu_metrics_parse_exec_output(self):
+        collector = MetricsCollector()
+        container_client = mock.AsyncMock()
+        container_client.exec_in_container.return_value = "50, 1024, 4096, 55"
+
+        result = await collector._collect_gpu_metrics(container_client, "cid")
+
+        assert result == {
+            "gpu_percent": 50.0,
+            "gpu_memory_used": 1024,
+            "gpu_memory_total": 4096,
+            "gpu_temperature": 55.0,
+        }
+
+    @pytest.mark.asyncio
+    async def test_gpu_metrics_failure_is_best_effort(self):
+        collector = MetricsCollector()
+        container_client = mock.AsyncMock()
+        container_client.exec_in_container.side_effect = RuntimeError("nvidia-smi missing")
+
+        assert await collector._collect_gpu_metrics(container_client, "cid") is None
+
+
+class TestPersistMetricsPgbouncer:
+    @pytest.mark.asyncio
+    async def test_pgbouncer_uses_null_pool_and_uncached_statements(self, monkeypatch):
+        from app.config import settings
+
+        collector = MetricsCollector()
+        mock_db = mock.AsyncMock()
+        mock_db.add = mock.Mock()
+        mock_engine = mock.AsyncMock()
+        monkeypatch.setattr(settings, "database_pgbouncer_url", "postgresql+asyncpg://pool")
+
+        with (
+            mock.patch(
+                "sqlalchemy.ext.asyncio.create_async_engine", return_value=mock_engine
+            ) as create_engine,
+            mock.patch("sqlalchemy.orm.sessionmaker", return_value=lambda: mock_db),
+            mock.patch("app.services.metrics_collector.ServerMetric"),
+        ):
+            await collector._persist_metrics({"server_id": "srv-1"})
+
+        kwargs = create_engine.call_args.kwargs
+        assert kwargs["poolclass"].__name__ == "NullPool"
+        assert kwargs["connect_args"]["statement_cache_size"] == 0
+        assert callable(kwargs["connect_args"]["prepared_statement_name_func"])
+        mock_db.commit.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_integrity_error_is_silently_ignored(self):
+        collector = MetricsCollector()
+        mock_db = mock.AsyncMock()
+        mock_db.add = mock.Mock()
+        mock_db.commit = mock.AsyncMock(
+            side_effect=IntegrityError("INSERT", {}, Exception("duplicate"))
+        )
+        mock_engine = mock.AsyncMock()
+
+        with (
+            mock.patch("sqlalchemy.ext.asyncio.create_async_engine", return_value=mock_engine),
+            mock.patch("sqlalchemy.orm.sessionmaker", return_value=lambda: mock_db),
+            mock.patch("app.services.metrics_collector.ServerMetric"),
+        ):
+            await collector._persist_metrics({"server_id": "srv-1"})
+
+        mock_db.rollback.assert_not_awaited()
+        mock_db.close.assert_awaited_once()
+
+
+class TestGetServerAllocatedGpu:
+    @pytest.mark.asyncio
+    async def test_allocated_gpu_is_read_with_a_fresh_engine(self, monkeypatch):
+        from app.config import settings
+
+        collector = MetricsCollector()
+        mock_db = mock.AsyncMock()
+        mock_db.__aenter__.return_value = mock_db
+        mock_result = mock.Mock()
+        mock_result.scalar_one_or_none.return_value = 2
+        mock_db.execute.return_value = mock_result
+        mock_engine = mock.AsyncMock()
+        monkeypatch.setattr(settings, "database_pgbouncer_url", "")
+
+        with (
+            mock.patch("sqlalchemy.ext.asyncio.create_async_engine", return_value=mock_engine),
+            mock.patch("sqlalchemy.orm.sessionmaker", return_value=lambda: mock_db),
+        ):
+            assert await collector._get_server_allocated_gpu("srv-1") == 2
+
+        mock_db.execute.assert_awaited_once()
+        mock_engine.dispose.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_allocated_gpu_pgbouncer_and_missing_rows_return_zero(self, monkeypatch):
+        from app.config import settings
+
+        collector = MetricsCollector()
+        mock_db = mock.AsyncMock()
+        mock_db.__aenter__.return_value = mock_db
+        mock_result = mock.Mock()
+        mock_result.scalar_one_or_none.return_value = None
+        mock_db.execute.return_value = mock_result
+        mock_engine = mock.AsyncMock()
+        monkeypatch.setattr(settings, "database_pgbouncer_url", "postgresql+asyncpg://pool")
+
+        with (
+            mock.patch(
+                "sqlalchemy.ext.asyncio.create_async_engine", return_value=mock_engine
+            ) as create_engine,
+            mock.patch("sqlalchemy.orm.sessionmaker", return_value=lambda: mock_db),
+        ):
+            assert await collector._get_server_allocated_gpu("srv-1") == 0
+
+        kwargs = create_engine.call_args.kwargs
+        assert kwargs["poolclass"].__name__ == "NullPool"
+        assert kwargs["connect_args"]["statement_cache_size"] == 0
+
+    @pytest.mark.asyncio
+    async def test_allocated_gpu_failure_returns_zero(self):
+        collector = MetricsCollector()
+
+        with mock.patch(
+            "sqlalchemy.ext.asyncio.create_async_engine",
+            side_effect=RuntimeError("database offline"),
+        ):
+            assert await collector._get_server_allocated_gpu("srv-1") == 0
+
+
+class TestCollectAllBounds:
+    @pytest.mark.asyncio
+    async def test_malformed_container_items_do_not_stop_the_cycle(self):
+        collector = MetricsCollector()
+        mock_client = mock.AsyncMock()
+        mock_client.list_containers.return_value = [object()]
+        collected: list[tuple[str, str]] = []
+
+        async def record(container_id, server_id):
+            collected.append((container_id, server_id))
+
+        with (
+            mock.patch(
+                "app.services.metrics_collector.get_fresh_container_client",
+                return_value=mock_client,
+            ),
+            mock.patch.object(collector, "_collect_container_metrics", record),
+        ):
+            await collector.collect_all()
+
+        assert collected == []
+        mock_client.close.assert_awaited_once()
+
+
+class TestCollectContainerMetricsAdditional:
+    @pytest.mark.asyncio
+    async def test_second_non_dict_sample_returns_early(self):
+        collector = MetricsCollector()
+        mock_client = mock.AsyncMock()
+        mock_client.get_container_stats = mock.AsyncMock(
+            side_effect=[{"cpu_stats": {}}, "not-a-dict"]
+        )
+
+        with (
+            mock.patch(
+                "app.services.metrics_collector.get_fresh_container_client",
+                return_value=mock_client,
+            ),
+            mock.patch.object(collector, "_parse_container_stats") as parse,
+            mock.patch("asyncio.sleep"),
+        ):
+            await collector._collect_container_metrics("cid-1", "srv-1")
+
+        parse.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_allocated_gpu_metrics_are_merged(self):
+        collector = MetricsCollector()
+        mock_client = mock.AsyncMock()
+        mock_client.get_container_stats = mock.AsyncMock(
+            return_value={"cpu_stats": {}, "memory_stats": {}}
+        )
+        persisted: list[dict] = []
+
+        async def persist(metrics):
+            persisted.append(metrics)
+
+        with (
+            mock.patch(
+                "app.services.metrics_collector.get_fresh_container_client",
+                return_value=mock_client,
+            ),
+            mock.patch.object(
+                collector, "_parse_container_stats", return_value={"server_id": "srv"}
+            ),
+            mock.patch.object(
+                collector, "_get_server_allocated_gpu", new=mock.AsyncMock(return_value=1)
+            ),
+            mock.patch.object(
+                collector,
+                "_collect_gpu_metrics",
+                new=mock.AsyncMock(return_value={"gpu_percent": 25.0}),
+            ),
+            mock.patch.object(collector, "_persist_metrics", persist),
+            mock.patch.object(collector, "_broadcast_metrics", new=mock.AsyncMock()),
+            mock.patch("asyncio.sleep"),
+        ):
+            await collector._collect_container_metrics("cid-1", "srv-1")
+
+        assert persisted == [{"server_id": "srv", "gpu_percent": 25.0}]

@@ -138,6 +138,7 @@ class TestContainerHardening:
         settings.container_no_new_privileges = True
         settings.container_readonly_tmpfs_paths = [
             "/tmp",
+            "/home",
             "/var/tmp",
             "/var/run",
             "/var/log/nginx",
@@ -225,6 +226,37 @@ class TestContainerHardening:
         assert "no-new-privileges:true" in config["HostConfig"].get("SecurityOpt", []), (
             "Container does not have no-new-privileges security option"
         )
+
+
+class TestHardeningDefaults:
+    """Explicit hardening settings must survive the dev-mode default."""
+
+    def test_explicit_hardening_enable_overrides_dev_mode_default(self):
+        from app.config import Settings
+
+        disabled_dev = Settings(
+            _env_file=None,
+            app_env="development",
+            dev_mode=True,
+            container_hardening_enabled=None,
+        )
+        assert disabled_dev.container_hardening_enabled is False
+
+        enabled_dev = Settings(
+            _env_file=None,
+            app_env="development",
+            dev_mode=True,
+            container_hardening_enabled=True,
+        )
+        assert enabled_dev.container_hardening_enabled is True
+
+        default_production = Settings(
+            _env_file=None,
+            app_env="development",
+            dev_mode=False,
+            container_hardening_enabled=None,
+        )
+        assert default_production.container_hardening_enabled is True
 
 
 class TestContainerNetworkIsolation:

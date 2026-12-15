@@ -66,6 +66,7 @@ Default section order:
 - Do not duplicate rules across many files unless each scope needs a local version.
 - Delete stale notes instead of explaining history.
 - Trim obvious statements, repeated rules, misplaced detail, and warnings for risks that no longer exist.
+- Use descriptive titles in README navigation links. Show a file path when the reader needs it for a concrete task.
 
 ## Closeout
 
@@ -80,6 +81,10 @@ Default section order:
 
 When the user requests a durable behavior change, record it here or in the relevant child `AGENTS.md`.
 
+- Use a root `.research/` workspace for local research and working plans, following the NucleIDE layout: `studies/`, `plans/`, and `clones/`. The entire workspace is git-ignored. Keep shared roadmap status and accepted decisions in `docs/plan/`; committed documentation and code must not depend on local research files.
+- Keep temporary implementation phases, cycle numbers, plan/research IDs, execution checklists, research reports, and agent progress logs inside the ignored research workspace. Do not add them to source identifiers, comments, test names, product UI, or committed docs; describe durable behavior and contracts instead. Committed code and docs must not link to or cite local research files. This rule does not prohibit domain concepts such as server plans or simulation cycles, or the existing shared roadmap and historical delivery summary.
+- Root NAD owns the local research workflow; initialize a local `AGENTS.md` in that workspace to describe its materials and verification when creating it.
+
 ---
 
 ## NukeLab Project Guidance
@@ -90,7 +95,7 @@ Install once before making changes:
 
 - **podman** or **docker** + matching compose (podman-compose / docker-compose).
   `CONTAINER_ENGINE=docker` overrides auto-detection if you have both.
-- **Node.js** + npm (frontend only).
+- **Node.js 24+** + npm (frontend only).
 - **shellcheck** — shell static analysis (`./nukelabctl lint shell`).
 - **shfmt** — shell formatter (`./nukelabctl lint shell --fix`).
 
@@ -105,24 +110,26 @@ Run these from the repo root. They are the canonical "did I break anything"
 checks:
 
 ```bash
-./nukelabctl lint all       # ruff (backend) + eslint/prettier (frontend) + shellcheck/shfmt (shell)
+./nukelabctl lint all       # ruff + eslint/prettier + shellcheck/shfmt + markdownlint/lychee
 ./nukelabctl test all       # frontend unit tests + backend pytest suite in a one-off container
 ./nukelabctl selftest       # nukelabctl sanity check + shellcheck + shfmt strict
+./scripts/tests/run.sh      # hermetic shell regressions (also run by selftest and CI)
 ```
 
 Notes:
 
-- `lint all` is the default target. Use `lint <backend|frontend|shell>` to
-  scope.
+- `lint all` is the default target. Use `lint <backend|frontend|shell|markdown>`
+  to scope. `test all` does not run Playwright; browser gates run in CI and can
+  be reproduced against a disposable stack (see `frontend/AGENTS.md`).
 - `lint <target> --fix` auto-fixes where possible. For shell that means
   `shfmt -w` (shellcheck findings are reported but never auto-applied).
 - `selftest` enables shfmt strict mode by default. Set
   `NUKELAB_STRICT_FMT=0` to downgrade to a warning when prototyping.
 - `test backend <paths/flags…>` forwards the rest of argv to pytest, e.g.
   `./nukelabctl test backend tests/services/test_volume_service.py -x -v`.
-- Frontend has no per-file passthrough — run `cd frontend && npm run test --
-  path/to/file.test.ts` directly. See `frontend/AGENTS.md` for frontend
-  conventions.
+- Frontend has no per-file passthrough — run unit tests with `cd frontend &&
+  npm run test:unit -- path/to/file.test.ts`, and Playwright with `npm run test
+  -- path/to/file.spec.ts`. See `frontend/AGENTS.md` for frontend conventions.
 
 ## Releases
 
@@ -134,23 +141,36 @@ Notes:
   `NUKELAB_VERSION` (VERSION file / git describe) and `compose.yml` passes it
   as the `APP_VERSION` build arg.
 - Production hosts can deploy by pinning `NUKELAB_VERSION` or
-  `NUKELAB_IMAGE_TAG` so `nukelabctl up` / `update` pull tagged images from
+  `NUKELAB_IMAGE_TAG` so `nukelabctl start` / `update` pull tagged images from
   `ghcr.io/nukehub-dev/nukelab-backend` and `-frontend` instead of rebuilding
   from source. Unpinned deploys keep the source-build path.
 - Rollback safety: `./nukelabctl db-migrate` takes an automatic pre-migration
   snapshot, and the backend startup guard refuses to boot an old image on a
-  newer schema. To roll back, pin the previous release, run `./nukelabctl
-  update`, restore the `backups/pre-migrate-*` snapshot, and restart.
+  newer schema. For a compatible live schema, switch back to the previous
+  images while retaining live data. Choose and approve a recovery point
+  before a database restore. Follow the
+  [rollback runbook](docs/operations/PRODUCTION-DEPLOYMENT.md#rollback-runbook)
+  and require local readiness before opening ingress.
+- Before tagging, run the opt-in `Upgrade Rehearsal` workflow (or
+  `scripts/ci/upgrade-rehearsal.sh all` on an isolated host) against the
+  previous release and the candidate images. It exercises the shipped
+  forward/fallback path with the production Compose CLI version and uploads
+  evidence; a required failure blocks the release.
 - Cut a release with `scripts/bump-version.sh X.Y.Z` — it syncs `VERSION`,
   `frontend/package.json`, `frontend/package-lock.json`, and `CHANGELOG.md`
   (the backend version is dynamic via `APP_VERSION`;
   `backend/app/version.py` stays `0.0.0-dev`), then prints the commit/tag/push
   commands (it never runs them).
 - Pushing a `v*.*.*` tag triggers two workflows: `CI/CD` builds and pushes the
-  release images (backend, frontend, auth-sidecar, base, conda-base, workspace,
-  dev), and `Release` creates a **draft** GitHub Release. The release body is
+  release images (backend, frontend, auth-sidecar, volume-helper, base,
+  conda-base, workspace, dev), and `Release` creates a **draft** GitHub Release. The release body is
   extracted from the matching `## [X.Y.Z]` section in `CHANGELOG.md`, so keep
   it curated.
+- The release maintainer closes out the release after tagged `CI/CD` and the
+  follow-up `Verify release attestations` job finish. Use the results to update
+  the baseline and outstanding priorities in [the roadmap](docs/plan/ROADMAP.md).
+  Keep individual run links and execution details with the release evidence.
+  See the [planning contract](docs/plan/AGENTS.md).
 - Record notable changes in the root `CHANGELOG.md` (Keep a Changelog format,
   `[Unreleased]` section).
 
@@ -173,11 +193,50 @@ High-level layout; see the Child NAD Index below for domain-specific details.
 
 - **Dev and prod share container names**; only one stack may run at a time.
   `_require_other_stack_stopped` enforces this.
+- **The backend healthcheck accepts HTTP 200 healthy and the expected HTTP 503
+  maintenance response**, but rejects shutdown, transport failures, malformed
+  bodies and unrelated 503s. This lets Celery worker/Beat start from stopped
+  containers while persisted maintenance is enabled. The public maintenance
+  response remains HTTP 503; use `DOCTOR_API_PROBE=local` and the private
+  clearing sequence in the upgrade runbook.
 - **Notification emails are sent by `celery-worker`, not the API container**
   (task `send_notification_channels` in `backend/app/tasks.py`). Any env-based
   config used by background tasks (e.g. `SMTP_*`) must be passed to
   `celery-worker` in `compose.yml`, not only to `backend` — otherwise it fails
   silently in prod while request-path features (like the SMTP test) still work.
+- **Queue, schedule and health tasks also spawn servers from `celery-worker`.**
+  Pass runtime/security settings there too, not just to `backend`:
+  `CONTAINER_HARDENING_ENABLED`, `CONTAINER_RUNTIME`, `SERVER_AUTH_*`,
+  `APP_URL`/`PUBLIC_URL`, `DEV_MODE`/`APP_ENV`, GPU and resource-pool settings.
+  A missing value changes behavior only on background-admitted launches.
+- **Batch jobs execute from `celery-worker`, with `celery-beat` scheduling
+  dispatch, monitoring and recovery.** Keep the `BATCH_JOBS_*` runtime, limit,
+  interval and cohort values consistent across `backend`, `celery-worker` and
+  `celery-beat`; a missing worker or Beat value changes admission, scheduling,
+  or leaves jobs uninspected.
+- **`BATCH_JOBS_SUBMISSION_ENABLED=false` blocks new submissions only.**
+  Existing queued and admitted jobs continue dispatch, monitoring, cleanup and
+  cancellation, and owner/admin history stays readable. Drain a pilot by
+  disabling submission and letting active rows finish.
+- **Batch jobs support zero-cost and gated paid plans.** Zero-cost plans always
+  work. A nonzero plan requires `BATCH_JOBS_ALLOW_PAID_PLANS=true` and
+  `CREDITS_ENABLED=true`; submission holds `ceil(rate × max_runtime / 3600)`
+  credits (minimum 1), terminal proof settles actual runtime, and the unused
+  authorization is refunded. `recovery_required` retains the hold until
+  proof-backed reconciliation. Plans must also be marked `allow_batch_jobs`;
+  job-only plans stay out of server deployment.
+- **A batch reservation holds the exclusive `job_writer` volume guard.**
+  File deletion, metadata/sharing changes, backup/restore, server mount intent
+  and volume deletion must respect it; release only after terminal runtime
+  termination is proved. Recovery and cleanup never release on a timer.
+- **`/work` ownership prep must run before the non-root job.** The bounded root
+  helper fixes the single job volume; bypassing it leaves the fixed UID 65532
+  job unable to write its working directory.
+- **Frontend CI is a required gate.** `CI/CD` runs Vitest unit tests, Vite-only
+  mocked browser tests, the external disposable browser stack, the workspace/IDE
+  stack and the trusted volume-helper unit/runtime tests before publishing
+  images. Use `scripts/ci/e2e-stack.sh` for the same local stack
+  build/start/stop flow; browser or helper failures block image publication.
 - **`.env` and `.env.development` drift out of date** as `.env.example` evolves.
   Run `./nukelabctl check-env` to detect missing or stale keys, and
   `./nukelabctl sync-env` to non-destructively append missing keys from
@@ -215,7 +274,7 @@ iteration is not blocked. To verify hardening against a local dev stack:
 
 1. Ensure `.env.development` contains `CONTAINER_HARDENING_ENABLED=true` (it
    should already).
-2. Start the dev stack: `./nukelabctl up dev`.
+2. Start the dev stack: `./nukelabctl dev`.
 3. Create a server through the API/UI.
 4. Verify the running container:
 
@@ -243,21 +302,30 @@ fixtures.
 
 ### CI/CD supply-chain checks
 
-The security command supports optional supply-chain checks. Enable them in
-release pipelines:
+The two entries in `.gitleaksignore` identify synthetic JWT fixtures in the
+isolated upgrade rehearsal's history. The scan still applies to other findings.
+
+The security command supports optional supply-chain checks:
 
 - `./nukelabctl security --check-base-images` — fail if external Dockerfile
-  `FROM` images are not pinned by digest.
+  `FROM` images are not pinned by digest. The `Base Image Pinning` job in
+  `.github/workflows/security.yml` runs this strictly and is part of
+  `Security Gate`; branch protection must require `Security Gate` for merge
+  blocking.
 - `./nukelabctl security --signed-commits` — fail if the current branch contains
-  unsigned commits.
-- `./nukelabctl security --sbom` — generate CycloneDX SBOMs under
-  `backend/reports/security/sbom/`.
+  unsigned commits. CI uses a range-scoped check and keeps it advisory until
+  maintainers can sign.
+- `./nukelabctl security --sbom` — generate ad-hoc CycloneDX SBOMs under
+  `backend/reports/security/sbom/`. Tagged release CI uses the deterministic
+  `scripts/security/generate-release-sbom.sh`, then publishes and verifies
+  build-provenance and SBOM attestations for every release image.
 
-These checks are off by default because they require process/registry changes
-(commit signing and base-image pinning) that are not yet enforced.
+The local command keeps these checks off by default because they require
+process or registry changes.
 
 ## Child NAD Index
 
+- `.research/AGENTS.md` — Local-only research materials and working plans; created locally, git-ignored, with the root research workflow applying when absent.
 - `backend/AGENTS.md` — Python FastAPI backend, models, migrations, tests.
 - `docs/AGENTS.md` — Project documentation: architecture, operations, security, development, reference guides, and planning.
 - `environments/AGENTS.md` — User environment Docker image definitions.
@@ -266,5 +334,7 @@ These checks are off by default because they require process/registry changes
 - `monitoring/AGENTS.md` — Prometheus, Grafana, Alertmanager, Jaeger, OTEL.
 - `resources/AGENTS.md` — Native/shared resources (`libnukelab_cpu`).
 - `scripts/AGENTS.md` — `nukelabctl`, shared library, build/security helpers.
+  - `scripts/ci/AGENTS.md` — Reproducible CI helpers for the disposable browser-e2e stack.
 - `services/AGENTS.md` — Auxiliary services.
   - `services/auth-sidecar/AGENTS.md` — Go authentication sidecar.
+  - `services/volume-helper/AGENTS.md` — Bounded offline private-volume archive capture and restore.

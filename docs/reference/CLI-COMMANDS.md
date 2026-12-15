@@ -20,8 +20,11 @@ The built-in help is the authoritative source for all available commands and fla
 ./nukelabctl stop           # Stop the production stack
 ./nukelabctl restart        # Restart the production stack
 ./nukelabctl status         # Show running containers
-./nukelabctl logs [service] # Stream logs for a service (backend, frontend, postgres, redis, celery, ...)
+./nukelabctl logs [service] # Stream logs (backend, frontend, postgres, redis, celery-worker, celery-beat, ...)
 ```
+
+`start` accepts `backend`, `frontend`, or `all`, plus `--no-build`,
+`--no-wait`, and `--overlay <file>`.
 
 ### Development
 
@@ -35,18 +38,51 @@ The built-in help is the authoritative source for all available commands and fla
 
 The dev and production stacks use the same container names; only one may run at a time.
 
-### Build
+### Build, update and deploy
 
 ```bash
 ./nukelabctl build          # Rebuild all service images
 ./nukelabctl build backend
 ./nukelabctl build frontend
-./nukelabctl build auth-sidecar
+./nukelabctl build env base   # builds the auth sidecar, then base environment images
+./nukelabctl update         # Pull images and rebuild/re-pull; run restart to apply
+./nukelabctl update --cache # Reuse layer cache
+./nukelabctl pull           # Pull base images used by compose services
+./nukelabctl cache-toolchain <image>
 ```
 
-### Overlays
+Pinning `NUKELAB_VERSION` or `NUKELAB_IMAGE_TAG` switches `start` and
+`update` to pulling the tagged `ghcr.io/nukehub-dev/nukelab-backend` and
+`-frontend` images. `update --build` forces a source rebuild in pull mode.
+
+### Maintenance
 
 ```bash
+./nukelabctl clean          # Remove stopped containers, dangling images/volumes, build cache
+./nukelabctl remove         # Remove containers but keep volumes and data
+./nukelabctl reset          # ⚠️ Delete all stack data, containers, and volumes
+```
+
+`clean` and `reset` ask for confirmation unless `--yes` is supplied.
+
+### Environment files
+
+```bash
+./nukelabctl check-env              # Compare the active env file with .env.example
+./nukelabctl check-env --all        # Check .env and .env.development
+./nukelabctl check-env --changed    # Also report values that differ from defaults
+./nukelabctl sync-env               # Non-destructively add missing keys
+./nukelabctl sync-env --dry-run
+```
+
+`sync-env` never overwrites existing keys or secrets.
+
+### Shell, install and overlays
+
+```bash
+./nukelabctl shell backend
+./nukelabctl exec backend python -v
+./nukelabctl install frontend
 ./nukelabctl start --overlay compose.monitoring.yml
 ./nukelabctl start --overlay compose.pgbouncer.yml
 ```
@@ -56,7 +92,9 @@ You can also set `COMPOSE_OVERLAYS` in `.env` to always include overlays.
 ### Database operations
 
 ```bash
-./nukelabctl exec backend alembic upgrade head
+./nukelabctl db-migrate     # Apply Alembic migrations with a pre-migration snapshot
+./nukelabctl db-migrate --no-backup   # Skip the snapshot only when you already have one
+./nukelabctl db-shell       # Open a PostgreSQL shell
 ./nukelabctl exec backend python scripts/db_profiler.py table-sizes
 ./nukelabctl exec backend python scripts/tune_autovacuum.py --dry-run
 ```
@@ -66,17 +104,30 @@ You can also set `COMPOSE_OVERLAYS` in `.env` to always include overlays.
 ```bash
 ./nukelabctl backup
 ./nukelabctl restore backups/nukelab_backup_YYYYMMDD_HHMMSS.sql   # asks for confirmation; --yes skips
+./nukelabctl restore --yes --stamp <revision> backups/pre-migrate-<version>-<revision>-<timestamp>.dump
 ```
+
+When restoring an approved pre-migration recovery point, set
+`--stamp <revision>` to the checkpoint's recorded Alembic revision.
+For a compatible live schema, follow the
+[image-only rollback runbook](../operations/PRODUCTION-DEPLOYMENT.md#rollback-runbook).
 
 ### Testing and verification
 
 ```bash
-./nukelabctl lint all              # ruff + eslint/prettier + shellcheck/shfmt
+./nukelabctl lint all              # ruff + eslint/prettier + shellcheck/shfmt + markdown
 ./nukelabctl lint all --fix        # Auto-fix where supported
 ./nukelabctl test all              # Frontend unit tests + backend pytest
 ./nukelabctl test backend tests/api/servers/test_servers.py -x -v
+./nukelabctl e2e                   # Playwright against a running backend
 ./nukelabctl selftest              # nukelabctl sanity check
 ```
+
+`e2e` forwards its arguments to `npx playwright test`, for example
+`./nukelabctl e2e --grep login`. The disposable external stack is managed by
+`scripts/ci/e2e-stack.sh` (`build [--workspace]`, `start`, `wait`, `stop`,
+`fixtures`); set `E2E_EXTERNAL_SERVER=1` and `BASE_URL` when running against
+it.
 
 ### Security
 
@@ -86,7 +137,65 @@ You can also set `COMPOSE_OVERLAYS` in `.env` to always include overlays.
 ./nukelabctl security --check-base-images
 ./nukelabctl security --signed-commits
 ./nukelabctl security --sbom
+./nukelabctl security --backend-only
+./nukelabctl security --frontend-only
+./nukelabctl security --no-trivy
+./nukelabctl security --with-dev
+./nukelabctl security --no-fail-on-high
+./nukelabctl security --bandit-severity=medium
 ```
+
+### User authentication keys
+
+```bash
+./nukelabctl init-user-auth-keys       # Generate the initial Ed25519 key pair
+./nukelabctl rotate-user-auth-key      # Rotate while retaining retired keys
+./nukelabctl cleanup-user-auth-keys    # Remove expired retired keys
+```
+
+Production requires `init-user-auth-keys` before the backend starts.
+
+### Diagnostics
+
+```bash
+./nukelabctl doctor          # Check host readiness (tolerates a stopped stack)
+./nukelabctl doctor --pre-upgrade
+./nukelabctl doctor --post-upgrade
+./nukelabctl doctor --post-upgrade --allow-maintenance
+./nukelabctl doctor --post-upgrade --expected-version 2.4.0
+./nukelabctl version         # Show platform and engine versions
+./nukelabctl install-completion
+```
+
+`doctor --pre-upgrade` is the read-only pre-downtime check. It verifies the
+requested release’s image identity (pinned backend/worker/Beat with one image
+ID and matching baked `APP_VERSION`, and a frontend with a matching OCI
+version label or, for an unlabeled image, a matching expected-version local
+tag), the effective Compose settings
+render for every application service, the current schema revision is known to
+the candidate image, the effective proxy configuration parses with the selected
+proxy image, and no live or protected work (servers, launches, batch jobs,
+volume backups/restores/guards, or workload containers) would make a cutover
+unsafe. It exits `1` when an operator must drain or fix the candidate first.
+
+`doctor --post-upgrade` verifies a running deployment without changing it:
+required service containers, API health and release version, running service
+image identity, database Alembic head compatibility, current Celery worker
+incarnation heartbeat and Beat presence, unresolved recovery rows, and optional
+batch-job tables. Worker readiness requires the current container ID and exact
+start time; historical rows do not count. It reports expected and observed
+values and exits `1` when a required check fails; warnings do not fail the run. `--expected-version` overrides the
+version resolved from `NUKELAB_VERSION`, `VERSION`, or `git describe`.
+`--allow-maintenance` treats the documented `503 {"status":"maintenance"}`
+response as the expected state for the local probe so the remaining checks can
+run before ingress reopens; public verification still requires a healthy `200`
+through the proxy. Transient ingress connection failures are retried, every
+probe is bounded, and `DOCTOR_POST_UPGRADE_TIMEOUT_SECONDS` (default `300`)
+caps the whole run. `DOCTOR_API_PROBE=local` runs the health and
+release-version checks inside the backend container when ingress is closed and
+does not require Traefik or the frontend; `DOCTOR_API_BASE_URL` and
+`DOCTOR_CONTAINER_PREFIX` select an isolated stack. Run
+`./nukelabctl doctor --help` for the complete check list.
 
 ### Load testing
 

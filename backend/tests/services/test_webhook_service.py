@@ -262,3 +262,15 @@ class TestWebhookServiceDispatchToUserExtended:
         )
         assert result["success"] is False
         assert "not found" in result["error"].lower()
+
+
+@pytest.mark.asyncio
+async def test_dispatch_to_user_without_a_webhook_url(db_session, test_user):
+    test_user.preferences = {"email_notifications": True}
+    await db_session.commit()
+
+    result = await WebhookService(secret="test").dispatch_to_user(
+        str(test_user.id), "test.event", {}, db=db_session
+    )
+
+    assert result == {"success": False, "error": "No webhook URL configured"}

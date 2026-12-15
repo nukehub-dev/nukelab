@@ -25,7 +25,7 @@ _manage_sh_complete() {
 
 	# Options that take a value — complete the value, not an option name.
 	case "$prev" in
-	--tail | -n | --timeout | -t | -k)
+	--tail | -n | --timeout | -t | -k | --expected-version)
 		return
 		;;
 	--overlay | -o)
@@ -76,9 +76,10 @@ _manage_sh_complete() {
 		COMPREPLY=($(compgen -W "frontend backend shell all --fix -f ${global_flags[*]}" -- "$cur"))
 		;;
 	restore)
-		# restore takes a backup file path; --yes skips the confirmation.
+		# restore takes a backup file path; --yes skips confirmation and
+		# --stamp selects the Alembic revision for a rollback restore.
 		if [[ "$cur" == -* ]]; then
-			COMPREPLY=($(compgen -W "--yes -y ${global_flags[*]}" -- "$cur"))
+			COMPREPLY=($(compgen -W "--yes -y --stamp ${global_flags[*]}" -- "$cur"))
 		else
 			COMPREPLY=($(compgen -f -- "$cur"))
 		fi
@@ -130,6 +131,9 @@ _manage_sh_complete() {
 		;;
 	check-env)
 		COMPREPLY=($(compgen -W "--all --changed ${global_flags[*]}" -- "$cur"))
+		;;
+	doctor)
+		COMPREPLY=($(compgen -W "--post-upgrade --pre-upgrade --allow-maintenance --expected-version ${global_flags[*]}" -- "$cur"))
 		;;
 	sync-env)
 		# First positional is the env file; after that only flags.

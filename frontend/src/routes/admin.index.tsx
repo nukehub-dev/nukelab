@@ -24,6 +24,9 @@ import {
   Bell,
   ExternalLink,
   Activity,
+  ListChecks,
+  ListOrdered,
+  Terminal,
 } from 'lucide-react'
 import { motion } from 'framer-motion'
 import { useAuthStore, PERMISSIONS } from '../stores/auth-store'
@@ -60,11 +63,21 @@ interface AdminCategory {
   icon: React.ElementType
   href: string
   requiredPermission?: string
+  requiredPermissions?: string[]
+  requiredAnyPermissions?: string[]
   color: string
   external?: boolean
 }
 
 const categories: AdminCategory[] = [
+  {
+    label: 'Setup',
+    description: 'Publish environments and plans so users can deploy',
+    icon: ListChecks,
+    href: '/admin/setup',
+    requiredPermission: PERMISSIONS.ADMIN_ACCESS,
+    color: 'bg-primary/10 text-primary',
+  },
   {
     label: 'Users',
     description: 'Manage user accounts, roles, and access',
@@ -82,12 +95,41 @@ const categories: AdminCategory[] = [
     color: 'bg-emerald-500/10 text-emerald-400',
   },
   {
+    label: 'Queue',
+    description: 'Read-only view of waiting, starting, and completed server requests',
+    icon: ListOrdered,
+    href: '/admin/queue',
+    requiredPermissions: [PERMISSIONS.SERVERS_READ_ALL, PERMISSIONS.ADMIN_ACCESS],
+    color: 'bg-sky-500/10 text-sky-400',
+  },
+  {
     label: 'Health',
     description: 'System services and container health monitoring',
     icon: HeartPulse,
     href: '/admin/health',
     requiredPermission: PERMISSIONS.ADMIN_ACCESS,
     color: 'bg-rose-500/10 text-rose-400',
+  },
+  {
+    label: 'Recovery Operations',
+    description: 'Review launch, backup, and restore evidence and reconcile proof-backed outcomes',
+    icon: Activity,
+    href: '/admin/operations',
+    requiredPermissions: [PERMISSIONS.OPERATIONS_READ_ALL, PERMISSIONS.ADMIN_ACCESS],
+    color: 'bg-amber-500/10 text-amber-400',
+  },
+  {
+    label: 'Jobs',
+    description: 'Cross-owner batch job state, safe cancellation, and proof-backed recovery',
+    icon: Terminal,
+    href: '/admin/jobs',
+    requiredPermission: PERMISSIONS.ADMIN_ACCESS,
+    requiredAnyPermissions: [
+      PERMISSIONS.JOBS_READ_ALL,
+      PERMISSIONS.JOBS_ACCESS_OTHERS,
+      PERMISSIONS.OPERATIONS_READ_ALL,
+    ],
+    color: 'bg-cyan-500/10 text-cyan-400',
   },
   {
     label: 'Analytics',
@@ -231,7 +273,11 @@ function AdminIndexPage() {
   const hasPermission = useAuthStore((state) => state.hasPermission)
 
   const visibleCategories = categories.filter(
-    (c) => !c.requiredPermission || hasPermission(c.requiredPermission)
+    (c) =>
+      (c.requiredPermissions?.every((permission) => hasPermission(permission)) ?? true) &&
+      (!c.requiredAnyPermissions ||
+        c.requiredAnyPermissions.some((permission) => hasPermission(permission))) &&
+      (!c.requiredPermission || hasPermission(c.requiredPermission))
   )
 
   return (

@@ -15,9 +15,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
+from app.core.permissions import Permission
+from app.core.security import has_permission
 from app.core.time_utils import utc_today_start
 from app.models.credit_transaction import CreditTransaction
 from app.models.user import User
+from app.services.credit_hold_service import CreditHoldService
 from app.services.notification_service import NotificationService
 
 logger = get_logger(__name__)
@@ -41,6 +44,25 @@ class CreditService:
         )
         balance = result.scalar_one_or_none()
         return balance if balance is not None else 0
+
+    async def get_spendable_balance(self, user_id: str) -> int:
+        """Balance available after active batch-job holds are reserved."""
+        return await CreditHoldService.spendable_balance(self.db, user_id)
+
+    async def _lock_user(self, user_id: str) -> User:
+        result = await self.db.execute(
+            select(User)
+            .where(User.id == uuid.UUID(user_id))
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        user = result.scalar_one_or_none()
+        if user is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"User {user_id} not found",
+            )
+        return user
 
     async def get_transaction_history(
         self,
@@ -104,6 +126,8 @@ class CreditService:
         actor_id: str | None = None,
         server_id: str | None = None,
         meta: dict | None = None,
+        *,
+        commit: bool = True,
     ) -> CreditTransaction:
         """Create a credit transaction and update user balance.
 
@@ -119,20 +143,16 @@ class CreditService:
         amount, which may be less than requested; if the cap fully
         absorbs the grant, a 0-amount transaction is still recorded (for
         the daily-allowance idempotency marker and audit clarity).
+
+        ``commit=False`` flushes the ledger row and leaves the transaction
+        boundary to the caller, so a multi-field user update commits balance,
+        ledger and profile fields exactly once.
         """
 
         # Lock the user row for the duration of this transaction so
-        # concurrent credits/debits serialize on the row lock.
-        result = await self.db.execute(
-            select(User).where(User.id == uuid.UUID(user_id)).with_for_update()
-        )
-        user = result.scalar_one_or_none()
-        if user is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"User {user_id} not found",
-            )
-
+        # concurrent credits/debits serialize on the row lock. Refresh the
+        # identity-mapped instance in case another writer won the lock first.
+        user = await self._lock_user(user_id)
         current_balance = user.nuke_balance or 0
 
         # Clamp positive grants to the configured max balance.
@@ -147,6 +167,19 @@ class CreditService:
 
         new_balance = current_balance + effective_amount
 
+        if effective_amount < 0:
+            # Held credits are reserved for outstanding batch jobs. A debit may
+            # only consume the spendable remainder, even though the balance
+            # itself has not been reduced by the hold.
+            held = await CreditHoldService.held_total(self.db, user.id)
+            if current_balance - held + effective_amount < 0:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Insufficient credits. Current: {current_balance}, "
+                        f"Held: {held}, Required: {abs(amount)}"
+                    ),
+                )
         if new_balance < 0:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -177,8 +210,11 @@ class CreditService:
         )
 
         self.db.add(transaction)
-        await self.db.commit()
-        await self.db.refresh(transaction)
+        if commit:
+            await self.db.commit()
+            await self.db.refresh(transaction)
+        else:
+            await self.db.flush()
 
         return transaction
 
@@ -285,6 +321,7 @@ class CreditService:
         Calculates exact runtime cost and bills the difference
         from what was already charged via periodic ticks.
         Returns the additional amount billed (0 if nothing to bill).
+        The stop caller commits the ledger entry and server cost together.
         """
         if not server.started_at or not server.stopped_at:
             return 0
@@ -309,39 +346,44 @@ class CreditService:
         # Amount still owed
         additional_cost = exact_cost - already_billed
 
-        if additional_cost > 0:
-            # Check balance first; if insufficient, record what we can and move on
-            # (server stopping must never be blocked by credit issues)
-            balance = await self.get_balance(str(server.user_id))
-            if balance >= additional_cost:
-                await self.consume_credits(
-                    user_id=str(server.user_id),
-                    amount=additional_cost,
-                    description=f"Server usage reconciliation: '{server.name}' ({self._format_duration(duration_seconds)} at {plan.cost_per_hour} NUKE/hour)",
-                    server_id=str(server.id),
-                )
-                server.total_cost = already_billed + additional_cost
-                return additional_cost
-            else:
-                # Charge what we can, mark remainder as debt (balance hits 0)
-                if balance > 0:
-                    await self.consume_credits(
-                        user_id=str(server.user_id),
-                        amount=balance,
-                        description=f"Partial server usage reconciliation: '{server.name}' ({self._format_duration(duration_seconds)} at {plan.cost_per_hour} NUKE/hour). Remaining {additional_cost - balance} NUKE unpaid.",
-                        server_id=str(server.id),
-                    )
-                    server.total_cost = already_billed + balance
-                # Log unpaid amount for future reference
-                logger.warning(
-                    "[CREDIT] Server %s stopped with unpaid balance: %s NUKE (user had %s)",
-                    server.id,
-                    additional_cost - balance,
-                    balance,
-                )
-                return balance if balance > 0 else 0
+        if additional_cost <= 0:
+            return 0
 
-        return 0
+        # Hold creation, settlement and debits all serialize on this user row.
+        user_id = str(server.user_id)
+        user = await self._lock_user(user_id)
+        held = await CreditHoldService.held_total(self.db, user.id)
+        available = max(0, (user.nuke_balance or 0) - held)
+        charge = min(available, additional_cost)
+        unpaid = additional_cost - charge
+        if charge:
+            duration = self._format_duration(duration_seconds)
+            description = (
+                f"Server usage reconciliation: '{server.name}' "
+                f"({duration} at {plan.cost_per_hour} NUKE/hour)"
+            )
+            if unpaid:
+                description = (
+                    f"Partial server usage reconciliation: '{server.name}' "
+                    f"({duration} at {plan.cost_per_hour} NUKE/hour). Remaining {unpaid} NUKE unpaid."
+                )
+            server.total_cost = already_billed + charge
+            await self._create_transaction(
+                user_id=user_id,
+                amount=-charge,
+                transaction_type="server_usage",
+                description=description,
+                server_id=str(server.id),
+                commit=False,
+            )
+        if unpaid:
+            logger.warning(
+                "[CREDIT] Server %s stopped with unpaid balance: %s NUKE (user had %s spendable)",
+                server.id,
+                unpaid,
+                available,
+            )
+        return charge
 
     def _format_duration(self, seconds: int) -> str:
         """Format seconds into a human-readable duration"""
@@ -387,9 +429,83 @@ class CreditService:
             meta={"reason": reason, "source": "admin_panel"},
         )
 
+    async def set_balance(
+        self,
+        user_id: str,
+        target_balance: int,
+        *,
+        actor: User,
+        reason: str,
+        source: str = "admin_panel",
+        meta: dict | None = None,
+        commit: bool = True,
+    ) -> CreditTransaction | None:
+        """Set a user's balance to an absolute value through the ledger.
+
+        The user row is locked before the current balance and active holds are
+        read, so an absolute admin change cannot overwrite a concurrent debit,
+        hold creation or settlement. The absolute target is converted to a
+        delta: increases need ``credits:grant`` and obey the max-balance cap;
+        decreases need ``credits:deduct`` and may only consume spendable
+        credits, never funds reserved by an active batch-job hold.
+        """
+        if (
+            isinstance(target_balance, bool)
+            or not isinstance(target_balance, int)
+            or target_balance < 0
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Credit balance must be a non-negative integer",
+            )
+
+        user = await self._lock_user(user_id)
+        current_balance = int(user.nuke_balance or 0)
+        delta = target_balance - current_balance
+        if delta == 0:
+            return None
+
+        if delta > 0:
+            if not has_permission(actor, Permission.CREDITS_GRANT):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Insufficient permissions to grant credits",
+                )
+        else:
+            if not has_permission(actor, Permission.CREDITS_DEDUCT):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Insufficient permissions to deduct credits",
+                )
+            held = await CreditHoldService.held_total(self.db, user.id)
+            if current_balance - held + delta < 0:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Insufficient spendable credits. Current: {current_balance}, "
+                        f"Held: {held}, Requested balance: {target_balance}"
+                    ),
+                )
+
+        return await self._create_transaction(
+            user_id=user_id,
+            amount=delta,
+            transaction_type="admin_grant" if delta > 0 else "admin_deduct",
+            description=f"Admin balance adjustment: {reason}",
+            actor_id=str(actor.id),
+            meta={
+                "reason": reason,
+                "source": source,
+                "previous_balance": current_balance,
+                "requested_balance": target_balance,
+                **(meta or {}),
+            },
+            commit=commit,
+        )
+
     async def check_sufficient_credits(self, user_id: str, required: int) -> bool:
-        """Check if user has sufficient credits"""
-        balance = await self.get_balance(user_id)
+        """Check if user has sufficient spendable credits"""
+        balance = await self.get_spendable_balance(user_id)
         return balance >= required
 
     async def get_low_credit_users(
@@ -439,6 +555,7 @@ class CreditService:
     async def get_credit_summary(self, user_id: str) -> dict[str, Any]:
         """Get credit summary for a user"""
         balance = await self.get_balance(user_id)
+        held = await CreditHoldService.held_total(self.db, user_id)
 
         # Get today's consumption
         today_start = utc_today_start()
@@ -472,6 +589,8 @@ class CreditService:
         return {
             "user_id": user_id,
             "current_balance": balance,
+            "held": held,
+            "spendable": balance - held,
             "today_consumed": abs(today_consumed),
             "total_earned": total_earned,
             "total_consumed": total_consumed,

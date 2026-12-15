@@ -17,15 +17,20 @@ from app.core.tracing import init_tracing, is_tracing_enabled
 logger = get_logger(__name__)
 from app.api import (
     admin,
+    admin_jobs,
+    admin_operations,
+    admin_queue,
     analytics,
     auth,
     bulk,
     credit_requests,
     credits,
     dashboard,
+    environment_revisions,
     environments,
     health,
     ip_restriction,
+    jobs,
     metrics,
     notifications,
     plans,
@@ -34,10 +39,13 @@ from app.api import (
     quotas,
     schedules,
     search,
+    server_provenance,
+    server_queue,
     servers,
     system,
     tokens,
     users,
+    volume_backups,
     volumes,
     workspaces,
 )
@@ -45,6 +53,10 @@ from app.core.shutdown import get_shutdown_coordinator
 from app.db.base import Base
 from app.db.session import AsyncSessionLocal, engine
 from app.middleware.request_metrics import _metrics_buffer
+from app.services.worker_heartbeat import (
+    start_api_worker_heartbeat,
+    stop_api_worker_heartbeat,
+)
 from app.websocket.metrics_socket import manager
 
 
@@ -144,17 +156,24 @@ async def startup():
 async def lifespan(app: FastAPI):
     """Application lifespan events (startup / shutdown)."""
     await startup()
-    yield
-    # Graceful shutdown
-    from app.core.redis_client import get_redis_client
+    await start_api_worker_heartbeat()
+    try:
+        yield
+    finally:
+        # The heartbeat is stopped after request drain and before the shutdown
+        # coordinator disposes shared resources, so a graceful marker means no
+        # operation I/O is still in flight.
+        stop_api_worker_heartbeat()
 
-    coordinator = get_shutdown_coordinator()
-    await coordinator.shutdown(
-        websocket_manager=manager,
-        metrics_buffer=_metrics_buffer,
-        db_engine=engine,
-        redis_client=get_redis_client(),
-    )
+        from app.core.redis_client import get_redis_client
+
+        coordinator = get_shutdown_coordinator()
+        await coordinator.shutdown(
+            websocket_manager=manager,
+            metrics_buffer=_metrics_buffer,
+            db_engine=engine,
+            redis_client=get_redis_client(),
+        )
 
 
 _app_kwargs = {
@@ -281,12 +300,28 @@ app.add_middleware(TracingEnrichmentMiddleware)
 # Include routers
 app.include_router(auth.router, prefix="/auth", tags=["auth"])
 app.include_router(users.router, prefix="/users", tags=["users"])
+app.include_router(server_provenance.router, prefix="/servers", tags=["server-provenance"])
 app.include_router(servers.router, prefix="/servers", tags=["servers"])
+app.include_router(server_queue.router, prefix="/server-queue", tags=["server-queue"])
+app.include_router(jobs.router, prefix="/jobs", tags=["jobs"])
 app.include_router(tokens.router, prefix="/tokens", tags=["tokens"])
 app.include_router(credits.router, prefix="/credits", tags=["credits"])
 app.include_router(credit_requests.router, prefix="/credit-requests", tags=["credit-requests"])
 app.include_router(admin.router, prefix="/admin", tags=["admin"])
+app.include_router(admin_jobs.router, prefix="/admin", tags=["admin-jobs"])
+app.include_router(admin_operations.router, prefix="/admin", tags=["admin-operations"])
+app.include_router(admin_queue.router, prefix="/admin", tags=["admin-queue"])
 app.include_router(preferences.router, prefix="/preferences", tags=["preferences"])
+app.include_router(
+    environment_revisions.router,
+    prefix="/environments",
+    tags=["environment-revisions"],
+)
+app.include_router(
+    environment_revisions.admin_router,
+    prefix="/admin/environment-revisions",
+    tags=["environment-revisions"],
+)
 app.include_router(environments.router, prefix="/environments", tags=["environments"])
 app.include_router(plans.router, prefix="/plans", tags=["plans"])
 app.include_router(push.router, prefix="/push", tags=["push"])
@@ -298,6 +333,7 @@ app.include_router(bulk.router, prefix="/bulk", tags=["bulk"])
 app.include_router(health.router, prefix="/health", tags=["health"])
 app.include_router(system.router, prefix="/system", tags=["system"])
 app.include_router(schedules.router, prefix="/schedules", tags=["schedules"])
+app.include_router(volume_backups.router, tags=["volume-backups"])
 app.include_router(volumes.router, prefix="/volumes", tags=["volumes"])
 app.include_router(analytics.router, prefix="/analytics", tags=["analytics"])
 app.include_router(workspaces.router, prefix="/workspaces", tags=["workspaces"])

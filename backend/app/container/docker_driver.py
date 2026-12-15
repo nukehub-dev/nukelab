@@ -16,6 +16,8 @@ import io
 import json
 import logging
 import os
+import posixpath
+import re
 import shlex
 import tarfile
 import time
@@ -26,7 +28,12 @@ import aiodocker
 import aiohttp
 
 from app.config import settings
-from app.container.driver import ContainerDriver, ContainerDriverError
+from app.container.driver import (
+    ContainerDriver,
+    ContainerDriverError,
+    ImageResolutionError,
+    ImmutableToolchainCacheError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +41,383 @@ logger = logging.getLogger(__name__)
 def _map_error(e: aiodocker.DockerError) -> ContainerDriverError:
     """Re-raise an aiodocker DockerError as a ContainerDriverError."""
     return ContainerDriverError(getattr(e, "message", str(e)), status=getattr(e, "status", None))
+
+
+_MAX_DIGEST_REFERENCE_CHARS = 500
+_DIGEST_REFERENCE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[a-f0-9]{64}\Z")
+
+
+def _valid_digest_reference(value: object) -> bool:
+    """Return True only for a bounded ``repo@sha256:<64 lowercase hex>`` value.
+
+    Repository path components must be non-empty and must not contain a tag.
+    A registry port is the only permitted colon outside the digest separator.
+    """
+    if not isinstance(value, str) or not value or len(value) > _MAX_DIGEST_REFERENCE_CHARS:
+        return False
+    if value != value.strip() or any(ord(char) < 33 or ord(char) == 127 for char in value):
+        return False
+    if "://" in value or "\\" in value or value.count("@") != 1:
+        return False
+    if not _DIGEST_REFERENCE_RE.fullmatch(value):
+        return False
+    name = value.rsplit("@", 1)[0]
+    parts = name.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return False
+    for index, part in enumerate(parts):
+        if ":" not in part:
+            continue
+        if index != 0 or part.count(":") > 1:
+            return False
+        port = part.rsplit(":", 1)[1]
+        if not port.isascii() or not port.isdigit() or not 1 <= int(port) <= 65535:
+            return False
+    return True
+
+
+_BATCH_JOB_NAME_RE = re.compile(
+    r"nukelab-job-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
+)
+_BATCH_PREP_NAME_RE = re.compile(
+    r"nukelab-job-prep-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
+)
+_BATCH_IMAGE_ID_RE = re.compile(r"sha256:[a-f0-9]{64}")
+_BATCH_VOLUME_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+_BATCH_ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_BATCH_LABEL_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+_BATCH_MOUNT_KEYS = {"Type", "Source", "Target", "ReadOnly"}
+_BATCH_FIXED_ENV = {
+    "HOME": "/tmp",
+    "TMPDIR": "/tmp",
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "PYTHONUNBUFFERED": "1",
+}
+_BATCH_FORBIDDEN_TOOLCHAIN_TARGETS = (
+    "/etc",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/run",
+    "/usr",
+    "/bin",
+    "/lib",
+    "/lib64",
+)
+_BATCH_FIXED_TMPFS_TARGETS = ("/tmp", "/home")
+_BATCH_JOB_USER = "65532:65532"
+_BATCH_MAX_ARGV_ITEMS = 64
+_BATCH_MAX_ARGV_BYTES = 16384
+_BATCH_MAX_ENV_ENTRIES = 128
+_BATCH_MAX_ENV_KEY_CHARS = 128
+_BATCH_MAX_ENV_VALUE_CHARS = 8192
+_BATCH_MAX_ENV_BYTES = 32768
+_BATCH_MAX_LABELS = 32
+_BATCH_MAX_LABEL_KEY_CHARS = 128
+_BATCH_MAX_LABEL_VALUE_CHARS = 1024
+_BATCH_MAX_PATH_CHARS = 4096
+_BATCH_MAX_VOLUME_NAME_CHARS = 255
+_BATCH_MIN_MEMORY_BYTES = 64 * 1024**2
+_BATCH_MAX_MEMORY_BYTES = 1024**4
+_BATCH_MIN_PIDS = 16
+_BATCH_MAX_PIDS = 4096
+_BATCH_DEFAULT_TMPFS_BYTES = 64 * 1024**2
+_BATCH_MIN_TMPFS_BYTES = 16 * 1024**2
+_BATCH_MAX_TMPFS_BYTES = 1024**3
+_BATCH_MAX_TIMEOUT_SECONDS = 24 * 3600
+_BATCH_PREP_MAX_TIMEOUT_SECONDS = 300
+
+
+def _batch_error(reason: str) -> ContainerDriverError:
+    """Build a stable batch validation error without echoing owner data."""
+    return ContainerDriverError(f"Invalid batch job request: {reason}")
+
+
+def _valid_batch_absolute_path(value: object) -> bool:
+    """Return True for a bounded, absolute, normalized, traversal-free path."""
+    if (
+        not isinstance(value, str)
+        or not value.startswith("/")
+        or len(value) > _BATCH_MAX_PATH_CHARS
+        or "\x00" in value
+        or value == "/"
+        or posixpath.normpath(value) != value
+    ):
+        return False
+    return all(part not in ("", ".", "..") for part in value.split("/")[1:])
+
+
+def _validate_batch_name(name: object) -> str:
+    if not isinstance(name, str):
+        raise _batch_error("name")
+    match = _BATCH_JOB_NAME_RE.fullmatch(name)
+    if not match:
+        raise _batch_error("name")
+    job_id = match.group(1)
+    try:
+        if str(uuid.UUID(job_id)) != job_id:
+            raise ValueError
+    except ValueError:
+        raise _batch_error("name") from None
+    return job_id
+
+
+def _valid_batch_image_reference(value: str) -> bool:
+    """Require an exact digest reference with no tag before the digest."""
+    if not _valid_digest_reference(value):
+        return False
+    parts = value.rsplit("@", 1)[0].split("/")
+    for index, part in enumerate(parts):
+        if ":" not in part:
+            continue
+        # A colon is a registry port only in a multi-component first segment.
+        if index != 0 or len(parts) == 1:
+            return False
+        port = part.rsplit(":", 1)[1]
+        if not port.isdigit() or not 1 <= int(port) <= 65535:
+            return False
+    return True
+
+
+def _validate_batch_image(image: object) -> str:
+    """Accept only a local image ID or an exact ``repo@sha256:<digest>``."""
+    if not isinstance(image, str):
+        raise _batch_error("image")
+    if _BATCH_IMAGE_ID_RE.fullmatch(image) or _valid_batch_image_reference(image):
+        return image
+    raise _batch_error("image")
+
+
+def _validate_batch_argv(argv: object) -> list[str]:
+    if not isinstance(argv, list) or not argv or len(argv) > _BATCH_MAX_ARGV_ITEMS:
+        raise _batch_error("argv")
+    total_bytes = 0
+    for arg in argv:
+        if not isinstance(arg, str) or "\x00" in arg:
+            raise _batch_error("argv")
+        try:
+            total_bytes += len(arg.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise _batch_error("argv") from None
+        if total_bytes > _BATCH_MAX_ARGV_BYTES:
+            raise _batch_error("argv")
+    if not argv[0] or argv[0].startswith("-"):
+        raise _batch_error("argv")
+    return list(argv)
+
+
+def _validate_batch_mounts(mounts: object) -> list[dict]:
+    """Allow exactly one writable /work mount and at most one toolchain mount."""
+    if not isinstance(mounts, list) or not 1 <= len(mounts) <= 2:
+        raise _batch_error("mounts")
+    validated = []
+    targets: set[str] = set()
+    work_count = 0
+    toolchain_count = 0
+    for mount in mounts:
+        if not isinstance(mount, dict) or set(mount) != _BATCH_MOUNT_KEYS:
+            raise _batch_error("mount shape")
+        mount_type = mount["Type"]
+        source = mount["Source"]
+        target = mount["Target"]
+        read_only = mount["ReadOnly"]
+        if mount_type not in ("volume", "bind") or type(read_only) is not bool:
+            raise _batch_error("mount type")
+        if not _valid_batch_absolute_path(target) or target in targets:
+            raise _batch_error("mount target")
+        if not isinstance(source, str) or "\x00" in source:
+            raise _batch_error("mount source")
+        if mount_type == "volume":
+            if len(source) > _BATCH_MAX_VOLUME_NAME_CHARS or not _BATCH_VOLUME_NAME_RE.fullmatch(
+                source
+            ):
+                raise _batch_error("mount source")
+        elif not _valid_batch_absolute_path(source):
+            raise _batch_error("mount source")
+
+        if target == "/work":
+            if read_only is not False:
+                raise _batch_error("work mount")
+            work_count += 1
+        else:
+            if read_only is not True:
+                raise _batch_error("toolchain mount")
+            if _batch_target_is_forbidden(target):
+                raise _batch_error("toolchain target")
+            toolchain_count += 1
+
+        targets.add(target)
+        validated.append(
+            {
+                "Type": mount_type,
+                "Source": source,
+                "Target": target,
+                "ReadOnly": read_only,
+            }
+        )
+
+    if work_count != 1 or toolchain_count > 1:
+        raise _batch_error("mounts")
+    return validated
+
+
+def _batch_target_is_forbidden(target: str) -> bool:
+    if target == "/work" or target.startswith("/work/"):
+        return True
+    if target in _BATCH_FIXED_TMPFS_TARGETS:
+        return True
+    return any(
+        target == root or target.startswith(root + "/")
+        for root in _BATCH_FORBIDDEN_TOOLCHAIN_TARGETS
+    )
+
+
+def _validate_bounded_labels(labels: object) -> dict[str, str]:
+    if not isinstance(labels, dict) or len(labels) > _BATCH_MAX_LABELS:
+        raise _batch_error("labels")
+    validated: dict[str, str] = {}
+    for key, value in labels.items():
+        if (
+            not isinstance(key, str)
+            or not isinstance(value, str)
+            or not key
+            or len(key) > _BATCH_MAX_LABEL_KEY_CHARS
+            or not _BATCH_LABEL_KEY_RE.fullmatch(key)
+            or len(value) > _BATCH_MAX_LABEL_VALUE_CHARS
+            or any(ord(char) < 32 or ord(char) == 127 for char in value)
+        ):
+            raise _batch_error("labels")
+        validated[key] = value
+    return validated
+
+
+def _validate_batch_labels(labels: object, job_id: str) -> dict[str, str]:
+    validated = _validate_bounded_labels(labels)
+    if validated.get("nukelab.workload") != "job":
+        raise _batch_error("labels")
+    if validated.get("nukelab.job.id") != job_id:
+        raise _batch_error("labels")
+    fence = validated.get("nukelab.job.fence")
+    try:
+        uuid.UUID(fence)
+    except (TypeError, ValueError):
+        raise _batch_error("labels") from None
+    return validated
+
+
+def _validate_batch_prep_name(name: object) -> str:
+    if not isinstance(name, str):
+        raise _batch_error("name")
+    match = _BATCH_PREP_NAME_RE.fullmatch(name)
+    if not match:
+        raise _batch_error("name")
+    job_id = match.group(1)
+    try:
+        if str(uuid.UUID(job_id)) != job_id:
+            raise ValueError
+    except ValueError:
+        raise _batch_error("name") from None
+    return job_id
+
+
+def _validate_batch_prep_labels(labels: object, job_id: str) -> dict[str, str]:
+    validated = _validate_bounded_labels(labels)
+    if validated.get("nukelab.managed", "true") != "true":
+        raise _batch_error("labels")
+    if validated.get("nukelab.batch.prep", job_id) != job_id:
+        raise _batch_error("labels")
+    validated["nukelab.managed"] = "true"
+    validated["nukelab.batch.prep"] = job_id
+    if len(validated) > _BATCH_MAX_LABELS:
+        raise _batch_error("labels")
+    return validated
+
+
+def _validate_batch_volume(volume: object) -> str:
+    if (
+        not isinstance(volume, str)
+        or len(volume) > _BATCH_MAX_VOLUME_NAME_CHARS
+        or not _BATCH_VOLUME_NAME_RE.fullmatch(volume)
+    ):
+        raise _batch_error("volume")
+    return volume
+
+
+def _validate_batch_prep_timeout(timeout_seconds: object) -> int:
+    if (
+        type(timeout_seconds) is not int
+        or not 1 <= timeout_seconds <= _BATCH_PREP_MAX_TIMEOUT_SECONDS
+    ):
+        raise _batch_error("timeout")
+    return timeout_seconds
+
+
+def _validate_batch_limits(limits: object) -> dict:
+    allowed = {"cpu", "memory_bytes", "pids_limit", "tmpfs_bytes"}
+    if (
+        not isinstance(limits, dict)
+        or not {"cpu", "memory_bytes", "pids_limit"} <= set(limits)
+        or set(limits) - allowed
+    ):
+        raise _batch_error("limits")
+    cpu = limits["cpu"]
+    memory_bytes = limits["memory_bytes"]
+    pids_limit = limits["pids_limit"]
+    tmpfs_bytes = limits.get("tmpfs_bytes", _BATCH_DEFAULT_TMPFS_BYTES)
+    if isinstance(cpu, bool) or not isinstance(cpu, (int, float)) or not 0.1 <= cpu <= 1024:
+        raise _batch_error("limits")
+    if type(memory_bytes) is not int or not (
+        _BATCH_MIN_MEMORY_BYTES <= memory_bytes <= _BATCH_MAX_MEMORY_BYTES
+    ):
+        raise _batch_error("limits")
+    if type(pids_limit) is not int or not _BATCH_MIN_PIDS <= pids_limit <= _BATCH_MAX_PIDS:
+        raise _batch_error("limits")
+    if type(tmpfs_bytes) is not int or not (
+        _BATCH_MIN_TMPFS_BYTES <= tmpfs_bytes <= _BATCH_MAX_TMPFS_BYTES
+    ):
+        raise _batch_error("limits")
+    return {
+        "cpu": float(cpu),
+        "memory_bytes": memory_bytes,
+        "pids_limit": pids_limit,
+        "tmpfs_bytes": tmpfs_bytes,
+    }
+
+
+def _validate_batch_env(env: object) -> dict[str, str]:
+    if not isinstance(env, dict) or len(env) > _BATCH_MAX_ENV_ENTRIES:
+        raise _batch_error("environment")
+    validated: dict[str, str] = {}
+    total_bytes = 0
+    for key, value in env.items():
+        if (
+            not isinstance(key, str)
+            or not isinstance(value, str)
+            or not key
+            or len(key) > _BATCH_MAX_ENV_KEY_CHARS
+            or not _BATCH_ENV_KEY_RE.fullmatch(key)
+            or len(value) > _BATCH_MAX_ENV_VALUE_CHARS
+            or "\x00" in value
+        ):
+            raise _batch_error("environment")
+        if key in _BATCH_FIXED_ENV:
+            raise _batch_error("environment")
+        try:
+            total_bytes += len(key.encode("utf-8")) + len(value.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise _batch_error("environment") from None
+        if total_bytes > _BATCH_MAX_ENV_BYTES:
+            raise _batch_error("environment")
+        validated[key] = value
+    return validated
+
+
+def _validate_batch_timeout(timeout_seconds: object) -> int | None:
+    if timeout_seconds is None:
+        return None
+    if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= _BATCH_MAX_TIMEOUT_SECONDS:
+        raise _batch_error("timeout")
+    return timeout_seconds
 
 
 class DockerDriver(ContainerDriver):
@@ -66,6 +450,71 @@ class DockerDriver(ContainerDriver):
             await self.client.images.pull(image)
         except aiodocker.DockerError as e:
             raise _map_error(e) from e
+
+    async def pull_image_by_digest(self, reference: str) -> None:
+        """Pull exactly an immutable ``repo@sha256:<digest>`` reference.
+
+        The reference is validated before it reaches the runtime. Tags, URLs,
+        credentials, control characters, and malformed or overlong values are
+        rejected so a verified launch can never substitute a mutable tag.
+        """
+        if not _valid_digest_reference(reference):
+            raise ImageResolutionError("invalid_digest_reference")
+        try:
+            await self.client.images.pull(reference)
+        except aiodocker.DockerError as e:
+            raise _map_error(e) from e
+
+    async def resolve_image(self, image: str) -> dict:
+        """Resolve local metadata only; RepoDigests are unverified descriptors."""
+        if (
+            not isinstance(image, str)
+            or len(image) > 500
+            or "://" in image
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*(?:@sha256:[a-f0-9]{64})?", image)
+        ):
+            raise ImageResolutionError("invalid_image_reference")
+        try:
+            info = await self.client.images.get(image)
+        except Exception as exc:
+            status = getattr(exc, "status", None)
+            raise ImageResolutionError(
+                "artifact_missing" if status == 404 else "artifact_unavailable", status=status
+            ) from None
+        if not isinstance(info, dict):
+            raise ImageResolutionError("image_identity_invalid")
+        image_id = info.get("Id", "")
+        if isinstance(image_id, str) and re.fullmatch(r"[a-f0-9]{64}", image_id):
+            image_id = "sha256:" + image_id
+        digests = info.get("RepoDigests") or []
+        if (
+            not isinstance(image_id, str)
+            or not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id)
+            or not isinstance(digests, list)
+            or len(digests) > 32
+            or any(
+                not isinstance(value, str)
+                or len(value) > 500
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[a-f0-9]{64}", value)
+                or "://" in value
+                for value in digests
+            )
+            or any(
+                not isinstance(info.get(key), str)
+                or not re.fullmatch(r"[a-zA-Z0-9_-]{1,32}", info[key])
+                for key in ("Os", "Architecture")
+            )
+            or (image.startswith("sha256:") and image != image_id)
+        ):
+            raise ImageResolutionError("image_identity_invalid")
+        return {
+            "requested_reference": image,
+            "local_id": image_id,
+            "repository_digests": list(digests),
+            "os": info["Os"],
+            "architecture": info["Architecture"],
+            "registry_verified": False,
+        }
 
     async def is_podman(self) -> bool:
         """Whether the connected runtime is Podman."""
@@ -504,6 +953,187 @@ class DockerDriver(ContainerDriver):
         await self._inject_cpu_files(container, cpu_limit)
         return container.id
 
+    async def create_batch_container(
+        self,
+        *,
+        name: str,
+        image: str,
+        argv: list[str],
+        mounts: list[dict],
+        labels: dict[str, str],
+        limits: dict,
+        env: dict[str, str],
+        workdir: str = "/work",
+        timeout_seconds: int | None = None,
+    ) -> str:
+        """Create an unstarted hardened headless job container and return its id.
+
+        Validation is fail-closed and happens before any runtime call. The
+        caller has already proved local image identity; this method never
+        pulls or substitutes an artifact, and it never starts the container.
+        """
+        job_id = _validate_batch_name(name)
+        image = _validate_batch_image(image)
+        argv = _validate_batch_argv(argv)
+        mounts = _validate_batch_mounts(mounts)
+        labels = _validate_batch_labels(labels, job_id)
+        limits = _validate_batch_limits(limits)
+        env = _validate_batch_env(env)
+        if workdir != "/work":
+            raise _batch_error("workdir")
+        timeout_seconds = _validate_batch_timeout(timeout_seconds)
+
+        if timeout_seconds is None:
+            entrypoint = [argv[0]]
+            command = argv[1:]
+        else:
+            entrypoint = ["/usr/bin/timeout"]
+            command = [
+                "--signal=TERM",
+                "--kill-after=10",
+                str(timeout_seconds),
+                *argv,
+            ]
+
+        docker_mounts = [
+            {
+                "Type": mount["Type"],
+                "Source": mount["Source"],
+                "Target": mount["Target"],
+                "ReadOnly": mount["ReadOnly"],
+                **({"VolumeOptions": {"NoCopy": True}} if mount["Type"] == "volume" else {}),
+            }
+            for mount in mounts
+        ]
+        memory_bytes = limits["memory_bytes"]
+        tmpfs_bytes = limits["tmpfs_bytes"]
+
+        # The batch profile fixes the approved non-root identity. A customized
+        # interactive setting can never weaken it to root or another user.
+        user = _BATCH_JOB_USER
+
+        config = {
+            "Image": image,
+            "Entrypoint": entrypoint,
+            "Cmd": command,
+            "User": user,
+            "WorkingDir": workdir,
+            "Env": [
+                *(f"{key}={value}" for key, value in _BATCH_FIXED_ENV.items()),
+                *(f"{key}={value}" for key, value in env.items()),
+            ],
+            "Labels": labels,
+            "Healthcheck": {"Test": ["NONE"]},
+            "HostConfig": {
+                "Mounts": docker_mounts,
+                "ReadonlyRootfs": True,
+                "CapDrop": ["ALL"],
+                "SecurityOpt": ["no-new-privileges:true"],
+                "NetworkMode": "none",
+                "PublishAllPorts": False,
+                "Memory": memory_bytes,
+                "MemorySwap": memory_bytes,
+                "NanoCpus": int(limits["cpu"] * 1_000_000_000),
+                "PidsLimit": limits["pids_limit"],
+                "Tmpfs": {
+                    "/tmp": (f"rw,nosuid,nodev,noexec,size={tmpfs_bytes},mode=1777"),
+                    "/home": "rw,nosuid,nodev,noexec,size=16777216,mode=1777",
+                },
+                "RestartPolicy": {"Name": "no"},
+                "AutoRemove": False,
+                "LogConfig": {
+                    "Type": "json-file",
+                    "Config": {"max-size": "1m", "max-file": "1"},
+                },
+            },
+        }
+        try:
+            container = await self.client.containers.create(config, name=name)
+        except aiodocker.DockerError as e:
+            raise _map_error(e) from e
+        return container.id
+
+    async def prepare_batch_volume(
+        self,
+        *,
+        name: str,
+        image: str,
+        volume: str,
+        labels: dict[str, str],
+        timeout_seconds: int = 30,
+    ) -> None:
+        """Fix job volume ownership with a bounded root helper, then remove it.
+
+        The helper is the only trusted root process in the batch profile. It
+        runs a fixed chmod against the single job volume with no network, no
+        capabilities and no user-controlled arguments. Any uncertainty after
+        creation is reported distinctly so the runtime can require recovery
+        instead of starting the job.
+        """
+        job_id = _validate_batch_prep_name(name)
+        image = _validate_batch_image(image)
+        volume = _validate_batch_volume(volume)
+        labels = _validate_batch_prep_labels(labels, job_id)
+        timeout_seconds = _validate_batch_prep_timeout(timeout_seconds)
+
+        config = {
+            "Image": image,
+            "Entrypoint": ["/bin/chmod"],
+            "Cmd": ["0777", "/work"],
+            "User": "0:0",
+            "WorkingDir": "/",
+            "Labels": labels,
+            "Healthcheck": {"Test": ["NONE"]},
+            "HostConfig": {
+                "Mounts": [
+                    {
+                        "Type": "volume",
+                        "Source": volume,
+                        "Target": "/work",
+                        "ReadOnly": False,
+                        "VolumeOptions": {"NoCopy": True},
+                    }
+                ],
+                "ReadonlyRootfs": True,
+                "CapDrop": ["ALL"],
+                "SecurityOpt": ["no-new-privileges:true"],
+                "NetworkMode": "none",
+                "Memory": 64 * 1024**2,
+                "NanoCpus": 100_000_000,
+                "PidsLimit": 16,
+                "RestartPolicy": {"Name": "no"},
+                "AutoRemove": False,
+                "LogConfig": {
+                    "Type": "json-file",
+                    "Config": {"max-size": "1m", "max-file": "1"},
+                },
+            },
+        }
+        try:
+            helper = await self.client.containers.create(config, name=name)
+        except aiodocker.DockerError as error:
+            raise _map_error(error) from error
+
+        try:
+            try:
+                await helper.start()
+                result = await asyncio.wait_for(helper.wait(), timeout=timeout_seconds)
+                exit_code = result.get("StatusCode") if isinstance(result, dict) else None
+                if type(exit_code) is not int or exit_code != 0:
+                    raise ContainerDriverError("batch_volume_prepare_failed")
+            except ContainerDriverError:
+                raise
+            except Exception as error:
+                raise ContainerDriverError("batch_volume_prepare_failed") from error
+        finally:
+            try:
+                await helper.delete(force=True)
+            except aiodocker.DockerError as error:
+                if getattr(error, "status", None) != 404:
+                    raise ContainerDriverError("batch_volume_prepare_unknown") from error
+            except Exception as error:
+                raise ContainerDriverError("batch_volume_prepare_unknown") from error
+
     async def start_container(self, container_id: str):
         """Start a container"""
         try:
@@ -582,8 +1212,7 @@ class DockerDriver(ContainerDriver):
     async def get_container_info(self, container_id: str) -> dict:
         """Get container info"""
         try:
-            container = await self.client.containers.get(container_id)
-            return await container.show()
+            return await self.client.containers.container(container_id).show()
         except aiodocker.DockerError as e:
             raise _map_error(e) from e
 
@@ -613,13 +1242,121 @@ class DockerDriver(ContainerDriver):
         except aiodocker.DockerError as e:
             raise _map_error(e) from e
 
-    async def list_containers(self, filters: dict | None = None) -> list[dict]:
+    async def list_containers(
+        self, filters: dict | None = None, *, all: bool = False
+    ) -> list[dict]:
         """List containers as inspect-shaped dicts."""
         try:
-            containers = await self.client.containers.list(filters=filters)
+            containers = (
+                await self.client.containers.list(filters=filters, all=True)
+                if all
+                else await self.client.containers.list(filters=filters)
+            )
             return [await container.show() for container in containers]
         except aiodocker.DockerError as e:
             raise _map_error(e) from e
+
+    async def create_recovery_helper(self, *, name, image, command, mounts, labels, limits):
+        import uuid
+        from pathlib import PurePosixPath
+
+        try:
+            operation_id = str(uuid.UUID(labels["nukelab.recovery.operation"]))
+            uuid.UUID(labels["nukelab.recovery.fence"])
+        except (KeyError, ValueError, TypeError, AttributeError):
+            raise ContainerDriverError("Invalid recovery identity") from None
+        if name != "nukelab-recovery-" + operation_id or not re.fullmatch(
+            r"sha256:[a-f0-9]{64}", image
+        ):
+            raise ContainerDriverError("Invalid recovery identity")
+        if (
+            not isinstance(command, list)
+            or not command
+            or any(not isinstance(arg, str) or "\x00" in arg for arg in command)
+        ):
+            raise ContainerDriverError("Invalid recovery command")
+        allowed = {"/source": True, "/archive": True, "/target": False, "/artifact": False}
+        targets = set()
+        for mount in mounts:
+            if (
+                set(mount) != {"Type", "Source", "Target", "ReadOnly"}
+                or mount["Target"] not in allowed
+                or mount["ReadOnly"] is not allowed[mount["Target"]]
+                or mount["Target"] in targets
+            ):
+                raise ContainerDriverError("Invalid recovery mount")
+            targets.add(mount["Target"])
+            source = mount["Source"]
+            if mount["Type"] == "volume":
+                if not isinstance(source, str) or not re.fullmatch(
+                    r"[A-Za-z0-9][A-Za-z0-9_.-]*", source
+                ):
+                    raise ContainerDriverError("Invalid recovery mount")
+            elif mount["Type"] == "bind":
+                if (
+                    mount["Target"] not in ("/archive", "/artifact")
+                    or not isinstance(source, str)
+                    or not source.startswith("/")
+                    or ".." in PurePosixPath(source).parts
+                    or "\x00" in source
+                ):
+                    raise ContainerDriverError("Invalid recovery mount")
+            else:
+                raise ContainerDriverError("Invalid recovery mount")
+        if "/artifact" not in targets or ("/source" in targets) == ("/target" in targets):
+            raise ContainerDriverError("Invalid recovery mounts")
+        memory = limits.get("memory_bytes", 1024**3)
+        if type(memory) is not int or not 64 * 1024**2 <= memory <= 4 * 1024**3:
+            raise ContainerDriverError("Invalid recovery limits")
+        mounts = [
+            {
+                **mount,
+                **(
+                    {"VolumeOptions": {"NoCopy": mount["Target"] == "/source"}}
+                    if mount["Type"] == "volume"
+                    else {}
+                ),
+            }
+            for mount in mounts
+        ]
+        config = {
+            "Image": image,
+            "Cmd": command,
+            "User": "65532:65532",
+            "Labels": labels,
+            "Env": ["PYTHONDONTWRITEBYTECODE=1", "PYTHONUNBUFFERED=1"],
+            "Healthcheck": {"Test": ["NONE"]},
+            "HostConfig": {
+                "Mounts": mounts,
+                "ReadonlyRootfs": True,
+                "CapDrop": ["ALL"],
+                "SecurityOpt": ["no-new-privileges:true"],
+                "NetworkMode": "none",
+                "Memory": memory,
+                "NanoCpus": 1000000000,
+                "PidsLimit": 64,
+                "Tmpfs": {"/tmp": "rw,nosuid,nodev,noexec,size=67108864,mode=1777"},
+                "RestartPolicy": {"Name": "no"},
+            },
+        }
+        try:
+            helper = await self.client.containers.create(config=config, name=name)
+            return helper.id
+        except aiodocker.DockerError as error:
+            raise _map_error(error) from error
+
+    async def wait_recovery_helper(self, container_id, timeout):
+        import asyncio
+
+        try:
+            helper = await self.client.containers.get(container_id)
+            result = await asyncio.wait_for(helper.wait(), timeout=timeout)
+            code = result.get("StatusCode")
+            if type(code) is not int:
+                raise ContainerDriverError("Unknown recovery helper result")
+            return code
+        except aiodocker.DockerError as error:
+            raise _map_error(error) from error
 
     async def get_container_stats(self, container_id: str) -> dict:
         """Return one raw Docker-stats-shaped dict for a container."""
@@ -756,16 +1493,23 @@ class DockerDriver(ContainerDriver):
         try:
             volume = await self.client.volumes.get(name)
             return await volume.show()
-        except Exception:
-            return None
+        except aiodocker.DockerError as error:
+            if error.status == 404:
+                return None
+            raise _map_error(error) from error
+        except Exception as error:
+            raise ContainerDriverError("Volume inspection failed") from error
 
     async def delete_volume(self, name: str):
-        """Delete a volume (best-effort; errors are swallowed)."""
+        """Delete a volume; only verified absence is an idempotent success."""
         try:
             volume = await self.client.volumes.get(name)
             await volume.delete()
-        except Exception:
-            pass
+        except aiodocker.DockerError as error:
+            if error.status != 404:
+                raise _map_error(error) from error
+        except Exception as error:
+            raise ContainerDriverError("Volume deletion failed") from error
 
     async def _read_toolchain_manifest(
         self, image: str, volume_name: str
@@ -781,6 +1525,7 @@ class DockerDriver(ContainerDriver):
         try:
             manifest_config = {
                 "Image": image,
+                "Entrypoint": [],
                 "Cmd": [
                     "sh",
                     "-c",
@@ -801,6 +1546,7 @@ class DockerDriver(ContainerDriver):
                     "CapDrop": ["ALL"],
                     "SecurityOpt": ["no-new-privileges:true"],
                     "ReadonlyRootfs": True,
+                    "NetworkMode": "none",
                 },
             }
             manifest_name = f"nukelab-toolchain-manifest-{uuid.uuid4().hex[:8]}"
@@ -976,6 +1722,182 @@ class DockerDriver(ContainerDriver):
                     await populate_container.delete(force=True)
                 except Exception:
                     pass
+
+    @staticmethod
+    def _immutable_cache_manifest(cached, identity: dict, mount_paths: list[str]) -> dict:
+        if not isinstance(cached, tuple) or len(cached) != 2:
+            raise ImmutableToolchainCacheError("toolchain_cache_incomplete")
+        manifest, stamp = cached
+        if (
+            not isinstance(stamp, dict)
+            or stamp.get("cache_version") != 1
+            or stamp.get("image_id") != identity["local_id"]
+            or stamp.get("os") != identity["os"]
+            or stamp.get("architecture") != identity["architecture"]
+            or stamp.get("mount_paths") != mount_paths
+            or not isinstance(manifest, dict)
+            or manifest.get("mounts") != mount_paths
+            or any(
+                not isinstance(manifest.get(key, {}), dict)
+                or any(
+                    not isinstance(name, str) or not isinstance(value, str)
+                    for name, value in manifest.get(key, {}).items()
+                )
+                for key in ("env", "env_prepend")
+            )
+        ):
+            raise ImmutableToolchainCacheError("toolchain_cache_mismatch")
+        return manifest
+
+    async def _populate_immutable_toolchain_volume(
+        self, image: str, cache_name: str, mount_paths: list[str], identity: dict
+    ):
+        """Only a newly created volume may reach this helper; never wipe its tree."""
+        stamp = json.dumps(
+            {
+                "cache_version": 1,
+                "image_id": identity["local_id"],
+                "os": identity["os"],
+                "architecture": identity["architecture"],
+                "mount_paths": mount_paths,
+            },
+            sort_keys=True,
+        )
+        source = shlex.quote(mount_paths[0] + "/.")
+        stamp_path = f"{self.TOOLCHAIN_TARGET}/{self.TOOLCHAIN_STAMP_FILE}"
+        script = (
+            f"set -eu; cp -a -- {source} {self.TOOLCHAIN_TARGET}/; "
+            f"test -f {self.TOOLCHAIN_TARGET}/{self.TOOLCHAIN_MANIFEST_FILE}; "
+            f"printf '%s' {shlex.quote(stamp)} > {stamp_path}.partial; "
+            f"mv -- {stamp_path}.partial {stamp_path}"
+        )
+        config = {
+            "Image": image,
+            "Entrypoint": [],
+            "Cmd": ["sh", "-c", script],
+            "Labels": {"nukelab.managed": "true", "nukelab.toolchain.populate": cache_name},
+            "HostConfig": {
+                "Mounts": [
+                    {"Type": "volume", "Source": cache_name, "Target": self.TOOLCHAIN_TARGET}
+                ],
+                "AutoRemove": False,
+                "NetworkMode": "none",
+                "CapDrop": ["ALL"],
+                "CapAdd": ["CHOWN", "FOWNER", "DAC_OVERRIDE", "SETUID", "SETGID"],
+                "SecurityOpt": ["no-new-privileges:true"],
+                "ReadonlyRootfs": True,
+                "Tmpfs": {"/tmp": "rw,nosuid,nodev,size=64m"},
+            },
+        }
+        helper = None
+        stopped = False
+        try:
+            helper = await self.client.containers.create(
+                config, name="nukelab-toolchain-populate-" + uuid.uuid4().hex
+            )
+            await helper.start()
+            result = await helper.wait()
+            stopped = True
+            exit_code = result.get("StatusCode") if isinstance(result, dict) else result
+            if exit_code not in (0, "0"):
+                raise ImmutableToolchainCacheError("toolchain_population_failed")
+        except ImmutableToolchainCacheError:
+            raise
+        except Exception:
+            raise ImmutableToolchainCacheError("toolchain_population_failed") from None
+        finally:
+            if helper is not None:
+                try:
+                    await helper.delete(force=True)
+                except BaseException:
+                    if not stopped:
+                        # Database fencing cannot terminate a runtime writer.
+                        raise ImmutableToolchainCacheError(
+                            "toolchain_population_unknown", outcome_unknown=True
+                        ) from None
+
+    async def prepare_immutable_toolchain_volume(
+        self, image: str, cache_name: str, mount_paths: list[str]
+    ) -> dict:
+        """Use only exact artifacts and never repair or rewrite an existing cache."""
+        if not isinstance(image, str) or not (
+            re.fullmatch(r"sha256:[a-f0-9]{64}", image)
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[a-f0-9]{64}", image)
+        ):
+            raise ImageResolutionError("immutable_image_required")
+        identity = await self.resolve_image(image)
+        if cache_name != self.immutable_toolchain_cache_name(identity, mount_paths):
+            raise ImmutableToolchainCacheError("toolchain_cache_name_mismatch")
+        # A competing or crashed owner retains this atomic name indefinitely.
+        # Only confirmed owner/helper reconciliation may remove an old lock.
+        try:
+            lock = await self.client.containers.create(
+                {
+                    "Image": identity["local_id"],
+                    "Entrypoint": [],
+                    "Cmd": ["true"],
+                    "Labels": {
+                        "nukelab.managed": "true",
+                        "nukelab.toolchain.lock": cache_name,
+                        "nukelab.toolchain.immutable": "true",
+                    },
+                    "HostConfig": {
+                        "AutoRemove": False,
+                        "NetworkMode": "none",
+                        "CapDrop": ["ALL"],
+                        "ReadonlyRootfs": True,
+                        "SecurityOpt": ["no-new-privileges:true"],
+                    },
+                },
+                name=self._toolchain_lock_name(cache_name),
+            )
+        except Exception as exc:
+            raise ImmutableToolchainCacheError(
+                "toolchain_cache_busy"
+                if getattr(exc, "status", None) == 409
+                else "toolchain_cache_unavailable"
+            ) from None
+        release_lock = True
+        try:
+            try:
+                # Unlike get_volume(), inspection failure must not mean absent.
+                await self.client.volumes.get(cache_name)
+                exists = True
+            except Exception as exc:
+                if getattr(exc, "status", None) != 404:
+                    raise ImmutableToolchainCacheError("toolchain_cache_unavailable") from None
+                exists = False
+            if exists:
+                cached = await self._read_toolchain_manifest(identity["local_id"], cache_name)
+                return self._immutable_cache_manifest(cached, identity, mount_paths)
+            try:
+                await self.client.volumes.create(
+                    {
+                        "Name": cache_name,
+                        "Labels": {
+                            "nukelab.managed": "true",
+                            "nukelab.toolchain.immutable": "true",
+                            "nukelab.toolchain.image": identity["local_id"],
+                        },
+                    }
+                )
+            except Exception:
+                raise ImmutableToolchainCacheError("toolchain_cache_unavailable") from None
+            await self._populate_immutable_toolchain_volume(
+                identity["local_id"], cache_name, mount_paths, identity
+            )
+            cached = await self._read_toolchain_manifest(identity["local_id"], cache_name)
+            return self._immutable_cache_manifest(cached, identity, mount_paths)
+        except BaseException as exc:
+            release_lock = not getattr(exc, "outcome_unknown", False)
+            raise
+        finally:
+            if release_lock:
+                try:
+                    await lock.delete(force=True)
+                except Exception:
+                    # Leave a blocked cache for reconciliation; never delete another lock.
+                    logger.warning("Immutable toolchain lock cleanup requires reconciliation")
 
     async def prepare_toolchain_volume(
         self, image: str, volume_name: str, mount_paths: list[str]

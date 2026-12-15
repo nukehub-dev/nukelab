@@ -25,11 +25,12 @@ All files under `docs/`. The `docs/AGENTS.md` owns the docs structure; each subf
 | `development/` | Contributors | Local development setup, contributing workflow |
 | `plan/` | Product owners, leads, contributors | Roadmap, implementation status, decision log |
 | `reference/` | Everyone | Environment variable and CLI command quick reference |
-| `assets/` | Everyone | Shared documentation assets: diagrams, logos, and generated images |
+| `assets/` | Everyone | Theme-aware README architecture SVGs, local brand icons, and the SVG generator source |
 
 ## Work guidance
 
 - Keep `architecture/` in sync with code changes. A PR that modifies a documented flow, component boundary, auth mechanism, or data model must update the corresponding architecture document or explain why it is not necessary.
+- The root `README.md` architecture overview uses `docs/assets/architecture-light.svg` and `architecture-dark.svg` through a `<picture>` wrapper. Generate both from `docs/assets/build-architecture-svg.py`; do not hand-edit the generated SVGs. Keep them free of remote CDNs, remote icons, and external requests; the brand icons are embedded as data URIs.
 - Keep `PENETRATION-TEST-PLAN.md` in sync with implemented security controls and current scope.
 - Record confirmed findings in `PENETRATION-TEST-FINDINGS.md` with CVSS ratings and retest criteria.
 - Track remediation ownership in `PENETRATION-TEST-REMEDIATION.md`.
@@ -40,15 +41,17 @@ All files under `docs/`. The `docs/AGENTS.md` owns the docs structure; each subf
 ## Verification
 
 - Manual review for accuracy and stale content.
-- CI runs markdown lint and link checks on pull requests.
-- Run `./nukelabctl lint shell` if any shell examples in docs are changed.
+- When changing the README architecture block, run `python3 docs/assets/build-architecture-svg.py`, preview both SVGs in light and dark, and check mobile width.
+- Run `python3 docs/assets/build-architecture-svg.py --check` before committing generated assets.
+- Run `./nukelabctl lint markdown` after documentation edits; it runs the same
+  Markdown lint and link checks as CI.
+- Run `./nukelabctl lint shell` if any shell scripts (not fenced examples) are
+  changed.
 
 ## Child NAD Index
 
-- `architecture/AGENTS.md` — future subfolder contract if architecture grows beyond these files
-- `operations/AGENTS.md` — future subfolder contract if operations docs grow
-- `security/AGENTS.md` — future subfolder contract if security docs grow
-- `development/AGENTS.md` — future subfolder contract if development docs grow
 - `plan/AGENTS.md` — roadmap, implementation phases, and decision log
 
-Currently these subfolders do not have dedicated `AGENTS.md` files except `plan/`; this document owns the remainder.
+`architecture/`, `operations/`, `security/`, and `development/` do not yet have
+dedicated child contracts; this document owns them until those boundaries
+warrant separate files.

@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 import os
-from typing import Any
+import uuid
+from typing import Any, Literal
 from urllib.parse import urlparse, urlunparse
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 from app.version import __version__
@@ -161,6 +162,32 @@ class Settings(BaseSettings):
     docker_pull_policy: str = "if-not-present"
     volume_storage_path: str = ""
 
+    # Registry verification (digest trust). The code default is "off" so an
+    # existing deployment without the key keeps pre-registry launch behavior;
+    # .env.example selects "prefer" for new installations. "require" fails
+    # closed when an approved reference cannot be verified.
+    registry_verification_policy: Literal["off", "prefer", "require"] = "off"
+    registry_pull_policy: Literal["on_demand", "preload_only"] = "on_demand"
+    # Optional comma-separated registry host allowlist. Empty permits public
+    # HTTPS registries that pass the SSRF checks; private/loopback hosts need
+    # an explicit entry, including a separate token-service host when present.
+    registry_allowed_hosts: str = ""
+    # Optional Docker config.json-compatible credentials file for verification.
+    # Empty means anonymous resolution. Runtime image pulls use the container
+    # runtime's own credentials, not this file.
+    registry_credentials_file: str = ""
+
+    volume_backup_storage_path: str = ""
+    volume_backup_host_path: str = ""
+    volume_backup_helper_image: str = "nukelab-volume-helper:latest"
+    volume_backup_retention_days: int = Field(default=30, gt=0)
+    volume_backup_max_per_volume: int = Field(default=20, gt=0)
+    volume_backup_max_owner_bytes: int = Field(default=100 * 1024**3, gt=0)
+    volume_backup_max_total_bytes: int = Field(default=1024**4, gt=0)
+    volume_backup_max_logical_bytes: int = Field(default=64 * 1024**3, gt=0)
+    volume_backup_max_members: int = Field(default=100000, gt=0)
+    volume_backup_timeout_seconds: int = Field(default=1800, gt=0)
+
     # Container runtime driver ("docker" covers Docker and Podman via the
     # Docker-compatible API; "kubernetes" is reserved for a future k3s driver).
     container_runtime: str = "docker"
@@ -174,6 +201,90 @@ class Settings(BaseSettings):
     # plan's gpu_limit exclusively reserves one device per server. When empty,
     # gpu_cdi_device is used as-is for every GPU server (shared legacy mode).
     gpu_devices: str = ""
+
+    # Allocatable budgets, independent of instantaneous host telemetry.
+    resource_pool_cpu: float = Field(default=34.0, gt=0, allow_inf_nan=False)
+    resource_pool_memory_mib: int = Field(default=68 * 1024, gt=0)
+    resource_pool_disk_mib: int = Field(default=2000 * 1024, gt=0)
+    server_launch_timeout_seconds: int = Field(default=1800, gt=0)
+    queue_dispatch_batch_size: int = Field(default=20, ge=1, le=100)
+    queue_tick_seconds: int = Field(default=30, gt=0)
+    queue_timeout_seconds: int = Field(default=3600, gt=0)
+    queue_max_pending_per_owner: int = Field(default=5, gt=0)
+    queue_max_pending_total: int = Field(default=500, gt=0)
+
+    # Single-run batch jobs. Submission is disabled by default until an operator
+    # enables a pilot cohort; zero-cost plans always work.
+    batch_jobs_submission_enabled: bool = False
+    # Gate for nonzero-cost plans. Paid submissions create one spendable-credit
+    # hold for the maximum runtime and settle actual usage with a refund.
+    batch_jobs_allow_paid_plans: bool = False
+    # Optional operator-approved pilot cohort. Empty means the permission grant
+    # (jobs:write_own) defines eligibility. Nonempty lists are validated at startup.
+    batch_jobs_allowed_user_ids: str = ""
+    batch_jobs_max_active_per_owner: int = Field(default=1, gt=0)
+    batch_jobs_max_queued_per_owner: int = Field(default=3, gt=0)
+    batch_jobs_default_runtime_seconds: int = Field(default=1800, gt=0)
+    batch_jobs_max_runtime_seconds: int = Field(default=7200, gt=0)
+    batch_jobs_queue_ttl_seconds: int = Field(default=86400, gt=0)
+    batch_jobs_max_argv_items: int = Field(default=64, gt=0)
+    batch_jobs_max_input_bytes: int = Field(default=16384, gt=0)
+    batch_jobs_log_tail_bytes: int = Field(default=262144, gt=0)
+    batch_jobs_log_retention_seconds: int = Field(default=604800, gt=0)
+    batch_jobs_log_purge_interval_seconds: int = Field(default=3600, gt=0)
+    batch_jobs_log_purge_batch_size: int = Field(default=100, ge=1, le=1000)
+    # Publish-time storage enforcement gate. The default keeps the existing
+    # dev/test pilot behavior: resource limits are advertised as configured,
+    # while capabilities truthfully report whether the kernel enforces them.
+    # Set true only when the volume storage path is on XFS mounted with
+    # prjquota/pquota and xfs_quota is usable; submission, capabilities and
+    # admission then fail closed with `storage_limits_unenforced` otherwise.
+    batch_jobs_require_storage_enforcement: bool = False
+
+    # Batch admission/runtime controls. The fleet cap counts active reservations
+    # across owners; zero means unlimited. Interval and batch bounds keep
+    # dispatch/monitor/recovery scans bounded and heartbeats observable.
+    batch_jobs_max_active_fleet: int = Field(default=5, ge=0)
+    batch_jobs_heartbeat_stale_seconds: int = Field(default=90, gt=0)
+    batch_jobs_stop_timeout_seconds: int = Field(default=30, gt=0)
+    batch_jobs_monitor_batch_size: int = Field(default=20, ge=1, le=200)
+    batch_jobs_dispatch_batch_size: int = Field(default=10, ge=1, le=100)
+    batch_jobs_dispatch_interval_seconds: int = Field(default=5, gt=0)
+    batch_jobs_monitor_interval_seconds: int = Field(default=10, gt=0)
+    batch_jobs_recovery_interval_seconds: int = Field(default=30, gt=0)
+    batch_jobs_recovery_batch_size: int = Field(default=50, ge=1, le=500)
+    batch_jobs_pids_limit: int = Field(default=256, ge=1, le=8192)
+    batch_jobs_tmpfs_bytes: int = Field(default=67108864, ge=1, le=1024**3)
+
+    # Worker/executor liveness. A heartbeat older than the stale threshold is
+    # only an observation; it never proves termination or authorizes takeover.
+    worker_heartbeat_interval_seconds: int = Field(default=5, gt=0)
+    worker_heartbeat_stale_seconds: int = Field(default=20, gt=0)
+
+    # Operation heartbeat refreshes only while the fenced operation row stays
+    # active. A stale operation heartbeat is an inspection trigger and never
+    # proves termination or authorizes a reservation release.
+    operation_heartbeat_interval_seconds: int = Field(default=10, gt=0)
+    operation_heartbeat_stale_seconds: int = Field(default=90, gt=0)
+
+    # Crash-recovery scan cadence and bounds. The scanner inspects; it does not
+    # release reservations from age or heartbeat absence alone.
+    recovery_scan_interval_seconds: int = Field(default=30, gt=0)
+    recovery_initial_delay_seconds: int = Field(default=60, gt=0)
+    recovery_prepared_grace_seconds: int = Field(default=60, gt=0)
+    recovery_scan_batch_size: int = Field(default=200, gt=0)
+    recovery_stall_warning_seconds: int = Field(default=300, gt=0)
+    recovery_legacy_drain_confirmed: bool = False
+
+    @property
+    def batch_jobs_allowed_user_id_set(self) -> set[uuid.UUID]:
+        return self._parse_batch_job_cohort(self.batch_jobs_allowed_user_ids)
+
+    @staticmethod
+    def _parse_batch_job_cohort(value: str) -> set[uuid.UUID]:
+        if not value.strip():
+            return set()
+        return {uuid.UUID(entry.strip()) for entry in value.split(",")}
 
     @property
     def gpu_device_list(self) -> list[str]:
@@ -195,6 +306,7 @@ class Settings(BaseSettings):
     container_no_new_privileges: bool = True
     container_readonly_tmpfs_paths: list[str] = [
         "/tmp",  # nosec: B108  # intentional container tmpfs mount, not host temp
+        "/home",  # writable home for explicit non-home volume layouts
         "/var/tmp",  # nosec: B108
         "/var/run",  # nosec: B108
         "/var/log/nginx",  # nosec: B108
@@ -333,9 +445,18 @@ class Settings(BaseSettings):
         """Reject unsupported schema-guard modes."""
         allowed = {"off", "auto", "enforce"}
         if value not in allowed:
+            raise ValueError(f"DB_SCHEMA_GUARD must be one of {sorted(allowed)}, got {value!r}")
+        return value
+
+    @field_validator("batch_jobs_allowed_user_ids")
+    @classmethod
+    def _validate_batch_job_cohort(cls, value: str) -> str:
+        try:
+            cls._parse_batch_job_cohort(value)
+        except ValueError:
             raise ValueError(
-                f"DB_SCHEMA_GUARD must be one of {sorted(allowed)}, got {value!r}"
-            )
+                "BATCH_JOBS_ALLOWED_USER_IDS must contain comma-separated UUIDs"
+            ) from None
         return value
 
     @model_validator(mode="after")
@@ -371,6 +492,26 @@ class Settings(BaseSettings):
         """Default key rotation grace period to 2× access-token lifetime."""
         if self.user_auth_key_rotation_grace_seconds is None:
             self.user_auth_key_rotation_grace_seconds = self.jwt_expire_minutes * 2 * 60
+        return self
+
+    @model_validator(mode="after")
+    def validate_worker_heartbeat_thresholds(self) -> "Settings":
+        """Require a stale threshold strictly greater than the heartbeat interval."""
+        if self.worker_heartbeat_stale_seconds <= self.worker_heartbeat_interval_seconds:
+            raise ValueError(
+                "WORKER_HEARTBEAT_STALE_SECONDS must be greater than "
+                "WORKER_HEARTBEAT_INTERVAL_SECONDS."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_operation_heartbeat_thresholds(self) -> "Settings":
+        """Require a stale threshold strictly greater than the heartbeat interval."""
+        if self.operation_heartbeat_stale_seconds <= self.operation_heartbeat_interval_seconds:
+            raise ValueError(
+                "OPERATION_HEARTBEAT_STALE_SECONDS must be greater than "
+                "OPERATION_HEARTBEAT_INTERVAL_SECONDS."
+            )
         return self
 
     @model_validator(mode="after")

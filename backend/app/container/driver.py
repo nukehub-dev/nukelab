@@ -20,6 +20,9 @@ Contract for implementations:
   driver must synthesize the same shape (e.g. from cAdvisor metrics).
 """
 
+import hashlib
+import json
+import re
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -35,6 +38,23 @@ class ContainerDriverError(Exception):
         super().__init__(message)
         self.message = message
         self.status = status
+
+
+class ImageResolutionError(ContainerDriverError):
+    """An approved local artifact could not be resolved without substitution."""
+
+    def __init__(self, code: str, status: int | None = None):
+        super().__init__(code, status=status)
+        self.code = code
+
+
+class ImmutableToolchainCacheError(ContainerDriverError):
+    """A cache cannot be reused safely; uncertain helpers retain their lock."""
+
+    def __init__(self, code: str, *, outcome_unknown: bool = False):
+        super().__init__(code)
+        self.code = code
+        self.outcome_unknown = outcome_unknown
 
 
 class ContainerDriver(ABC):
@@ -55,6 +75,71 @@ class ContainerDriver(ABC):
     @abstractmethod
     async def pull_image(self, image: str):
         """Pull a container image."""
+
+    async def pull_image_by_digest(self, reference: str) -> None:
+        """Pull exactly one ``repo@sha256:<digest>`` reference.
+
+        Drivers that cannot guarantee digest-only pulls must fail closed rather
+        than silently accepting a tag or another artifact.
+        """
+        raise ContainerDriverError("Image pulls by digest are unsupported")
+
+    @abstractmethod
+    async def resolve_image(self, image: str) -> dict:
+        """Inspect an existing local artifact, returning a plain immutable identity.
+
+        Return requested_reference, canonical local_id (sha256:<hex>),
+        repository_digests, os, architecture and registry_verified=False.
+        Local metadata never establishes registry retrievability. Never pull,
+        change tags or substitute another artifact when the selection is missing.
+        """
+
+    @staticmethod
+    def immutable_toolchain_cache_name(identity: dict, mount_paths: list[str]) -> str:
+        """Key one immutable cache by local artifact, platform and approved layout."""
+        if (
+            not isinstance(identity, dict)
+            or not isinstance(identity.get("local_id"), str)
+            or not re.fullmatch(r"sha256:[a-f0-9]{64}", identity["local_id"])
+            or any(
+                not isinstance(identity.get(key), str)
+                or not re.fullmatch(r"[a-zA-Z0-9_-]{1,32}", identity[key])
+                for key in ("os", "architecture")
+            )
+            or not isinstance(mount_paths, list)
+            or len(mount_paths) != 1
+            or not isinstance(mount_paths[0], str)
+            or not re.fullmatch(r"/[A-Za-z0-9][A-Za-z0-9._/-]*", mount_paths[0])
+            or any(part in ("", ".", "..") for part in mount_paths[0].split("/")[1:])
+            or mount_paths[0] == "/toolchain-target"
+            or mount_paths[0].startswith("/toolchain-target/")
+        ):
+            raise ImmutableToolchainCacheError("invalid_toolchain_layout")
+        key = json.dumps(
+            {
+                "version": 1,
+                "local_id": identity["local_id"],
+                "os": identity["os"],
+                "architecture": identity["architecture"],
+                "mount_paths": mount_paths,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return "nukelab-toolchain-v2-" + hashlib.sha256(key.encode()).hexdigest()
+
+    @abstractmethod
+    async def prepare_immutable_toolchain_volume(
+        self, image: str, cache_name: str, mount_paths: list[str]
+    ) -> dict:
+        """Populate a new identity-keyed cache, or verify and reuse an existing one.
+
+        image must be a pinned local ID or repository digest. Obtain cache_name
+        from immutable_toolchain_cache_name with resolve_image's identity.
+        Existing caches are never wiped/repopulated, including incomplete ones.
+        Unknown lock/helper outcomes require reconciliation, never TTL takeover.
+        Returns the validated toolchain manifest; required failure is fatal.
+        """
 
     @abstractmethod
     async def create_container(
@@ -80,6 +165,45 @@ class ContainerDriver(ABC):
     @abstractmethod
     async def start_container(self, container_id: str):
         """Start a container."""
+
+    async def create_batch_container(
+        self,
+        *,
+        name: str,
+        image: str,
+        argv: list[str],
+        mounts: list[dict],
+        labels: dict[str, str],
+        limits: dict,
+        env: dict[str, str],
+        workdir: str = "/work",
+        timeout_seconds: int | None = None,
+    ) -> str:
+        """Create an unstarted hardened headless job container and return its id.
+
+        The batch profile is deliberately separate from interactive servers:
+        it runs a literal argument vector with no network, ports, health probe
+        or restart policy, and it requires a read-only rootfs with mandatory
+        resource bounds. Drivers that cannot provide every control must fail
+        closed instead of degrading the profile.
+        """
+        raise ContainerDriverError("Batch job containers are unsupported")
+
+    async def prepare_batch_volume(
+        self,
+        *,
+        name: str,
+        image: str,
+        volume: str,
+        labels: dict[str, str],
+        timeout_seconds: int = 30,
+    ) -> None:
+        """Prepare a batch volume for use by the fixed non-root job identity.
+
+        Drivers that cannot provide a bounded, trusted ownership fixup must
+        fail closed rather than starting a job whose volume is unusable.
+        """
+        raise ContainerDriverError("Batch job volume preparation is unsupported")
 
     @abstractmethod
     async def stop_container(self, container_id: str, timeout: int = 30):
@@ -124,8 +248,26 @@ class ContainerDriver(ABC):
         """
 
     @abstractmethod
-    async def list_containers(self, filters: dict | None = None) -> list[dict]:
+    async def list_containers(
+        self, filters: dict | None = None, *, all: bool = False
+    ) -> list[dict]:
         """List containers as inspect-shaped dicts (Config.Labels, Id, State)."""
+
+    async def create_recovery_helper(
+        self,
+        *,
+        name: str,
+        image: str,
+        command: list[str],
+        mounts: list[dict],
+        labels: dict,
+        limits: dict,
+    ) -> str:
+        """Create an unstarted, hardened helper; unsupported drivers fail closed."""
+        raise ContainerDriverError("Volume recovery helpers are unsupported")
+
+    async def wait_recovery_helper(self, container_id: str, timeout: float) -> int:
+        raise ContainerDriverError("Volume recovery helpers are unsupported")
 
     @abstractmethod
     async def get_container_stats(self, container_id: str) -> dict:
@@ -181,11 +323,11 @@ class ContainerDriver(ABC):
 
     @abstractmethod
     async def get_volume(self, name: str) -> dict | None:
-        """Return volume info, or None when it does not exist."""
+        """Return volume info; only verified absence returns None. Raise on unknown state."""
 
     @abstractmethod
     async def delete_volume(self, name: str):
-        """Delete a volume (best-effort; errors are swallowed)."""
+        """Delete a volume; verified absence is idempotent, runtime failures raise."""
 
     @abstractmethod
     async def prepare_toolchain_volume(

@@ -17,8 +17,12 @@ from sqlalchemy.orm import selectinload
 from app.core.permissions import Permission
 from app.core.roles import get_role_permissions
 from app.models.plan_access import UserPlanAccess, WorkspacePlanAccess
+from app.models.server import Server
+from app.models.server_launch_operation import ServerLaunchOperation
 from app.models.server_plan import ServerPlan
 from app.models.shared_workspace import WorkspaceMember
+from app.services.admission_service import acquire_admission_lock
+from app.services.server_operation_service import ACTIVE_STATES
 
 
 class PlanService:
@@ -33,6 +37,18 @@ class PlanService:
             select(ServerPlan).where(ServerPlan.id == uuid.UUID(plan_id))
         )
         return result.scalar_one_or_none()
+
+    async def get_server_enabled_plan(self, plan_id: uuid.UUID) -> ServerPlan | None:
+        """Read the current catalog eligibility for server assignment."""
+        return await self.db.scalar(
+            select(ServerPlan)
+            .where(
+                ServerPlan.id == plan_id,
+                ServerPlan.is_active.is_(True),
+                ServerPlan.allow_servers.is_(True),
+            )
+            .execution_options(populate_existing=True)
+        )
 
     async def get_by_slug(self, slug: str) -> ServerPlan | None:
         """Get plan by slug"""
@@ -156,6 +172,8 @@ class PlanService:
         cooldown_seconds: int = 0,
         is_public: bool = False,
         visible_to_roles: list[str] | None = None,
+        allow_servers: bool = True,
+        allow_batch_jobs: bool = False,
         priority: int = 0,
     ) -> ServerPlan:
         """Create new server plan"""
@@ -182,6 +200,8 @@ class PlanService:
             cooldown_seconds=cooldown_seconds,
             is_public=is_public,
             visible_to_roles=visible_to_roles or [],
+            allow_servers=allow_servers,
+            allow_batch_jobs=allow_batch_jobs,
             priority=priority,
         )
 
@@ -191,12 +211,164 @@ class PlanService:
 
         return plan
 
-    async def update_plan(self, plan_id: str, **updates) -> ServerPlan:
-        """Update server plan"""
+    # ─── Plan Availability Guard ───
 
-        plan = await self.get_by_id(plan_id)
+    @staticmethod
+    def _is_user_usable(plan: ServerPlan) -> bool:
+        """Return True when a plan is active, server-enabled, and exposed to users."""
+        if not plan.is_active or not plan.allow_servers:
+            return False
+        return bool(plan.is_public or "user" in (plan.visible_to_roles or []))
+
+    @staticmethod
+    def _as_uuid(plan_id: str | uuid.UUID) -> uuid.UUID:
+        return plan_id if isinstance(plan_id, uuid.UUID) else uuid.UUID(str(plan_id))
+
+    async def _has_other_active_plan(self, plan_id: str | uuid.UUID) -> bool:
+        """Return True when an active plan other than this one exists."""
+        result = await self.db.execute(
+            select(ServerPlan.id)
+            .where(
+                ServerPlan.is_active.is_(True),
+                ServerPlan.id != self._as_uuid(plan_id),
+            )
+            .limit(1)
+        )
+        return result.first() is not None
+
+    async def _has_other_user_usable_plan(self, plan_id: str | uuid.UUID) -> bool:
+        """Return True when another active plan is public or visible to users."""
+        result = await self.db.execute(
+            select(ServerPlan)
+            .where(
+                ServerPlan.is_active.is_(True),
+                ServerPlan.id != self._as_uuid(plan_id),
+            )
+            .execution_options(populate_existing=True)
+        )
+        return any(self._is_user_usable(plan) for plan in result.scalars().all())
+
+    async def _locked_plan(self, plan_id: str | uuid.UUID) -> ServerPlan | None:
+        """Read one plan fresh under the shared admission lock.
+
+        Availability changes and server reservations share the admission lock.
+        The fresh plan and server reads under it decide whether a disable or a
+        reservation wins; never rely on a plan read from before the lock.
+        """
+        if not self.db.in_transaction():
+            await self.db.begin()
+        await acquire_admission_lock(self.db)
+        plan_uuid = self._as_uuid(plan_id)
+        return await self.db.scalar(
+            select(ServerPlan)
+            .where(ServerPlan.id == plan_uuid)
+            .execution_options(populate_existing=True)
+        )
+
+    async def _ensure_plan_remains_usable(
+        self,
+        plan: ServerPlan,
+        *,
+        proposed_active: bool,
+        proposed_public: bool,
+        proposed_roles: list[str] | None,
+        proposed_allow_servers: bool = True,
+    ) -> None:
+        """Reject changes that would leave the platform without a usable plan.
+
+        The platform must keep at least one active plan and at least one active
+        plan that normal users can actually select. Plans that are already
+        inactive/private are never blocked from staying that way.
+        """
+        proposed_active = bool(proposed_active)
+        currently_active = bool(plan.is_active)
+
+        if (
+            currently_active
+            and not proposed_active
+            and not await self._has_other_active_plan(plan.id)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Cannot deactivate or delete the last active plan. Activate another plan first."
+                ),
+            )
+
+        proposed_user_usable = (
+            proposed_active
+            and proposed_allow_servers
+            and bool(proposed_public or "user" in (proposed_roles or []))
+        )
+        if (
+            self._is_user_usable(plan)
+            and not proposed_user_usable
+            and not await self._has_other_user_usable_plan(plan.id)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Cannot remove the last plan available to users. "
+                    "Make another active plan public or visible to the 'user' role first."
+                ),
+            )
+
+    async def _ensure_server_plan_unused(self, plan_id: uuid.UUID) -> None:
+        """Block availability changes that would invalidate a server or runtime intent."""
+        used_by_server = await self.db.scalar(
+            select(Server.id).where(Server.plan_id == plan_id).limit(1)
+        )
+        if used_by_server is None:
+            used_by_server = await self.db.scalar(
+                select(ServerLaunchOperation.id)
+                .where(
+                    ServerLaunchOperation.state.in_(ACTIVE_STATES),
+                    ServerLaunchOperation.generation.is_not(None),
+                    ServerLaunchOperation.request_payload["plan_id"].astext == str(plan_id),
+                )
+                .limit(1)
+            )
+        if used_by_server is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Cannot remove server availability while servers use this plan. "
+                    "Move or delete those servers first."
+                ),
+            )
+
+    async def update_plan(self, plan_id: str, **updates) -> ServerPlan:
+        """Update a plan; availability changes serialize with server reservation."""
+
+        plan = await self._locked_plan(plan_id)
         if not plan:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan not found")
+
+        # update_plan ignores None values, so a proposed state of None means
+        # "keep the current value".
+        proposed_active = updates.get("is_active")
+        if proposed_active is None:
+            proposed_active = plan.is_active
+        proposed_public = updates.get("is_public")
+        if proposed_public is None:
+            proposed_public = plan.is_public
+        proposed_roles = updates.get("visible_to_roles")
+        if proposed_roles is None:
+            proposed_roles = plan.visible_to_roles
+        proposed_allow_servers = updates.get("allow_servers")
+        if proposed_allow_servers is None:
+            proposed_allow_servers = plan.allow_servers
+
+        await self._ensure_plan_remains_usable(
+            plan,
+            proposed_active=proposed_active,
+            proposed_public=proposed_public,
+            proposed_roles=proposed_roles,
+            proposed_allow_servers=proposed_allow_servers,
+        )
+
+        if updates.get("allow_servers") is False or updates.get("is_active") is False:
+            await self._ensure_server_plan_unused(plan.id)
 
         # Update fields
         for key, value in updates.items():
@@ -218,10 +390,18 @@ class PlanService:
         return await self.update_plan(plan_id, is_active=True)
 
     async def delete_plan(self, plan_id: str) -> None:
-        """Permanently delete plan"""
-        plan = await self.get_by_id(plan_id)
+        """Permanently delete a plan; serialize with server reservation."""
+        plan = await self._locked_plan(plan_id)
         if not plan:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan not found")
+
+        await self._ensure_plan_remains_usable(
+            plan,
+            proposed_active=False,
+            proposed_public=False,
+            proposed_roles=[],
+        )
+        await self._ensure_server_plan_unused(plan.id)
 
         await self.db.delete(plan)
         await self.db.commit()

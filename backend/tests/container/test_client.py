@@ -533,7 +533,7 @@ class TestContainerLifecycle:
     async def test_get_container_info(self, client):
         mock_container = mock.AsyncMock()
         mock_container.show = mock.AsyncMock(return_value={"Id": "abc"})
-        client.client.containers.get = mock.AsyncMock(return_value=mock_container)
+        client.client.containers.container = mock.Mock(return_value=mock_container)
         result = await client.get_container_info("abc123")
         assert result == {"Id": "abc"}
 
