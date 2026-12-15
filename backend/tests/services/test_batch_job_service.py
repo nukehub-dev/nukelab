@@ -21,6 +21,7 @@ from app.config import settings
 from app.core.time_utils import utc_now
 from app.db.base import Base
 from app.models.batch_job import BatchJob, BatchJobLog
+from app.models.batch_job_template import BatchJobTemplate
 from app.models.credit_hold import CreditHold
 from app.models.environment_revision import EnvironmentRevision
 from app.models.environment_template import EnvironmentTemplate
@@ -888,15 +889,18 @@ def test_model_registration_and_migration_head():
     assert BatchJob.__tablename__ == "batch_jobs"
     assert BatchJobLog.__tablename__ == "batch_job_logs"
     assert CreditHold.__tablename__ == "credit_holds"
+    assert BatchJobTemplate.__tablename__ == "batch_job_templates"
     assert "batch_jobs" in Base.metadata.tables
     assert "batch_job_logs" in Base.metadata.tables
+    assert "batch_job_templates" in Base.metadata.tables
     assert "credit_holds" in Base.metadata.tables
 
     root = Path(__file__).parents[2]
     config = Config(str(root / "alembic.ini"))
     config.set_main_option("script_location", str(root / "alembic"))
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == ["a91d4c7e2f63"]
+    assert script.get_heads() == ["d41f8a2c6e90"]
+    assert script.get_revision("d41f8a2c6e90").down_revision == "a91d4c7e2f63"
     assert script.get_revision("a91d4c7e2f63").down_revision == "7c9e2a4b6d81"
     assert script.get_revision("7c9e2a4b6d81").down_revision == "b45d8e2f7a91"
     assert script.get_revision("b45d8e2f7a91").down_revision == "0a10151b165f"

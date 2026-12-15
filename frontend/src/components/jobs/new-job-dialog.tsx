@@ -5,6 +5,7 @@ import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
 import { useNavigate } from '@tanstack/react-router'
 import {
   AlertTriangle,
+  Bookmark,
   Cpu,
   ExternalLink,
   HardDrive,
@@ -26,6 +27,7 @@ import {
   jobErrorField,
   jobChainMaximumCost,
   jobRequestSignature,
+  jobTemplateRequestFromSubmit,
   jobRuntimeDisplay,
   jobRuntimeSeconds,
   localInputValueFromIso,
@@ -48,7 +50,12 @@ import { cn, formatBytes, formatDate, formatDuration, parseMemoryString } from '
 import { isBatchJobPlan } from '../../lib/plan-availability'
 import { usePlans } from '../../hooks/use-plans'
 import { useWorkloadSecrets } from '../../hooks/use-workload-secrets'
-import { useEligibleJobRevisions, useCreateJob, useCreateSweep } from '../../hooks/use-jobs'
+import {
+  useEligibleJobRevisions,
+  useCreateJob,
+  useCreateJobTemplate,
+  useCreateSweep,
+} from '../../hooks/use-jobs'
 import { useVolumes } from '../../hooks/use-volumes'
 import { PERMISSIONS, useAuthStore } from '../../stores/auth-store'
 import { useToastStore } from '../../stores/toast-store'
@@ -202,11 +209,14 @@ export function NewJobDialog({
   onOpenChange,
   capabilities,
   initialValues = null,
+  submissionSource = 'job',
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   capabilities: JobCapabilities
   initialValues?: CreateJobRequest | null
+  /** Where the prefill came from; templates are timeless, so no start time is carried. */
+  submissionSource?: 'job' | 'template'
 }) {
   const navigate = useNavigate()
   const user = useAuthStore((state) => state.user)
@@ -224,6 +234,7 @@ export function NewJobDialog({
   const volumesQuery = useVolumes()
   const createJob = useCreateJob()
   const createSweep = useCreateSweep()
+  const createTemplate = useCreateJobTemplate()
 
   const allJobPlans = (plansQuery.data?.data ?? []).filter(isJobPlan)
   const paidPlansDisabled = capabilities.billing_mode === 'zero_cost'
@@ -286,6 +297,9 @@ export function NewJobDialog({
   )
   const [fieldErrors, setFieldErrors] = useState<Partial<Record<JobFormField, string>>>({})
   const [formError, setFormError] = useState<string | null>(null)
+  const [saveTemplateOpen, setSaveTemplateOpen] = useState(false)
+  const [templateName, setTemplateName] = useState('')
+  const [templateError, setTemplateError] = useState<string | null>(null)
   const keyRef = useRef<{ key: string | null; signature: string | null }>({
     key: null,
     signature: null,
@@ -406,14 +420,18 @@ export function NewJobDialog({
     }
   }
 
-  const validate = ():
+  const validate = (options?: {
+    forTemplate?: boolean
+  }):
     | { kind: 'single'; request: CreateJobRequest }
     | { kind: 'sweep'; request: CreateJobSweepRequest }
     | null => {
     const errors: Partial<Record<JobFormField, string>> = {}
     const isSweep = form.mode === 'sweep'
     const name = form.name.trim()
-    if (!name && !isSweep) errors.name = 'Enter a name for this job.'
+    // Saving a template supplies its own name and carries no start time, so
+    // neither the job name nor the scheduling picker gates the save.
+    if (!name && !isSweep && !options?.forTemplate) errors.name = 'Enter a name for this job.'
     if (!selectedRevision) errors.revision_id = 'Select an approved environment revision.'
     if (!selectedPlan) {
       errors.plan_id =
@@ -472,7 +490,7 @@ export function NewJobDialog({
       )}.`
     }
 
-    if (form.scheduledEnabled && !isSweep) {
+    if (form.scheduledEnabled && !isSweep && !options?.forTemplate) {
       const scheduledError = scheduledForError(form.scheduledFor)
       if (scheduledError) errors.scheduled_for = scheduledError
     }
@@ -611,6 +629,60 @@ export function NewJobDialog({
     )
   }
 
+  const openSaveTemplate = () => {
+    setTemplateName(form.name.trim())
+    setTemplateError(null)
+    setSaveTemplateOpen(true)
+  }
+
+  const handleSaveTemplate = () => {
+    if (!canWrite || createTemplate.isPending) return
+    if (form.mode !== 'single') {
+      setTemplateError('Templates save one single job. Switch to Single job mode first.')
+      return
+    }
+    const name = templateName.trim()
+    if (!name) {
+      setTemplateError('Enter a name for this template.')
+      return
+    }
+    if (name.length > 120) {
+      setTemplateError('Use a template name of at most 120 characters.')
+      return
+    }
+    setTemplateError(null)
+    const validated = validate({ forTemplate: true })
+    if (!validated || validated.kind !== 'single') {
+      if (!validated) setTemplateError('Review the highlighted fields before saving a template.')
+      return
+    }
+    createTemplate.mutate(jobTemplateRequestFromSubmit(validated.request, name), {
+      onSuccess: (template) => {
+        if (useAuthStore.getState().user?.id !== ownerId) return
+        useToastStore.getState().addToast({
+          type: 'success',
+          title: 'Template saved',
+          message: template.name,
+        })
+        setSaveTemplateOpen(false)
+      },
+      onError: (error) => {
+        if (useAuthStore.getState().user?.id !== ownerId) return
+        const apiError = error instanceof ApiError ? error : null
+        const code = apiError?.code
+        const reportedField = apiError?.field
+        const field = isJobFormField(reportedField) ? reportedField : jobErrorField(code)
+        const message = code
+          ? jobErrorMessage(code, error.message)
+          : error.message || 'The template could not be saved. Try again.'
+        if (field && field !== 'name') {
+          setFieldErrors((current) => ({ ...current, [field]: message }))
+        }
+        setTemplateError(message)
+      },
+    })
+  }
+
   const nameErrorId = 'job-name-error'
   const argvErrorId = 'job-argv-error'
   const runtimeErrorId = 'job-runtime-error'
@@ -664,16 +736,20 @@ export function NewJobDialog({
         <DialogHeader>
           <DialogTitle id={titleId} className="flex items-center gap-2">
             <Terminal className="h-4 w-4 text-primary" aria-hidden="true" />
-            {initialValues
-              ? 'Submit again'
-              : form.mode === 'sweep'
-                ? 'New parameter sweep'
-                : 'New job'}
+            {submissionSource === 'template'
+              ? 'New job from template'
+              : initialValues
+                ? 'Submit again'
+                : form.mode === 'sweep'
+                  ? 'New parameter sweep'
+                  : 'New job'}
           </DialogTitle>
           <DialogDescription id={descriptionId}>
-            {initialValues
-              ? 'Prefilled from the previous job. Review every choice — the backend rechecks each one before queueing.'
-              : 'Run one noninteractive command in an approved environment using an owned private volume. The backend rechecks every choice before queueing.'}
+            {submissionSource === 'template'
+              ? 'Prefilled from a saved template, which carries no start time. Review every choice — the backend rechecks each one before queueing, and the current plan, revision, and volumes are used.'
+              : initialValues
+                ? 'Prefilled from the previous job. Review every choice — the backend rechecks each one before queueing.'
+                : 'Run one noninteractive command in an approved environment using an owned private volume. The backend rechecks every choice before queueing.'}
           </DialogDescription>
         </DialogHeader>
 
@@ -1392,7 +1468,74 @@ export function NewJobDialog({
             </p>
           </div>
 
+          {saveTemplateOpen && form.mode === 'single' && (
+            <div className="space-y-2 rounded-xl border border-border/50 bg-surface/50 p-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="job-template-name">Template name</Label>
+                <Input
+                  id="job-template-name"
+                  data-testid="job-template-name"
+                  value={templateName}
+                  maxLength={120}
+                  autoComplete="off"
+                  placeholder="Nightly checksum"
+                  aria-invalid={!!templateError}
+                  onChange={(event) => {
+                    setTemplateName(event.target.value)
+                    setTemplateError(null)
+                  }}
+                />
+                <p className="text-xs text-muted-foreground">
+                  Saves the current choices without a start time. When you use this template later,
+                  you pick the start time then, and every choice is rechecked with the current plan,
+                  revision, and volumes.
+                </p>
+                {templateError && (
+                  <p role="alert" className="text-xs text-destructive">
+                    {templateError}
+                  </p>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  data-testid="job-template-save"
+                  loading={createTemplate.isPending}
+                  disabled={!canWrite || createTemplate.isPending}
+                  onClick={handleSaveTemplate}
+                >
+                  <Bookmark className="h-4 w-4" aria-hidden="true" />
+                  Save template
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setSaveTemplateOpen(false)
+                    setTemplateError(null)
+                  }}
+                >
+                  Cancel
+                </Button>
+              </div>
+            </div>
+          )}
+
           <DialogFooter className="mt-auto">
+            {form.mode === 'single' && !saveTemplateOpen && (
+              <Button
+                type="button"
+                variant="outline"
+                data-testid="job-save-template"
+                disabled={!canWrite || createTemplate.isPending}
+                onClick={openSaveTemplate}
+              >
+                <Bookmark className="h-4 w-4" aria-hidden="true" />
+                Save as template
+              </Button>
+            )}
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               Cancel
             </Button>
