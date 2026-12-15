@@ -6,8 +6,9 @@ WORKDIR /app
 # Build-time arg for the CDN base URL. Leave unset to serve assets from /.
 ARG VITE_CDN_URL
 
-# Copy package files
-COPY package*.json ./
+# Copy package files (including .npmrc: legacy-peer-deps is required for
+# eslint-plugin-jsx-a11y against ESLint 10)
+COPY package*.json .npmrc ./
 RUN npm ci
 
 # Copy source and build
