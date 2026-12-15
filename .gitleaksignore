@@ -2,3 +2,8 @@
 # networkless worker settings test. Each fingerprint identifies one finding.
 182dd0c805d2284f96993b27c2337612c2dc5ed5:scripts/ci/upgrade-rehearsal.sh:generic-api-key:550
 182dd0c805d2284f96993b27c2337612c2dc5ed5:scripts/ci/upgrade-rehearsal.sh:generic-api-key:1811
+# Historic example: an expired dev access token in the login-response example
+# of docs/phase1-completion.md (file deleted in 7e6bdeb; token was issued for
+# the seeded admin/admin123 dev account and expired long ago). Full-history
+# scans otherwise fail on every PR regardless of its diff.
+3ce218364689046029ddad1b7169b30b6b4a3630:docs/phase1-completion.md:generic-api-key:67
