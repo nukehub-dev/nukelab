@@ -161,7 +161,7 @@ Phase 10: Remediation Support & Retest
 | AUTH-10 | CSRF on cookie-authenticated state changes | Any `POST/PUT/DELETE` via browser | 403 without valid `X-CSRF-Token` header matching cookie |
 | AUTH-11 | API token scope enforcement | `Authorization: Token <token>` | Scoped token cannot perform actions outside granted scopes |
 | AUTH-12 | API token on bulk/sensitive endpoints | `POST /api/bulk/*`, `/api/admin/*` | Bulk endpoints reject API tokens and require session JWT |
-| AUTH-13 | MFA readiness assessment | N/A | Document absence of TOTP/WebAuthn MFA as a finding if required |
+| AUTH-13 | TOTP MFA: pending-token tamper/expiry/purpose confusion, code replay within the validity window, recovery-code replay, and forced admin enrollment without lockout | `POST /api/auth/login`, `/api/auth/2fa/*` | Pending tokens never authenticate as access tokens; accepted steps and recovery codes are single-use; `AUTH_REQUIRE_2FA_FOR_ADMINS` gates admins through setup, never a hard lockout (WebAuthn remains out of scope) |
 
 ### 5.4 Phase 4 — Authorization Testing (RBAC, BOLA, BFLA)
 

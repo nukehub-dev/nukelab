@@ -42,6 +42,11 @@ from app.models.user import User
 from app.services.account_token_service import AccountTokenService
 from app.services.notification_service import NotificationService, broadcast_server_status_change
 from app.services.server_termination_service import ServerTerminationService
+from app.services.two_factor_service import (
+    MODE_CHALLENGE,
+    MODE_SETUP_REQUIRED,
+    TwoFactorService,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -483,49 +488,24 @@ def require_jwt_auth():
     return checker
 
 
-@router.post("/login")
-@limiter.limit("10/minute")
-async def login(
-    request: Request,
-    form_data: OAuth2PasswordRequestForm = Depends(),
-    db: AsyncSession = Depends(get_db),
-):
-    if settings.auth_mode == "oauth":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Password login is disabled. Use OAuth instead.",
-        )
-
-    result = await db.execute(select(User).where(User.username == form_data.username))
-    user = result.scalar_one_or_none()
-
-    if not user or not verify_password(form_data.password, user.password_hash):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Incorrect username or password",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    # Update login tracking
+async def _complete_login(request: Request, user: User, db: AsyncSession, method: str):
+    """Record the login and issue the full access/refresh pair + cookie."""
     user.last_login = datetime.now(UTC).replace(tzinfo=None)
     user.login_count = (user.login_count or 0) + 1
 
-    # Update security tracking
     security = dict(user.security or {})
     security["last_login_at"] = datetime.now(UTC).replace(tzinfo=None).isoformat()
     user.security = security
 
-    # Record login event
     db.add(
         LoginEvent(
             user_id=user.id,
             timestamp=datetime.now(UTC).replace(tzinfo=None),
-            method="password",
+            method=method,
             ip_address=get_remote_address(request),
             user_agent=request.headers.get("user-agent"),
         )
     )
-
     await db.commit()
 
     access_token = create_access_token(data={"sub": user.username, "role": user.role})
@@ -552,6 +532,241 @@ async def login(
         samesite=settings.session_samesite,
     )
     return response
+
+
+@router.post("/login")
+@limiter.limit("10/minute")
+async def login(
+    request: Request,
+    form_data: OAuth2PasswordRequestForm = Depends(),
+    db: AsyncSession = Depends(get_db),
+):
+    if settings.auth_mode == "oauth":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Password login is disabled. Use OAuth instead.",
+        )
+
+    result = await db.execute(select(User).where(User.username == form_data.username))
+    user = result.scalar_one_or_none()
+
+    if (
+        not user
+        or not user.password_hash
+        or not verify_password(form_data.password, user.password_hash)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect username or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    # Two-factor gate: a correct password alone never yields a session when
+    # TOTP is enabled, nor (under the admin policy) when an ADMIN_ACCESS
+    # user has not enrolled yet. Both paths hand back a short-lived pending
+    # token; setup_required enrollment through it still ends in a session,
+    # so enforcing the policy cannot hard-lock an existing admin out.
+    two_factor = TwoFactorService(db)
+    if user.totp_enabled:
+        return {
+            "requires_2fa": True,
+            "setup_required": False,
+            "mode": MODE_CHALLENGE,
+            "pending_token": two_factor.create_pending_token(user, MODE_CHALLENGE),
+            "token_type": "pending",
+        }
+    if two_factor.requires_setup(user):
+        return {
+            "requires_2fa": True,
+            "setup_required": True,
+            "mode": MODE_SETUP_REQUIRED,
+            "pending_token": two_factor.create_pending_token(user, MODE_SETUP_REQUIRED),
+            "token_type": "pending",
+        }
+
+    return await _complete_login(request, user, db, method="password")
+
+
+class TotpEnrollRequest(BaseModel):
+    pending_token: str | None = Field(default=None, max_length=2048)
+
+
+class TotpConfirmRequest(BaseModel):
+    code: str = Field(..., min_length=1, max_length=64)
+    pending_token: str | None = Field(default=None, max_length=2048)
+
+
+class TotpVerifyRequest(BaseModel):
+    pending_token: str = Field(..., max_length=2048)
+    code: str = Field(..., min_length=1, max_length=64)
+
+
+class TotpDisableRequest(BaseModel):
+    password: str | None = Field(default=None, max_length=255)
+    code: str | None = Field(default=None, max_length=64)
+
+
+async def _resolve_2fa_actor(
+    request: Request,
+    db: AsyncSession,
+    pending_token: str | None,
+    allowed_pending_modes: tuple[str, ...],
+) -> tuple[User, str]:
+    """Resolve the caller for 2FA enrollment endpoints.
+
+    Either a full JWT access token (authenticated settings flow) or a
+    purpose-scoped pending token in an allowed mode (pre-session forced
+    admin setup). Pending tokens are rejected as access tokens by
+    ``verify_access_token``, so the two credentials can never be confused.
+    """
+    service = TwoFactorService(db)
+    if pending_token:
+        user, mode = await service.resolve_pending_user(pending_token)
+        if mode not in allowed_pending_modes:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or expired two-factor token",
+            )
+        return user, mode
+
+    # Header credentials only: these enroll/confirm paths are CSRF-exempt
+    # for the pending-token flow, so the session cookie alone must never
+    # authenticate them.
+    authorization = request.headers.get("Authorization", "")
+    token = ""
+    if " " in authorization:
+        scheme, token = authorization.split(" ", 1)
+        if scheme.lower() not in ("bearer", "token"):
+            token = ""
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    try:
+        payload = await token_signing.verify_access_token(token)
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not validate credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from None
+    username = payload.get("sub")
+    if not username:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
+    result = await db.execute(select(User).where(User.username == username))
+    user = result.scalar_one_or_none()
+    if not user or not user.is_active:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
+    return user, "authenticated"
+
+
+@router.get("/2fa/status")
+async def two_factor_status(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Current user's TOTP state (never the secret or code hashes)."""
+    return await TwoFactorService(db).status(current_user)
+
+
+@router.post("/2fa/enroll")
+@limiter.limit("5/minute")
+async def two_factor_enroll(
+    request: Request,
+    body: TotpEnrollRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+):
+    """Start (or restart) enrollment: secret + URI + recovery codes, shown once."""
+    pending_token = body.pending_token if body else None
+    user, _mode = await _resolve_2fa_actor(
+        request, db, pending_token, allowed_pending_modes=(MODE_SETUP_REQUIRED,)
+    )
+    return await TwoFactorService(db).enroll(user)
+
+
+@router.post("/2fa/confirm")
+@limiter.limit("5/minute")
+async def two_factor_confirm(
+    request: Request,
+    body: TotpConfirmRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """Confirm enrollment with a live code.
+
+    Authenticated callers get their updated status; a setup-required
+    pending caller instead receives the full session the login was gated on.
+    """
+    user, mode = await _resolve_2fa_actor(
+        request, db, body.pending_token, allowed_pending_modes=(MODE_SETUP_REQUIRED,)
+    )
+    service = TwoFactorService(db)
+    if not await service.confirm(user, body.code):
+        await service.record_failure(str(user.id), action="totp.confirm_failed")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid authenticator code",
+        )
+    if mode == MODE_SETUP_REQUIRED:
+        return await _complete_login(request, user, db, method="password")
+    return await service.status(user)
+
+
+@router.post("/2fa/verify")
+@limiter.limit("5/minute")
+async def two_factor_verify(
+    request: Request,
+    body: TotpVerifyRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """Exchange a challenge pending token + valid code for a full session."""
+    service = TwoFactorService(db)
+    user, mode = await service.resolve_pending_user(body.pending_token)
+    if mode != MODE_CHALLENGE:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired two-factor token",
+        )
+    if not await service.verify_code(user, body.code):
+        await service.record_failure(str(user.id), action="totp.verify_failed")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authenticator code",
+        )
+    return await _complete_login(request, user, db, method="password")
+
+
+@router.delete("/2fa")
+@limiter.limit("5/minute")
+async def two_factor_disable(
+    body: TotpDisableRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Disable TOTP after password re-confirmation (or a live code for
+    passwordless OAuth-only accounts). Blocked while the admin policy
+    requires enrollment for this user."""
+    service = TwoFactorService(db)
+    if settings.auth_require_2fa_for_admins and has_permission(
+        current_user, Permission.ADMIN_ACCESS
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "totp_required_for_admins"},
+        )
+    if not current_user.totp_secret_encrypted:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Two-factor authentication is not set up",
+        )
+    if not await service.disable(current_user, password=body.password, code=body.code):
+        await service.record_failure(str(current_user.id), action="totp.disable_failed")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Current password is incorrect",
+        )
+    return {"message": "Two-factor authentication disabled"}
 
 
 class PasswordResetRequest(BaseModel):
@@ -1080,6 +1295,10 @@ async def get_me(
             else None
         ),
         "has_active_credit_request_block": current_user.has_active_credit_request_block,
+        "totp_enabled": current_user.totp_enabled,
+        "totp_enabled_at": (
+            current_user.totp_enabled_at.isoformat() if current_user.totp_enabled_at else None
+        ),
         "login_count": current_user.login_count,
         "last_login": current_user.last_login.isoformat() if current_user.last_login else None,
         "created_at": current_user.created_at.isoformat() if current_user.created_at else None,

@@ -126,6 +126,15 @@ class Settings(BaseSettings):
     password_reset_token_ttl_hours: int = 1
     email_verification_token_ttl_hours: int = 24
 
+    # TOTP two-factor authentication. Voluntary by default. When true,
+    # password logins for users holding ADMIN_ACCESS who have not confirmed
+    # TOTP enrollment receive a setup-required pending challenge instead of
+    # a session; enrollment+confirmation through that pending token issues
+    # the session, so existing admins are never hard-locked out (they can
+    # always re-login with their password and enroll). Login-path only.
+    auth_require_2fa_for_admins: bool = False
+    auth_2fa_pending_token_minutes: int = Field(default=5, gt=0)
+
     # Database connection components
     database_user: str = "nukelab"
     database_password: str = "nukelab123"
