@@ -454,6 +454,7 @@ function ServersPage() {
             <div className="flex items-center gap-1">
               <Tooltip content="View Details">
                 <Link
+                  aria-label="View Details"
                   to="/servers/$serverId"
                   params={{ serverId: server.id }}
                   className="p-1.5 rounded-lg hover:bg-primary/10 text-primary transition-colors inline-flex"
@@ -463,6 +464,7 @@ function ServersPage() {
               </Tooltip>
               <Tooltip content="Edit Server">
                 <button
+                  aria-label="Edit Server"
                   onClick={() => openEditDialog(server)}
                   className="p-1.5 rounded-lg hover:bg-primary/10 text-primary transition-all duration-100 inline-flex hover:-translate-y-[1px] active:translate-y-[1px]"
                 >
@@ -471,6 +473,7 @@ function ServersPage() {
               </Tooltip>
               <Tooltip content="Schedules">
                 <button
+                  aria-label="Schedules"
                   onClick={() => openScheduleDialog(server)}
                   className="p-1.5 rounded-lg hover:bg-primary/10 text-primary transition-all duration-100 inline-flex hover:-translate-y-[1px] active:translate-y-[1px]"
                 >
@@ -480,6 +483,7 @@ function ServersPage() {
               {server.status === 'stopped' && (
                 <Tooltip content={isOperationPending(server.id, 'start') ? 'Starting...' : 'Start'}>
                   <button
+                    aria-label="Start"
                     onClick={() => startServer.mutate({ serverId: server.id })}
                     disabled={isOperationPending(server.id, 'start')}
                     className="p-1.5 rounded-lg hover:bg-emerald-500/10 text-emerald-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
@@ -498,6 +502,7 @@ function ServersPage() {
                     content={isOperationPending(server.id, 'pause') ? 'Pausing...' : 'Pause'}
                   >
                     <button
+                      aria-label="Pause"
                       onClick={() => pauseServer.mutate({ serverId: server.id })}
                       disabled={isOperationPending(server.id, 'pause')}
                       className="p-1.5 rounded-lg hover:bg-amber-500/10 text-amber-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
@@ -511,6 +516,7 @@ function ServersPage() {
                   </Tooltip>
                   <Tooltip content={isOperationPending(server.id, 'stop') ? 'Stopping...' : 'Stop'}>
                     <button
+                      aria-label="Stop"
                       onClick={() => stopServer.mutate({ serverId: server.id })}
                       disabled={isOperationPending(server.id, 'stop')}
                       className="p-1.5 rounded-lg hover:bg-amber-500/10 text-amber-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
@@ -526,6 +532,7 @@ function ServersPage() {
                     content={isOperationPending(server.id, 'restart') ? 'Restarting...' : 'Restart'}
                   >
                     <button
+                      aria-label="Restart"
                       onClick={() => restartServer.mutate({ serverId: server.id })}
                       disabled={isOperationPending(server.id, 'restart')}
                       className="p-1.5 rounded-lg hover:bg-primary/10 text-primary transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
@@ -545,6 +552,7 @@ function ServersPage() {
                     content={isOperationPending(server.id, 'resume') ? 'Resuming...' : 'Resume'}
                   >
                     <button
+                      aria-label="Resume"
                       onClick={() => resumeServer.mutate({ serverId: server.id })}
                       disabled={isOperationPending(server.id, 'resume')}
                       className="p-1.5 rounded-lg hover:bg-emerald-500/10 text-emerald-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
@@ -558,6 +566,7 @@ function ServersPage() {
                   </Tooltip>
                   <Tooltip content={isOperationPending(server.id, 'stop') ? 'Stopping...' : 'Stop'}>
                     <button
+                      aria-label="Stop"
                       onClick={() => stopServer.mutate({ serverId: server.id })}
                       disabled={isOperationPending(server.id, 'stop')}
                       className="p-1.5 rounded-lg hover:bg-amber-500/10 text-amber-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
@@ -573,6 +582,7 @@ function ServersPage() {
               )}
               <Tooltip content={isOperationPending(server.id, 'delete') ? 'Deleting...' : 'Delete'}>
                 <button
+                  aria-label="Delete"
                   onClick={async () => {
                     const confirmed = await confirm({
                       title: 'Delete Server',
@@ -788,6 +798,7 @@ function ServersPage() {
         <div className="flex items-center gap-1 ml-auto">
           <Tooltip content="View Details">
             <Link
+              aria-label="View Details"
               to="/servers/$serverId"
               params={{ serverId: server.id }}
               className="p-1.5 rounded-lg hover:bg-primary/10 text-primary transition-colors inline-flex"
@@ -797,6 +808,7 @@ function ServersPage() {
           </Tooltip>
           <Tooltip content="Edit Server">
             <button
+              aria-label="Edit Server"
               onClick={() => openEditDialog(server)}
               className="p-1.5 rounded-lg hover:bg-primary/10 text-primary transition-all duration-100 inline-flex"
             >
@@ -805,6 +817,7 @@ function ServersPage() {
           </Tooltip>
           <Tooltip content="Schedules">
             <button
+              aria-label="Schedules"
               onClick={() => openScheduleDialog(server)}
               className="p-1.5 rounded-lg hover:bg-primary/10 text-primary transition-all duration-100 inline-flex"
             >
@@ -814,6 +827,7 @@ function ServersPage() {
           {server.status === 'stopped' && (
             <Tooltip content={isOperationPending(server.id, 'start') ? 'Starting...' : 'Start'}>
               <button
+                aria-label="Start"
                 onClick={() => startServer.mutate({ serverId: server.id })}
                 disabled={isOperationPending(server.id, 'start')}
                 className="p-1.5 rounded-lg hover:bg-emerald-500/10 text-emerald-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
@@ -830,6 +844,7 @@ function ServersPage() {
             <>
               <Tooltip content={isOperationPending(server.id, 'pause') ? 'Pausing...' : 'Pause'}>
                 <button
+                  aria-label="Pause"
                   onClick={() => pauseServer.mutate({ serverId: server.id })}
                   disabled={isOperationPending(server.id, 'pause')}
                   className="p-1.5 rounded-lg hover:bg-amber-500/10 text-amber-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
@@ -843,6 +858,7 @@ function ServersPage() {
               </Tooltip>
               <Tooltip content={isOperationPending(server.id, 'stop') ? 'Stopping...' : 'Stop'}>
                 <button
+                  aria-label="Stop"
                   data-testid={`stop-server-${server.id}`}
                   onClick={() => stopServer.mutate({ serverId: server.id })}
                   disabled={isOperationPending(server.id, 'stop')}
@@ -859,6 +875,7 @@ function ServersPage() {
                 content={isOperationPending(server.id, 'restart') ? 'Restarting...' : 'Restart'}
               >
                 <button
+                  aria-label="Restart"
                   onClick={() => restartServer.mutate({ serverId: server.id })}
                   disabled={isOperationPending(server.id, 'restart')}
                   className="p-1.5 rounded-lg hover:bg-primary/10 text-primary transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
@@ -876,6 +893,7 @@ function ServersPage() {
             <>
               <Tooltip content={isOperationPending(server.id, 'resume') ? 'Resuming...' : 'Resume'}>
                 <button
+                  aria-label="Resume"
                   onClick={() => resumeServer.mutate({ serverId: server.id })}
                   disabled={isOperationPending(server.id, 'resume')}
                   className="p-1.5 rounded-lg hover:bg-emerald-500/10 text-emerald-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
@@ -889,6 +907,7 @@ function ServersPage() {
               </Tooltip>
               <Tooltip content={isOperationPending(server.id, 'stop') ? 'Stopping...' : 'Stop'}>
                 <button
+                  aria-label="Stop"
                   onClick={() => stopServer.mutate({ serverId: server.id })}
                   disabled={isOperationPending(server.id, 'stop')}
                   className="p-1.5 rounded-lg hover:bg-amber-500/10 text-amber-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
@@ -904,6 +923,7 @@ function ServersPage() {
           )}
           <Tooltip content={isOperationPending(server.id, 'delete') ? 'Deleting...' : 'Delete'}>
             <button
+              aria-label="Delete"
               onClick={async () => {
                 const confirmed = await confirm({
                   title: 'Delete Server',
@@ -1300,6 +1320,7 @@ function ServersPage() {
                         </span>
                         <Input
                           type="number"
+                          aria-label="Volume size in GB"
                           min={1}
                           max={500}
                           value={mount.max_size_gb}

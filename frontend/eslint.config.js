@@ -2,9 +2,20 @@ import js from '@eslint/js'
 import globals from 'globals'
 import reactHooks from 'eslint-plugin-react-hooks'
 import reactRefresh from 'eslint-plugin-react-refresh'
+import jsxA11y from 'eslint-plugin-jsx-a11y'
 import tseslint from 'typescript-eslint'
 import { defineConfig, globalIgnores } from 'eslint/config'
 import eslintConfigPrettier from 'eslint-config-prettier'
+
+// jsx-a11y recommended rules, downgraded error -> warn (options kept):
+// the gate surfaces findings without failing lint while violations are
+// burned down; promote specific rules to error as they reach zero.
+const jsxA11yWarnRules = Object.fromEntries(
+  Object.entries(jsxA11y.flatConfigs.recommended.rules).map(([rule, setting]) => [
+    rule,
+    setting === 'off' ? 'off' : Array.isArray(setting) ? ['warn', setting[1]] : 'warn',
+  ])
+)
 
 export default defineConfig([
   globalIgnores(['dist']),
@@ -17,10 +28,14 @@ export default defineConfig([
       reactRefresh.configs.vite,
       eslintConfigPrettier,
     ],
+    plugins: {
+      'jsx-a11y': jsxA11y,
+    },
     languageOptions: {
       globals: globals.browser,
     },
     rules: {
+      ...jsxA11yWarnRules,
       'react-refresh/only-export-components': 'warn',
       'react-hooks/set-state-in-effect': 'warn',
       'react-hooks/static-components': 'warn',

@@ -184,6 +184,30 @@ section.
   a bounded reason, prompted in Admin → Plans. The generic audit middleware
   no longer duplicates these pockets and resolves nested and
   `/api/admin/...` targets correctly.
+- Bundle-size budget check: `frontend/scripts/check-bundle-size.mjs`
+  (`npm run bundle:check`) reports dist assets by class (entry, shared
+  vendor, route chunks, CSS) against per-class budgets calibrated from the
+  2.5.0 baseline build. It runs report-only in the Lint Frontend CI job
+  (warnings, never blocking); `--enforce` makes violations fail the check.
+  Vite warns past 400 kB chunks, sourcemaps are emitted hidden and deleted
+  from the frontend image build, so maps no longer ship in the runtime
+  image (they were ~9.7 MB of the tested dist).
+- Accessibility gates: `eslint-plugin-jsx-a11y` runs at warn level in the
+  frontend lint, and a Playwright axe spec (`e2e/accessibility.spec.ts`)
+  covers login, dashboard, the deploy dialog, jobs, and admin jobs. Icon-only
+  controls across the shell (sidebar, headers, notifications, server-row
+  actions, mobile table selection) gained accessible names, the login page
+  gained a main landmark, and volume-size inputs are labelled. The spec
+  waives only `color-contrast`, with the dark-theme palette rationale
+  recorded in the spec.
+- Playwright flake reporting: CI browser jobs emit a JSON report and
+  publish a non-blocking retry-then-pass flake list per job
+  (`frontend/scripts/report-flakes.mjs`, `playwright-flakes-*` artifacts).
+  Required-gate semantics are unchanged.
+- Load baseline revalidated: Locust smoke (1 user/60s) and baseline
+  (50 users/5m) ran against a local dev stack with zero failures (baseline
+  p95 16 ms over 2,657 requests); results and run caveats are recorded in
+  `backend/tests/load/README.md`.
 
 ### Changed
 
@@ -213,6 +237,11 @@ section.
 
 ### Fixed
 
+- Secret Scan false failure on every pull request: full-history gitleaks
+  scans failed on one historic example access token in the deleted
+  `docs/phase1-completion.md` (expired dev token). Its fingerprint is now
+  recorded in `.gitleaksignore`; verified locally with no leaks over the
+  full history.
 - Notification events are reconciled end to end: batch-job completion/cancellation,
   volume-recovery completion/failure, schedule execution, and queue expiry now
   deliver through the preference-gated notification service with registered

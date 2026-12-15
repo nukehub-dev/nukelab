@@ -55,6 +55,8 @@ export function DataTableMobile<TData>({
                   <div className="absolute top-2 left-2 z-10">
                     <button
                       onClick={() => toggleRow(rowId)}
+                      aria-label={isSelected ? 'Deselect row' : 'Select row'}
+                      aria-pressed={isSelected}
                       className={cn(
                         'w-5 h-5 rounded border flex items-center justify-center transition-colors',
                         isSelected ? 'bg-primary border-primary' : 'border-border bg-background'
@@ -94,6 +96,8 @@ export function DataTableMobile<TData>({
                 {enableRowSelection && (
                   <button
                     onClick={() => toggleRow(rowId)}
+                    aria-label={isSelected ? 'Deselect row' : 'Select row'}
+                    aria-pressed={isSelected}
                     className={cn(
                       'w-5 h-5 rounded border flex items-center justify-center transition-colors shrink-0',
                       isSelected ? 'bg-primary border-primary' : 'border-border bg-background'

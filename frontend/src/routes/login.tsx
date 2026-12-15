@@ -290,7 +290,7 @@ function LoginPage() {
   }
 
   return (
-    <div className="min-h-screen relative overflow-hidden bg-background">
+    <div role="main" className="min-h-screen relative overflow-hidden bg-background">
       <AmbientBackground />
 
       {/* ── Mobile Layout: Centered Login ── */}
@@ -834,6 +834,8 @@ function LoginCard({
                     <button
                       type="button"
                       onClick={() => setShowPass(!showPass)}
+                      aria-label={showPass ? 'Hide password' : 'Show password'}
+                      aria-pressed={showPass}
                       className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground/60 hover:text-muted-foreground transition-colors p-0.5"
                       tabIndex={-1}
                     >

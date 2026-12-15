@@ -194,6 +194,13 @@ export function Sidebar() {
                   const nextIndex = (modes.indexOf(mode) + 1) % modes.length
                   setMode(modes[nextIndex])
                 }}
+                aria-label={
+                  mode === 'collapsed'
+                    ? 'Enable auto-expand'
+                    : mode === 'auto'
+                      ? 'Expand sidebar'
+                      : 'Collapse sidebar'
+                }
                 className="w-8 h-8 flex items-center justify-center shrink-0 rounded-lg transition-colors relative group hover:bg-sidebar-accent cursor-pointer"
               >
                 <span className="absolute inset-0 flex items-center justify-center group-hover:opacity-0 transition-opacity">
@@ -233,6 +240,13 @@ export function Sidebar() {
                 const nextIndex = (modes.indexOf(mode) + 1) % modes.length
                 setMode(modes[nextIndex])
               }}
+              aria-label={
+                mode === 'expanded'
+                  ? 'Collapse sidebar'
+                  : mode === 'auto'
+                    ? 'Expand sidebar'
+                    : 'Enable auto-expand'
+              }
               className="p-1.5 rounded-md transition-colors hover:bg-sidebar-accent shrink-0"
               style={{ opacity: isOpen ? 1 : 0, transition: 'all 0.3s ease' }}
             >
@@ -274,6 +288,7 @@ export function Sidebar() {
           ) : (
             <Tooltip content="Search (Ctrl+K)" position="right">
               <button
+                aria-label="Search"
                 onClick={() => window.dispatchEvent(new CustomEvent('show-search'))}
                 className={cn(
                   'flex items-center py-2 rounded-lg text-sm font-medium transition-all duration-300',
@@ -340,6 +355,7 @@ export function Sidebar() {
                       <Tooltip content={item.label} position="right">
                         <Link
                           to={item.href}
+                          aria-label={item.label}
                           className={cn(
                             'flex items-center py-2 rounded-lg text-sm font-medium transition-all duration-300',
                             'hover:bg-sidebar-accent hover:text-sidebar-accent-foreground',
@@ -422,6 +438,8 @@ export function Sidebar() {
               <div className="flex items-center gap-1 bg-sidebar-accent rounded-lg p-1">
                 <button
                   onClick={() => setDarkMode(true)}
+                  aria-label="Dark mode"
+                  aria-pressed={isDark && !isOled}
                   className={cn(
                     'p-1.5 rounded-md transition-colors',
                     isDark && !isOled && 'bg-background text-foreground'
@@ -431,6 +449,8 @@ export function Sidebar() {
                 </button>
                 <button
                   onClick={() => setDarkMode(false)}
+                  aria-label="Light mode"
+                  aria-pressed={!isDark}
                   className={cn(
                     'p-1.5 rounded-md transition-colors',
                     !isDark && 'bg-background text-foreground'
@@ -443,6 +463,8 @@ export function Sidebar() {
                     setDarkMode(true)
                     setOledMode(!isOled)
                   }}
+                  aria-label="OLED mode"
+                  aria-pressed={isOled}
                   className={cn(
                     'p-1.5 rounded-md transition-colors',
                     isOled && 'bg-background text-foreground'
@@ -456,6 +478,7 @@ export function Sidebar() {
                 <Tooltip content="Log Out" position="right">
                   <button
                     onClick={handleLogout}
+                    aria-label="Log Out"
                     className="p-2 rounded-lg hover:bg-sidebar-accent transition-colors text-destructive"
                   >
                     <LogOut className="w-4 h-4" />
@@ -479,6 +502,7 @@ export function Sidebar() {
             >
               <button
                 onClick={() => setDarkMode(!isDark)}
+                aria-label={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
                 className="p-2 rounded-lg hover:bg-sidebar-accent transition-colors"
               >
                 {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
@@ -487,6 +511,7 @@ export function Sidebar() {
             <Tooltip content="Profile" position="right">
               <Link
                 to="/settings/profile"
+                aria-label="Profile"
                 className="rounded-lg hover:bg-sidebar-accent transition-colors"
               >
                 {avatarUrl ? (
@@ -503,6 +528,7 @@ export function Sidebar() {
             <Tooltip content="Log Out" position="right">
               <button
                 onClick={handleLogout}
+                aria-label="Log Out"
                 className="p-2 rounded-lg hover:bg-sidebar-accent transition-colors text-destructive"
               >
                 <LogOut className="w-4 h-4" />
@@ -525,6 +551,7 @@ export function Sidebar() {
               <Link
                 key={item.href}
                 to={item.href}
+                aria-label={item.label}
                 className={cn(
                   'flex flex-1 items-center justify-center gap-1.5 px-2 h-full rounded-full transition-colors duration-150',
                   isActive(item.href)
@@ -543,6 +570,7 @@ export function Sidebar() {
           {/* Center menu button - extends above dock */}
           <button
             onClick={() => setShowMore(true)}
+            aria-label="Open menu"
             className="relative mx-2 shrink-0 flex items-center justify-center w-15 h-15 rounded-2xl bg-primary text-primary-foreground shadow-lg shadow-primary/40 transition-shadow duration-200 hover:shadow-primary/60 hover:shadow-xl"
           >
             <NukeLabLogo size={35} className="text-primary-foreground" />
