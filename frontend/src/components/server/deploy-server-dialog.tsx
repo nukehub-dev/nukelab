@@ -551,6 +551,7 @@ export function DeployServerDialog({
                       <span className="text-xs text-muted-foreground whitespace-nowrap">Size:</span>
                       <Input
                         type="number"
+                        aria-label="Volume size in GB"
                         min={1}
                         max={500}
                         value={mount.max_size_gb}

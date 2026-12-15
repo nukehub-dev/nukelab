@@ -420,13 +420,16 @@ export function NotificationCenter({ variant = 'default' }: NotificationCenterPr
             'flex items-center gap-1.5 px-3 h-full rounded-full transition-colors duration-150 overflow-visible',
             isOpen ? 'text-primary' : 'text-muted-foreground hover:text-foreground'
           )}
-          aria-label="Notifications"
+          aria-label={unreadCount > 0 ? `Alerts, ${unreadCount} unread` : 'Alerts'}
           aria-expanded={isOpen}
         >
           <span className="relative">
             <Bell className="w-5 h-5" />
             {unreadCount > 0 && (
-              <span className="absolute -top-2 -right-2 min-w-[16px] px-1 bg-destructive text-destructive-foreground text-[10px] font-bold rounded-full flex items-center justify-center border-2 border-background">
+              <span
+                aria-hidden="true"
+                className="absolute -top-2 -right-2 min-w-[16px] px-1 bg-destructive text-destructive-foreground text-[10px] font-bold rounded-full flex items-center justify-center border-2 border-background"
+              >
                 {unreadCount > 99 ? '99+' : unreadCount}
               </span>
             )}
@@ -441,12 +444,15 @@ export function NotificationCenter({ variant = 'default' }: NotificationCenterPr
             'relative p-2 rounded-xl transition-all duration-200 shrink-0',
             'bg-primary/10 text-primary'
           )}
-          aria-label="Notifications"
+          aria-label={unreadCount > 0 ? `Notifications, ${unreadCount} unread` : 'Notifications'}
           aria-expanded={isOpen}
         >
           <Bell className="w-5 h-5" />
           {unreadCount > 0 && (
-            <span className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 bg-destructive text-destructive-foreground text-[10px] font-bold rounded-full flex items-center justify-center border-2 border-sidebar">
+            <span
+              aria-hidden="true"
+              className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 bg-destructive text-destructive-foreground text-[10px] font-bold rounded-full flex items-center justify-center border-2 border-sidebar"
+            >
               {unreadCount > 99 ? '99+' : unreadCount}
             </span>
           )}
@@ -460,12 +466,15 @@ export function NotificationCenter({ variant = 'default' }: NotificationCenterPr
               'relative p-2 rounded-xl transition-all duration-200 shrink-0',
               'hover:bg-sidebar-accent text-sidebar-foreground'
             )}
-            aria-label="Notifications"
+            aria-label={unreadCount > 0 ? `Notifications, ${unreadCount} unread` : 'Notifications'}
             aria-expanded={isOpen}
           >
             <Bell className="w-5 h-5" />
             {unreadCount > 0 && (
-              <span className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 bg-destructive text-destructive-foreground text-[10px] font-bold rounded-full flex items-center justify-center border-2 border-sidebar">
+              <span
+                aria-hidden="true"
+                className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 bg-destructive text-destructive-foreground text-[10px] font-bold rounded-full flex items-center justify-center border-2 border-sidebar"
+              >
                 {unreadCount > 99 ? '99+' : unreadCount}
               </span>
             )}

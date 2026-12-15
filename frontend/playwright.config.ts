@@ -14,7 +14,22 @@ export default defineConfig({
   retries: process.env.CI ? 2 : 0,
   // The real stack shares container capacity; keep one browser worker.
   workers: 1,
-  reporter: 'list',
+  // In CI also emit HTML and machine-readable JSON reports. The JSON report
+  // feeds scripts/report-flakes.mjs (retry-then-pass flake listing); CI jobs
+  // must not pass --reporter so this config stays authoritative.
+  reporter: process.env.CI
+    ? [
+        ['list'],
+        ['html', { open: 'never' }],
+        [
+          'json',
+          {
+            outputFile:
+              process.env.PLAYWRIGHT_JSON_OUTPUT_FILE || 'test-results/playwright-results.json',
+          },
+        ],
+      ]
+    : 'list',
   use: {
     baseURL: BASE_URL,
     trace: 'on-first-retry',

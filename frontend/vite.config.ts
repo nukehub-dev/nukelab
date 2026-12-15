@@ -36,10 +36,17 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
-    sourcemap: true,
+    // Hidden maps are emitted for tooling but never referenced by the built
+    // JS, and the frontend image deletes them before copying dist (see
+    // Dockerfile), so sourcemaps do not ship to browsers or the image.
+    sourcemap: 'hidden',
+    // Warn past the largest current chunk class (entry/shared ~370 kB in
+    // the 2.5.0 baseline); scripts/check-bundle-size.mjs holds the budgets.
+    chunkSizeWarningLimit: 400,
   },
   test: {
     // Unit tests only; Playwright e2e specs live in e2e/ and run via `npm run test`.
-    include: ['src/**/*.test.{ts,tsx}'],
+    // scripts/*.test.mjs cover the bundle-budget and flake-report parsers.
+    include: ['src/**/*.test.{ts,tsx}', 'scripts/**/*.test.mjs'],
   },
 })

@@ -172,6 +172,32 @@ docker stats --format "table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}"
 | CPU (backend) | < 50% | 50-80% | > 80% |
 | Memory growth (endurance) | Flat | Slow rise | Steep rise |
 
+## Revalidation Results
+
+Most recent revalidation of the smoke and baseline profiles (Locust
+profiles as defined in `scripts/run-load-tests.sh`). Stress, spike,
+endurance, connection, and k6 profiles were not rerun.
+
+| Date | Target | Profile | Users / duration | Requests | Failures | Median | p95 | p99 | vs thresholds above |
+|---|---|---|---|---|---|---|---|---|---|
+| 2026-12-15 | Running local dev stack, backend direct on the compose network (release images) | smoke | 1 / 60s | 10 | 0 (0%) | 8 ms | 34 ms | 34 ms | Within |
+| 2026-12-15 | Running local dev stack, backend direct on the compose network (release images) | baseline | 50 / 5m | 2,657 | 0 (0%) | 8 ms | 16 ms | 29 ms | Within |
+
+Run notes for 2026-12-15: 100 seeded `loadtest_*` users and a pre-generated
+token pool (the script's seeding/token steps), then the Locust container
+against `http://backend:8000` with the profile shapes from
+`run-load-tests.sh` (smoke: 1 user/60s; baseline: 50 users ramped at 5/s
+for 5m; AnonymousUser + RegularUser). The script's backend-recreate steps
+(rate-limit overlay) were not applied because the target was an already
+running shared stack that must not be restarted; login rate limits were
+bypassed by the token pool as in the scripted flow. Baseline endpoint mix:
+`GET /api/servers` 951 requests (p95 16 ms), `GET /api/environments` 521
+(p95 12 ms), `GET /health` 494 combined (p95 6 ms), `GET /api/auth/me` 318
+(p95 20 ms), `GET /api/credits/` 310 (p95 20 ms), `POST /api/servers`
+(spawn) 63 (p95 23 ms), all with zero failures. Aggregate throughput was
+~8.9 requests/s at the 50-user shape (think-time dominated). Raw CSV/HTML
+reports from this run were generated under `reports/` (git-ignored).
+
 ## Troubleshooting
 
 **"Login failures" in load test**

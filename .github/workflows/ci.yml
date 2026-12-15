@@ -172,6 +172,13 @@ jobs:
         working-directory: ./frontend
         run: npm run build
 
+      # Report-only for this release: scripts/check-bundle-size.mjs warns on
+      # over-budget chunks but exits 0. Use bundle:check:enforce in CI later
+      # once the budgets have soaked.
+      - name: Bundle size check (report-only)
+        working-directory: ./frontend
+        run: npm run bundle:check
+
   test-frontend-unit:
     name: Test Frontend Unit
     runs-on: ubuntu-latest
@@ -408,7 +415,25 @@ jobs:
           TEST_ADMIN_PASSWORD: admin123
           E2E_VOLUME_BACKUP_HOST_PATH: ${{ runner.temp }}/nukelab-volume-backups
           PLAYWRIGHT_HTML_OPEN: never
-        run: npx playwright test --reporter=list,html --grep-invert "@workspace|@vite-only|@jobs-runtime"
+        # Reporters come from playwright.config.ts in CI (list + html + json);
+        # the JSON report feeds the flake listing below.
+        run: npx playwright test --grep-invert "@workspace|@vite-only|@jobs-runtime"
+
+      - name: Report flakes (non-blocking)
+        if: always()
+        working-directory: ./frontend
+        run: |
+          node scripts/report-flakes.mjs --input test-results/playwright-results.json --output flake-report.md
+          cat flake-report.md >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload flake report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-flakes-browser
+          path: frontend/flake-report.md
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: Collect stack logs
         if: failure()
@@ -564,7 +589,23 @@ jobs:
           TEST_ADMIN_PASSWORD: admin123
           E2E_VOLUME_BACKUP_HOST_PATH: ${{ runner.temp }}/nukelab-volume-backups
           PLAYWRIGHT_HTML_OPEN: never
-        run: npx playwright test --reporter=list,html --grep "@workspace"
+        run: npx playwright test --grep "@workspace"
+
+      - name: Report flakes (non-blocking)
+        if: always()
+        working-directory: ./frontend
+        run: |
+          node scripts/report-flakes.mjs --input test-results/playwright-results.json --output flake-report.md
+          cat flake-report.md >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload flake report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-flakes-workspace
+          path: frontend/flake-report.md
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: Collect stack logs
         if: failure()
@@ -746,7 +787,23 @@ jobs:
           TEST_ADMIN_USERNAME: admin
           TEST_ADMIN_PASSWORD: admin123
           PLAYWRIGHT_HTML_OPEN: never
-        run: npx playwright test --reporter=list,html --grep "@jobs-runtime"
+        run: npx playwright test --grep "@jobs-runtime"
+
+      - name: Report flakes (non-blocking)
+        if: always()
+        working-directory: ./frontend
+        run: |
+          node scripts/report-flakes.mjs --input test-results/playwright-results.json --output flake-report.md
+          cat flake-report.md >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload flake report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-flakes-jobs
+          path: frontend/flake-report.md
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: Collect stack logs
         if: failure()

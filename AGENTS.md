@@ -331,8 +331,11 @@ fixtures.
 
 ### CI/CD supply-chain checks
 
-The two entries in `.gitleaksignore` identify synthetic JWT fixtures in the
-isolated upgrade rehearsal's history. The scan still applies to other findings.
+The entries in `.gitleaksignore` identify synthetic JWT fixtures in the
+isolated upgrade rehearsal's history and one historic example access token
+in the deleted `docs/phase1-completion.md` (expired dev token; its
+fingerprint otherwise fails every full-history Secret Scan). The scan still
+applies to other findings.
 
 The security command supports optional supply-chain checks:
 

@@ -45,6 +45,7 @@ export function FloatingHeader({
         {backTo && (
           <Link
             to={backTo}
+            aria-label="Back"
             className="p-2 rounded-lg hover:bg-accent transition-colors shrink-0 inline-flex"
           >
             <ArrowLeft className="w-5 h-5" />

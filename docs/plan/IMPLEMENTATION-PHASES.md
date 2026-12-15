@@ -118,7 +118,7 @@ This document records the original v2.0 implementation plan and current delivery
 
 ## Phase 8: Load Testing & Performance Validation
 
-**Status**: Complete — load-testing infrastructure delivered; current performance results were not revalidated in the November code review
+**Status**: Complete — load-testing infrastructure delivered; smoke and baseline profiles revalidated on 2026-12-15 against a local dev stack with zero failures and p95 at or below 34 ms (see [load test results](../../backend/tests/load/README.md#revalidation-results)); stress, spike, and endurance profiles were not rerun
 
 - Locust + k6 hybrid setup
 - Five test profiles: smoke, baseline, stress, spike, endurance
@@ -156,7 +156,11 @@ This document records the original v2.0 implementation plan and current delivery
 
 ## Known tech debt
 
-- Continue monitoring browser test flakes in CI.
+- Continue monitoring browser test flakes in CI. Each CI browser job now
+  publishes a non-blocking retry-then-pass flake list (`playwright-flakes-*`
+  artifacts from `frontend/scripts/report-flakes.mjs` over the Playwright
+  JSON report); review repeat offenders there before considering any
+  quarantine.
 - Registry verification and portable-fingerprint matching are implemented.
   Operator registry credentials/allowlists and retention of local-only artifacts
   remain deployment responsibilities.
