@@ -157,7 +157,7 @@ When neither variable is pinned, deploys keep the source-build behavior.
 
 ## Upgrade runbook
 
-**Preferred path:** `./nukelabctl upgrade --expected-version <target>` runs
+**Preferred path:** `./nukelabctl upgrade --target-version <target>` runs
 this procedure as a detached, resumable controller job (preflight → stage →
 drain → barrier → checkpoint → migrate → readiness → open) with a durable
 record under `/var/backups/nukelab/upgrades/`; `--dry-run` previews it
@@ -842,8 +842,11 @@ BATCH_JOBS_SUBMISSION_ENABLED=true
 BATCH_JOBS_ALLOWED_USER_IDS=<owner-uuid>[,<owner-uuid>]
 ```
 
-Keep the `BATCH_JOBS_*` runtime, interval and limit values consistent across the
-backend, worker and Beat; Beat schedules using the interval settings. An empty
+Keep submission/admission caps, retry-policy bounds (`BATCH_JOBS_RETRY_*`), sweep
+bounds (`BATCH_JOBS_SWEEP_*`), and the secrets pilot settings identical on backend
+and celery-worker; on Beat only the dispatch/monitor/recovery/log-purge and
+retry-spawn intervals (`*_INTERVAL_SECONDS`) have effect — a value set only on
+Beat outside those intervals does nothing. An empty
 cohort falls back to `jobs:write_own`. Paid plans require
 `BATCH_JOBS_ALLOW_PAID_PLANS=true` and `CREDITS_ENABLED=true`; restrict the paid
 plan through its visibility/role rules. Mark the plan **Batch jobs** in Admin →
@@ -865,6 +868,17 @@ ambiguous evidence releases nothing. Safe cancellation is also available there
 for queued/starting/running jobs and keeps a started job's protection until
 verified termination.
 
+2.5.0 surfaces ride the same gates: automatic retries spawn child jobs from
+celery-worker with per-attempt holds (cancelled, expired, `recovery_required`,
+and policy failures never respawn); parameter sweeps are atomic groups whose
+members count against per-owner caps and run sequentially per volume;
+future-scheduled jobs stay dormant with no deadline or hold until activation
+revalidates them; GPU plans reserve exclusive devices at admission
+(`GPU_ENABLED`/`GPU_DEVICES` on backend+worker, `gpu_wait` when exhausted);
+multi-volume jobs hold a `job_writer` guard on every mounted volume; and the
+scoped-secrets pilot stays off until `BATCH_JOBS_SECRETS_ENABLED` and
+`WORKLOAD_SECRET_ENCRYPTION_KEYS` are set on backend+celery-worker.
+
 The full rollout, verification and drain procedure is in
 [OPERATIONS.md](OPERATIONS.md#115-batch-job-rollout-and-drain), and the lifecycle is
 documented in [BATCH-JOBS.md](../architecture/BATCH-JOBS.md).
@@ -872,6 +886,18 @@ documented in [BATCH-JOBS.md](../architecture/BATCH-JOBS.md).
 ---
 
 ## Rollback runbook
+
+**Decide by Alembic heads first.** If the live schema matches the previous
+release's verified head (the previous release can run on the live schema),
+use image-only rollback below — `./nukelabctl upgrade --rollback` performs
+exactly this path and never migrates or restores. If the heads differ, or the
+previous release cannot use the live schema, do **not** use `--rollback`:
+close ingress and restore the controller checkpoint instead
+(`./nukelabctl restore --yes --stamp <checkpoint-revision> <checkpoint>`),
+discarding writes after the checkpoint, then run the previous release's local
+and public readiness gates. The controller checkpoint lives in the upgrade
+record directory (`/var/backups/nukelab/upgrades/<ts>-<target>/checkpoint-*.dump`),
+distinct from manual `backups/pre-migrate-*.dump` snapshots.
 
 ### Image-only rollback on a compatible schema
 

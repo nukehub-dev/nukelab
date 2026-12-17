@@ -327,6 +327,10 @@ host telemetry. Set `RESOURCE_POOL_CPU`, `RESOURCE_POOL_MEMORY_MIB` and
 - `celery-worker` dispatches bounded batches (`QUEUE_DISPATCH_BATCH_SIZE`) on
   the Celery Beat interval (`QUEUE_TICK_SECONDS`). Keep Beat and the worker
   running together; queue position is ordering, not a promised start time.
+  Owner entries carry a fit-simulation estimate (shown only when the request
+  fits the currently available pool, otherwise unknown with its blocking
+  reason). Optional aging promotion (`QUEUE_AGING_*`, default off) can promote
+  long-waiting entries; set it identically on backend+celery-worker.
 - `SERVER_LAUNCH_TIMEOUT_SECONDS` is the deadline for reserved launches and
   long-running lifecycle/recovery work.
 - Owners may cancel only `pending` requests. `starting` rows are resolved from
@@ -348,7 +352,7 @@ fencing behavior.
 
 ## 11. Recovery operations and upgrades
 
-### 11.1 Upgrading to 2.3.0
+### 11.1 Release upgrades (controller-first)
 
 2.3.0 adds the `worker_heartbeats` registry, nullable `executor_id` and
 `heartbeat_at` columns on launch/backup/restore journal rows, and
@@ -356,8 +360,12 @@ fencing behavior.
 migration chain must have exactly one Alembic head; branched or mixed heads are
 unsupported.
 
-Use the release-specific migration procedure and the deployment gates in the
-[production upgrade runbook](PRODUCTION-DEPLOYMENT.md#upgrade-runbook).
+The preferred path is the shipped controller
+(`./nukelabctl upgrade --target-version <target>`, resumable phases with a
+durable record); the [production upgrade runbook](PRODUCTION-DEPLOYMENT.md#upgrade-runbook)
+documents the phases it automates, its stop conditions, and the heads-match vs
+checkpoint-restore rollback decision. Use the release-specific migration
+procedure and deployment gates there for schema-changing releases.
 Drain external traffic and stop the old API, Celery worker and Beat before
 running the migration. An old worker does not honor the new heartbeat, claim,
 mount-guard or cancellation contract. Keep launch, backup and restore work
@@ -512,7 +520,8 @@ Batch jobs are disabled for new submissions by default. Enable a pilot only
 after the normal pinned upgrade and schema migration complete:
 
 1. Confirm the database is at the current Alembic head and contains
-   `batch_jobs` and `batch_job_logs`, and that `celery-worker` plus
+   `batch_jobs` and `batch_job_logs` (plus `batch_job_groups`, `job_schedules`,
+   and `batch_job_templates` on 2.5.0), and that `celery-worker` plus
    `celery-beat` run the same image and schema as the backend.
 2. Set the pilot cohort and enable submission together:
 
@@ -525,11 +534,14 @@ after the normal pinned upgrade and schema migration complete:
    `jobs:read_own` to anyone who should keep history access. Cross-owner
    operators need `ADMIN_ACCESS` plus `jobs:read_all`; add `jobs:write_all`
    for safe cancel and proof-backed reconcile. In Admin → Plans, enable
-   **Batch jobs** on each CPU plan that should accept jobs and uncheck
-   **Servers** for job-only plans. A zero hourly cost creates a free job plan;
-   a nonzero cost requires the paid gate below. Keep the `BATCH_JOBS_*` runtime,
-   interval and limit values consistent across `backend`, `celery-worker` and
-   `celery-beat`; Beat schedules using the interval settings.
+   **Batch jobs** on each plan that should accept jobs (GPU plans included —
+   configure `GPU_ENABLED`/`GPU_DEVICES` on backend+celery-worker and confirm
+   `gpu_wait`/`gpu_unavailable` behavior) and uncheck **Servers** for job-only
+   plans. A zero hourly cost creates a free job plan; a nonzero cost requires
+   the paid gate below. Keep submission/admission caps, retry bounds
+   (`BATCH_JOBS_RETRY_*`), sweep bounds, and secrets settings identical on
+   `backend`+`celery-worker`; on `celery-beat` only the interval settings
+   (including `BATCH_JOBS_RETRY_SPAWN_INTERVAL_SECONDS`) have effect.
    Paid plans additionally require `BATCH_JOBS_ALLOW_PAID_PLANS=true` and
    `CREDITS_ENABLED=true`. Access follows the plan’s visibility/role rules;
    restrict the paid plan to the intended pilot cohort. A paid submission holds
@@ -543,9 +555,13 @@ after the normal pinned upgrade and schema migration complete:
    does not enable jobs, missing optional batch tables are reported as not
    installed, not as failure.
 4. Run one pilot job from the owner Jobs page. Confirm it uses an approved
-   zero-cost CPU plan and an owned private volume, runs as UID 65532 with no
+   zero-cost plan and an owned private volume, runs as UID 65532 with no
    network, writes output under `/work`, and records a terminal result and
-   bounded log.
+   bounded log. Scheduled submissions stay dormant (no deadline or hold) until
+   activation revalidates them; sweep members count against per-owner caps
+   atomically and run sequentially per volume; multi-volume jobs hold a
+   `job_writer` guard on every mounted volume; and the scoped-secrets pilot
+   stays off until its flag and keyring are set on backend+celery-worker.
 
 To drain or disable the pilot, set `BATCH_JOBS_SUBMISSION_ENABLED=false` and
 restart the backend. This blocks new submissions only: queued and admitted jobs

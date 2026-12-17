@@ -236,7 +236,10 @@ High-level layout; see the Child NAD Index below for domain-specific details.
   work. A nonzero plan requires `BATCH_JOBS_ALLOW_PAID_PLANS=true` and
   `CREDITS_ENABLED=true`; submission holds `ceil(rate × max_runtime / 3600)`
   credits (minimum 1), terminal proof settles actual runtime, and the unused
-  authorization is refunded. `recovery_required` retains the hold until
+  authorization is refunded. For future-scheduled jobs, submission freezes the
+  amount with `billing_state=none`; the hold is created at activation under the
+  same lock order, and cancelling a dormant paid job releases nothing.
+  `recovery_required` retains the hold until
   proof-backed reconciliation. Plans must also be marked `allow_batch_jobs`;
   job-only plans stay out of server deployment.
 - **Batch retries are separate child jobs spawned from `celery-worker`.** A

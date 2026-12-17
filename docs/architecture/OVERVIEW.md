@@ -53,11 +53,11 @@ NukeLab is a multi-user scientific computing platform. It exposes a web manageme
 - **ContainerDriver** (`backend/app/container/driver.py`) and `DockerDriver` (`aiodocker`) provide the low-level runtime abstraction selected by `CONTAINER_RUNTIME`; `ContainerClient` is a compatibility shim.
 - **ServerSpawner** (`backend/app/container/spawner.py`) coordinates higher-level server lifecycle actions (volume creation, image pulling, Traefik labels, readiness checks).
 - **Queue, launch, lifecycle, provenance, batch-job and recovery services** persist owner intent before runtime I/O, enforce admission and authorization, and reconcile uncertain outcomes.
-- **Celery workers** run background tasks: NUKE billing, server cleanup, queue dispatch, batch-job dispatch/monitoring/recovery, scheduled start/stop, notifications, maintenance windows, recovery scans, and recovery retention.
+- **Celery workers** run background tasks: NUKE billing, server cleanup, queue dispatch, batch-job dispatch/monitoring/recovery/retry-spawn, scheduled server start/stop and recurring job submission, notifications and system-webhook delivery, account/welcome email, maintenance windows, recovery scans, and recovery retention.
 
 ### Data and state layer
 
-- **PostgreSQL 17** stores users, roles, permissions, servers, environments, plans, credit transactions, audit logs, launch provenance, batch-job journals and bounded logs, recovery records and metrics history. Time-series tables are partitioned by month.
+- **PostgreSQL 17** stores users, roles, permissions, servers, environments, plans, credit transactions, audit logs, launch provenance, batch-job journals (including retry lineage, sweep groups, templates, schedules, and secret-use pins) and bounded logs, account/recovery tokens, system webhook endpoints, recovery records and metrics history. Time-series tables are partitioned by month.
 - **Redis** handles token denylist/revocation state, pub/sub, Celery broker duties, response caching, rate limits, and real-time message distribution.
 - **Private volume backups** live under an operator-configured host path that the API/workers and the trusted recovery helper reach through the same bind mount.
 

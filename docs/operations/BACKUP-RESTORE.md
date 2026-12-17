@@ -222,7 +222,12 @@ from a host timer, not from a Celery task. Shipped units live in
 `scripts/systemd/`; installing them is a one-time operator step on the host:
 
 ```bash
-# systemd (preferred): edit /opt/nukelab placeholders first if needed
+# systemd (preferred): edit the WorkingDirectory=/opt/nukelab placeholder in
+# the unit to your checkout path, and uncomment
+# Environment=NUKELAB_BACKUP_STATUS_DIR=<node-exporter textfile dir> in the
+# service if you want the nukelab_backup_last_success gauge (without it the
+# NukeLabBackupStale alert has no series and never fires). For the cron.d
+# variant, prefix NUKELAB_BACKUP_STATUS_DIR=... on the command line likewise.
 cp scripts/systemd/nukelab-backup.service \
    scripts/systemd/nukelab-backup.timer /etc/systemd/system/
 systemctl daemon-reload

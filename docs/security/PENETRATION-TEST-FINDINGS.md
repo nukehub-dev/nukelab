@@ -379,7 +379,7 @@ The repository history does not require or verify cryptographically signed commi
 
 **Evidence:**
 
-- `./scripts/security/check-signed-commits.sh --strict` reports 339 unsigned commits on the current branch.
+- `./scripts/security/check-signed-commits.sh --strict` reports the legacy unsigned commits on the current branch (historical count at finding time: 339); CI since 2.5.0 checks only the event range (PR base..head, push before..after), excluding legacy history while remaining advisory.
 - No branch protection rule enforces signed commits.
 
 **Impact:**

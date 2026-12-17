@@ -114,7 +114,13 @@ Locations: `backend/app/services/server_queue_service.py`,
 `batch_job_service.py`, `batch_job_admission_service.py`,
 `batch_job_dispatch_service.py`, `batch_job_runtime.py`,
 `batch_job_monitor.py`, `batch_job_finalizer.py`,
-`batch_job_reconciliation.py`.
+`batch_job_reconciliation.py`, `batch_job_retry_service.py`,
+`batch_job_template_service.py`, `job_schedule_service.py`,
+`schedule_cron.py`, `schedule_history_service.py`, `job_input_volumes.py`,
+`job_output_evidence.py`, `gpu_allocator.py`, `workload_secret_service.py`,
+`system_webhook_service.py`, `account_token_service.py`,
+`two_factor_service.py`, `onboarding_service.py`, `server_pause_service.py`,
+`server_snapshot_service.py`.
 
 Responsibilities:
 
@@ -129,11 +135,17 @@ Responsibilities:
 - Record the verified launch revision and sanitized manifest, validate
   recreation/import against current authorization and catalog state, and
   verify registry digests/platform identity for admin-approved revisions.
-- Capture and restore private volume archives through the trusted helper with
-  storage budgets, retention pins and writer exclusion.
-- Admit one noninteractive batch job against the same resource pools and an
-  exclusive `job_writer` volume guard, run it in a hardened no-network
-  container, and monitor/recover it without a second create or TTL takeover.
+- Capture and restore volume archives through the trusted helper (private, or
+  detached workspace-shared under read-write eligibility) with storage budgets,
+  retention pins and writer exclusion.
+- Admit one noninteractive batch job — single-run, scheduled/recurring, sweep
+  member, retry child, or template submission — against the same resource pools
+  and exclusive per-volume `job_writer` guards (plus exclusive GPU devices for
+  GPU plans), run it in a hardened no-network container, and monitor/recover it
+  without a second create or TTL takeover. Automatic retries spawn new child
+  jobs from a finalization-stamped intent with per-attempt holds; scoped
+  workload secrets (flag-off pilot) deliver one pinned credential file just
+  before start.
 - Publish bounded recovery metrics and deduplicated owner notifications.
 
 ### Volume recovery helper
@@ -176,8 +188,24 @@ Responsibilities:
 - Send notifications (in-app, email, WebSocket)
 - Execute maintenance window enable/disable
 - Dispatch durable queue batches and reconcile expired or uncertain launches
-- Dispatch, monitor and recover single-run batch jobs and retry bounded cleanup
+- Dispatch, monitor and recover single-run batch jobs (including spawning due
+  retry attempts), fire scheduled server actions and recurring job submissions,
+  and retry bounded cleanup
+- Deliver system-webhook and account/welcome email messages
 - Run periodic cleanup, recovery retention and health tasks
+
+Host and release tooling (not containers): the shipped
+`./nukelabctl upgrade` controller automates the pinned-release cutover phases
+against the read-only `doctor` verifiers; tagged releases keyless-Cosign-sign
+every image by digest beside provenance/SBOM attestations; host systemd/cron
+units in `scripts/systemd/` schedule verified retained database backups; and
+weekly environment-image rebuild/scan jobs report through a tracked issue.
+Durable onboarding state, starter-default resolution, and the activation
+report live in `onboarding_service.py`; the notification catalogue's single
+source of truth is `notification_service.EVENT_KEYS`, mirrored by the frontend
+settings defaults. Explicit fail-closed audit pockets (plans, user
+administration, webhooks, workload secrets, admin jobs) complement the generic
+audit middleware.
 
 ### NukeIDE container
 

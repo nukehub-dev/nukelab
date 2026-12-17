@@ -96,11 +96,12 @@ This document records the original v2.0 implementation plan and current delivery
 
 - GitHub repository enforcement: `CI Gate`/`Security Gate` required checks, protected signed tags, and signed-commit enforcement are maintainer-owned settings
 - Podman parity: registry pulls, hardening and crash recovery are verified on Docker 29.9.2; Podman remains untested
-- The deployment verifier and isolated upgrade rehearsal are implemented.
-  Operators perform the cutover and rollback using the
-  [production runbook](../operations/PRODUCTION-DEPLOYMENT.md#upgrade-runbook).
-  Automated traffic switching is deferred.
-- 2.4.0 batch-job rollout: target-storage load measurements, private-volume recovery, full application cutover, and registry `preload_only` verification remain (tracked in [ROADMAP.md](ROADMAP.md))
+- The deployment verifier, isolated upgrade rehearsal, and the shipped
+  `./nukelabctl upgrade` controller are implemented: the controller automates
+  the cutover phases (detached, resumable, cross-phase lock), and the manual
+  [production runbook](../operations/PRODUCTION-DEPLOYMENT.md#upgrade-runbook)
+  remains the reference and fallback. Automated traffic switching is deferred.
+- Batch-job rollout: target-storage load measurements, private-volume recovery, real-GPU smoke, secrets-pilot staging enablement, Podman CDI/pause verification, and registry `preload_only` verification remain (tracked in [ROADMAP.md](ROADMAP.md))
 - Scheduled base-image digest refresh: the weekly review opens or updates a tracked issue, but updating digests remains a reviewed pull request
 
 ## Phase 7: Production Hardening — Quick Wins
@@ -164,7 +165,8 @@ This document records the original v2.0 implementation plan and current delivery
 - Registry verification and portable-fingerprint matching are implemented.
   Operator registry credentials/allowlists and retention of local-only artifacts
   remain deployment responsibilities.
-- Traffic cutover and rollback require an operator. The read-only verifier
-  checks local and public readiness during the documented procedure.
+- Traffic cutover and rollback require an operator. The shipped upgrade
+  controller automates the phases; the read-only verifiers check local and
+  public readiness during the documented procedure.
 
 Security findings live in [PENETRATION-TEST-FINDINGS.md](../security/PENETRATION-TEST-FINDINGS.md) and [PENETRATION-TEST-REMEDIATION.md](../security/PENETRATION-TEST-REMEDIATION.md).

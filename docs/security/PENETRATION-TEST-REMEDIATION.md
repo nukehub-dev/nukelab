@@ -29,7 +29,7 @@
 | PENT-NKL-017 | Volume deletion mistook runtime failure for absence | Backend Eng | 2026-11-18 | Carried | `backend/tests/security/test_volume_mutation_exclusion.py`, `backend/tests/container/test_docker_driver_coverage.py` | Daemon 404/error handling and retained guard/metadata/quota passed (23 + 101 tests); isolated real-daemon failure drill remains carried |
 | PENT-NKL-018 | Queue-admitted containers bypassed runtime hardening settings | Backend Eng | 2026-11-18 | Carried | `compose.yml`, `frontend/e2e/combined-recovery.spec.ts`, `backend/tests/security/test_container_isolation.py` | Static parity for 48 spawn/runtime keys, settings-default regression and a live queue-admitted container inspection passed (uid 65532, CapDrop ALL, read-only rootfs, no-new-privileges); individual scheduled/health-restart spawn inspection remains carried |
 | PENT-NKL-019 | Admin bulk lifecycle bypassed cross-user grant and audit | Backend Eng | 2026-11-18 | Closed | `backend/app/api/admin.py`, `backend/tests/security/test_admin_bulk_authorization.py` | Limited admin rejected before lifecycle; reason, audit and owner notification verified (3 + 105 tests) |
-| PENT-NKL-020 | Malformed batch pilot allowlist widened submission eligibility | Backend Eng | Before 2.4.0 | Carried | `backend/app/config.py`, `backend/tests/security/test_job_ownership.py` | Configuration validates every UUID in a nonblank allowlist. Confirm API, worker and Beat startup on staging |
+| PENT-NKL-020 | Malformed batch pilot allowlist widened submission eligibility | Backend Eng | Before staging pilot enablement | Carried | `backend/app/config.py`, `backend/tests/security/test_job_ownership.py` | Configuration validates every UUID in a nonblank allowlist. Confirm API, worker and Beat startup on staging |
 
 ---
 
@@ -126,11 +126,11 @@ To close PENT-NKL-007, every maintainer must sign commits and the `main` branch 
 
 ### Historical commits
 
-The 339 unsigned commits already on `main` cannot be re-signed without rewriting history. Once enforcement is enabled, only *new* commits pushed to `main` or merged via PR must be signed. The CI job `signed-commits-check` in `.github/workflows/security.yml` is configured with `continue-on-error: true` during the transition; remove that line once enforcement is active.
+Legacy unsigned commits on `main` cannot be re-signed without rewriting history, so CI now checks only the event range (PR base..head, push before..after), excluding legacy history by construction. The CI job `signed-commits-check` in `.github/workflows/security.yml` remains advisory (`continue-on-error: true`) during the transition; remove that line once signing adoption and branch protection are active.
 
 ---
 
-**Pending:** PENT-NKL-007 (commit signing process) and the carried live-runtime steps for PENT-NKL-014, PENT-NKL-015, PENT-NKL-017 and PENT-NKL-018. Their deterministic/static retests pass; the exact unproven step is recorded in each finding detail. PENT-NKL-016, PENT-NKL-019 and the base-image digest pinning fix are closed; the strict `Base Image Pinning` workflow job is part of `Security Gate`, and merge blocking begins when the maintainer requires `Security Gate` in branch protection.
+**Pending:** PENT-NKL-007 (commit signing process) and the carried live-runtime steps for PENT-NKL-014, PENT-NKL-015, PENT-NKL-017, PENT-NKL-018 and PENT-NKL-020 (staging startup check). Their deterministic/static retests pass; the exact unproven step is recorded in each finding detail. PENT-NKL-016, PENT-NKL-019 and the base-image digest pinning fix are closed; the strict `Base Image Pinning` workflow job is part of `Security Gate`, and merge blocking begins when the maintainer requires `Security Gate` in branch protection.
 
 ## Lifecycle status observation fencing
 

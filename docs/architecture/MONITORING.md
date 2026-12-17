@@ -362,7 +362,7 @@ The critical route fans out to both email and a webhook POST to
 `ALERTMANAGER_WEBHOOK_URL` (set it to your paging/chat bridge); point it at a
 real endpoint before relying on webhook delivery.
 
-Included alert rules live in `monitoring/prometheus/rules/nukelab.generated.yml`, generated from `monitoring/prometheus/rules/nukelab.yml.tpl` by `scripts/generate-prometheus-config.sh`. Edit the template and run `./scripts/generate-prometheus-config.sh` (or `./nukelabctl start`, which regenerates configs automatically) rather than editing the generated file directly.
+Included alert rules (19 shipped rules) live in `monitoring/prometheus/rules/nukelab.generated.yml`, generated from `monitoring/prometheus/rules/nukelab.yml.tpl` by `scripts/generate-prometheus-config.sh`. Separately, the application itself emits signed system webhooks for job/server/recovery/alert events to admin-configured endpoints (`/admin/webhooks`) — an application-integration surface, distinct from this Alertmanager paging webhook. Edit the template and run `./scripts/generate-prometheus-config.sh` (or `./nukelabctl start`, which regenerates configs automatically) rather than editing the generated file directly.
 
 | Alert | Trigger |
 |-------|---------|

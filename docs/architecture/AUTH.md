@@ -47,6 +47,14 @@ Provider redirects to /api/auth/oauth/callback
 FastAPI validates authorization code + PKCE
   |
   v
+When an ID token was issued and a JWKS endpoint is known, the ID token's
+signature, issuer, audience, expiry, and nonce are verified against the
+provider JWKS and failures are rejected (fail-closed); with no JWKS endpoint
+it warns and falls back to authenticated userinfo. Email-based account
+linking requires the `email_verified` claim; `users.oauth_provider` stores
+the real issuer/provider identifier.
+  |
+  v
 FastAPI fetches user info and issues local JWT
   |
   v
@@ -54,6 +62,36 @@ Client stores tokens and uses them for API calls
 ```
 
 OAuth configuration supports OIDC Discovery via `OAUTH_DISCOVERY_URL`, or manual endpoint configuration. PKCE is enabled by default.
+
+## Account recovery and email verification
+
+`POST /api/auth/password-reset/request` is enumeration-safe (identical
+response whether or not an account exists, rate-limited) and emails a
+single-use, expiring, hashed token (`account_tokens`, delivery by the
+celery-worker's `send_account_email` task after commit; delivery failure never
+changes the response). `POST /api/auth/password-reset/confirm` consumes the
+token, sets the password, and revokes the user's refresh tokens and
+access-token cutoff. Admins can issue a reset for a user
+(`POST /api/users/{id}/password-reset`, reason required, email-only delivery).
+Email verification uses the same token shape (`/auth/email-verification/*`,
+and re-verification issued on email change); verification status is
+informational and never gates login.
+
+## TOTP two-factor authentication
+
+Users may enroll an authenticator app (`POST /auth/2fa/enroll|confirm`,
+`GET /auth/2fa/status`, `DELETE /auth/2fa` with current-password or live-code
+confirmation): the secret is stored Fernet-encrypted, and eight single-use
+recovery codes are shown once and stored as SHA-256 hashes. Password login
+for an enrolled user returns a five-minute purpose-scoped pending token
+instead of a session; `POST /auth/2fa/verify` exchanges a fresh code (replayed
+steps rejected) or an unused recovery code for the full token pair, and is
+rate-limited. `AUTH_REQUIRE_2FA_FOR_ADMINS=true` extends this to
+`ADMIN_ACCESS` users: password login without confirmed TOTP returns a
+setup-required pending challenge that must enroll and confirm before a session
+is issued (never a lockout), and voluntary disable is blocked for admins while
+the policy is on. The OAuth callback path is not TOTP-gated in this release;
+OAuth-only accounts disable with a live TOTP code instead of a password.
 
 ## JWT design
 
@@ -110,7 +148,9 @@ admin:access            - Open the administration area
 
 API-token scopes are a separate vocabulary (`servers:read`, `servers:start`,
 `servers:stop`, `servers:delete`, `servers:manage`, `volumes:read`,
-`volumes:manage`, etc.) defined in `app/api/tokens.py`. A token request must
+`volumes:manage`, `jobs:read`, `jobs:submit`, `jobs:cancel`, etc.) defined in
+`app/api/tokens.py` (mirrored by the frontend token scope list). Owner batch-job
+routes accept scoped tokens; admin job routes remain JWT-only. A token request must
 satisfy both its scopes and the owner's RBAC permissions.
 
 ## NukeIDE container access

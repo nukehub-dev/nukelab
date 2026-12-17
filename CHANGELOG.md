@@ -16,6 +16,20 @@ section.
 
 ### Added
 
+- First-run onboarding: durable per-user checklist state (plan/environment/
+  volume/launch/open checked from real signals, dismissible/reopenable),
+  starter plan/environment defaults resolved server-side (exactly one eligible
+  starter wins, stale saved defaults fall back), a `/getting-started`
+  quick-start page, a best-effort welcome email on account creation, and an
+  admin activation report (`GET /admin/analytics/activation`: started/opened
+  percentages and median time-to-first-start by registration cohort).
+- Environment image assurance: the workspace browser lane now live-smoke-tests
+  the `dev` image and a workspace server composed with a fixture toolchain
+  (manifest values asserted in-runtime), `toolchain-manifest-smoke.sh` asserts
+  the conda-base manifest generator output, and a scheduled Environment Image
+  Scan Trivy-scans all four environment images and reports findings in one
+  tracked issue.
+
 - Saved job templates: owners can save a reusable batch-job payload (revision,
   plan, volumes, command, declared outputs, retry policy, and logical workload
   secret) from the new-job dialog via “Save as template”, list/use/delete them

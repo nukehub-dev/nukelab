@@ -27,4 +27,4 @@ All directories under `services/`.
 ## Child NAD Index
 
 - `auth-sidecar/AGENTS.md` — Go-based authentication sidecar.
-- `volume-helper/AGENTS.md` — Bounded offline private-volume archive capture and restore.
+- `volume-helper/AGENTS.md` — Bounded offline detached-volume archive capture and restore (private or workspace-shared per backend eligibility).
