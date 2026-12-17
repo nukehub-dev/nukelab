@@ -2,7 +2,7 @@
 
 This document records the original v2.0 implementation plan and current delivery status. Phases 1–5 and 7–10 are complete. Phase 6 (Kubernetes/production hardening) remains partially deferred.
 
-**Last code review:** November 29, 2026. This review checked the capabilities below against the 2.4.0 batch-job candidate; it did not rerun benchmarks or a production deployment. See [ROADMAP.md](ROADMAP.md) for the current capability gaps.
+**Last code review:** December 17, 2026. This review checked the capabilities below against the 2.5.0 candidate (all waves merged on `feat/2.5.0`); it did not rerun benchmarks or a production deployment. See [ROADMAP.md](ROADMAP.md) for the current capability gaps.
 
 ## Phase 1: Foundation & Scaffolding
 

@@ -14,6 +14,8 @@ section.
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-17
+
 ### Added
 
 - First-run onboarding: durable per-user checklist state (plan/environment/
