@@ -259,3 +259,258 @@ async def test_paid_recurring_firing_with_insufficient_balance_is_recorded(
     runs = await JobScheduleService(db_session).list_run_history(owner, schedule.id)
     assert runs[0]["outcome"] == "failed"
     assert runs[0]["reason_code"] == "insufficient_credits"
+
+
+async def _make_input_volume(db_session, owner):
+    from app.models.volume import Volume
+
+    volume = Volume(
+        name=f"sched-input-{uuid.uuid4().hex[:12]}",
+        display_name="sched input",
+        owner_id=owner.id,
+        visibility="private",
+        status="active",
+        max_size_bytes=1024**3,
+    )
+    db_session.add(volume)
+    await db_session.commit()
+    return volume
+
+
+@pytest.mark.asyncio
+async def test_update_schedule_replaces_frozen_fields(db_session, test_user, jobs_enabled):
+    from app.models.environment_revision import EnvironmentRevision
+    from app.models.environment_template import EnvironmentTemplate
+    from app.models.server_plan import ServerPlan
+    from tests.services.test_batch_job_admission import configuration, local_identity
+
+    _, schedule = await _make_schedule(db_session, test_user)
+    # A second revision/plan/volume without re-running _make_resources
+    # (which would collide on the per-user resource quota).
+    marker = uuid.uuid4().hex[:12]
+    plan2 = ServerPlan(
+        name=f"sched-plan2-{marker}", slug=f"sched-plan2-{marker}", cpu_limit=1.0,
+        memory_limit="1g", disk_limit="2g", gpu_limit=0, cost_per_hour=0,
+        allow_batch_jobs=True, is_active=True, is_public=True,
+    )
+    template2 = EnvironmentTemplate(
+        name=f"sched-env2-{marker}", slug=f"sched-env2-{marker}",
+        image="approved:latest", tool_image=None, tool_mounts=[],
+        is_active=True, is_public=True,
+    )
+    db_session.add_all([plan2, template2])
+    await db_session.flush()
+    revision2 = EnvironmentRevision(
+        template_id=template2.id,
+        fingerprint=uuid.uuid4().hex * 2,
+        template_fingerprint=uuid.uuid4().hex * 2,
+        configuration=configuration(),
+        runtime_identity=local_identity(),
+    )
+    db_session.add(revision2)
+    volume2 = await _make_input_volume(db_session, test_user)
+    await db_session.commit()
+
+    updated = await JobScheduleService(db_session).update_schedule(
+        test_user,
+        schedule.id,
+        JobScheduleUpdateRequest(
+            name="Renamed job",
+            argv=["python", "/work/other.py"],
+            max_runtime_seconds=1200,
+            revision_id=revision2.id,
+            plan_id=plan2.id,
+            volume_id=volume2.id,
+            is_active=False,
+        ),
+    )
+    assert updated.name == "Renamed job"
+    assert updated.argv == ["python", "/work/other.py"]
+    assert updated.max_runtime_seconds == 1200
+    assert updated.revision_id == revision2.id
+    assert updated.plan_id == plan2.id
+    assert updated.volume_id == volume2.id
+    assert updated.is_active is False
+
+
+@pytest.mark.asyncio
+async def test_update_schedule_rejects_invalid_timezone_and_cron(
+    db_session, test_user, jobs_enabled
+):
+    _, schedule = await _make_schedule(db_session, test_user)
+    service = JobScheduleService(db_session)
+    with pytest.raises(JobError) as bad_tz:
+        await service.update_schedule(
+            test_user, schedule.id, JobScheduleUpdateRequest(timezone="Not/AZone")
+        )
+    assert bad_tz.value.code == "invalid_request" and bad_tz.value.field == "timezone"
+    with pytest.raises(JobError) as bad_cron:
+        await service.update_schedule(
+            test_user, schedule.id, JobScheduleUpdateRequest(cron_expression="bogus")
+        )
+    assert bad_cron.value.code == "invalid_request"
+    assert bad_cron.value.field == "cron_expression"
+
+
+@pytest.mark.asyncio
+async def test_update_schedule_input_volumes_round_trip(db_session, test_user, jobs_enabled):
+    from app.schemas.batch_job import JobInputVolume
+
+    _, schedule = await _make_schedule(db_session, test_user)
+    input_volume = await _make_input_volume(db_session, test_user)
+    service = JobScheduleService(db_session)
+
+    updated = await service.update_schedule(
+        test_user,
+        schedule.id,
+        JobScheduleUpdateRequest(
+            input_volumes=[JobInputVolume(volume_id=input_volume.id, mount_path="inputs/data")]
+        ),
+    )
+    assert len(updated.input_volumes) == 1
+    assert updated.input_volumes[0]["volume_id"] == str(input_volume.id)
+    assert updated.input_volumes[0]["mount_path"] == "inputs/data"
+
+    # Pointing the output volume at a frozen input must be refused at update
+    # time instead of failing every later firing.
+    with pytest.raises(JobError):
+        await service.update_schedule(
+            test_user, schedule.id, JobScheduleUpdateRequest(volume_id=input_volume.id)
+        )
+
+
+@pytest.mark.asyncio
+async def test_update_input_volumes_without_output_volume_is_unavailable(
+    db_session, test_user, jobs_enabled
+):
+    from app.schemas.batch_job import JobInputVolume
+
+    _, schedule = await _make_schedule(db_session, test_user)
+    stored = await db_session.get(JobSchedule, schedule.id, populate_existing=True)
+    stored.volume_id = None
+    await db_session.commit()
+    input_volume = await _make_input_volume(db_session, test_user)
+    with pytest.raises(JobError) as error:
+        await JobScheduleService(db_session).update_schedule(
+            test_user,
+            schedule.id,
+            JobScheduleUpdateRequest(
+                input_volumes=[
+                    JobInputVolume(volume_id=input_volume.id, mount_path="inputs/data")
+                ]
+            ),
+        )
+    assert error.value.code == "volume_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_delete_missing_schedule_returns_false(db_session, test_user, jobs_enabled):
+    assert await JobScheduleService(db_session).delete_schedule(test_user, uuid.uuid4()) is False
+
+
+@pytest.mark.asyncio
+async def test_get_due_schedules_returns_only_due_active_in_order(
+    db_session, test_user, jobs_enabled
+):
+    resources = await _make_resources(db_session, test_user)
+    await db_session.commit()
+    service0 = JobScheduleService(db_session)
+    due_late = await service0.create_schedule(test_user, _create_request(resources))
+    due_early = await service0.create_schedule(test_user, _create_request(resources))
+    future = await service0.create_schedule(test_user, _create_request(resources))
+    inactive = await service0.create_schedule(test_user, _create_request(resources))
+    now = datetime(2026, 1, 1, 12, 0)
+    for schedule, at, active in [
+        (due_late, datetime(2026, 1, 1, 11, 0), True),
+        (due_early, datetime(2026, 1, 1, 10, 0), True),
+        (future, datetime(2026, 1, 1, 13, 0), True),
+        (inactive, datetime(2026, 1, 1, 9, 0), False),
+    ]:
+        row = await db_session.get(JobSchedule, schedule.id, populate_existing=True)
+        row.next_run_at = at
+        row.is_active = active
+    await db_session.commit()
+
+    due = await JobScheduleService(db_session).get_due_schedules(now=now)
+    assert [s.id for s in due] == [due_early.id, due_late.id]
+
+
+@pytest.mark.asyncio
+async def test_execute_missing_schedule_row_reports_not_found(db_session, test_user, jobs_enabled):
+    ghost = JobSchedule(id=uuid.uuid4(), user_id=test_user.id)
+    outcome = await JobScheduleService(db_session).execute_schedule(ghost)
+    assert outcome == {"success": False, "error": "job_schedule_not_found"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["plan_id", "volume_id"])
+async def test_execute_with_missing_frozen_target_fails_truthfully(
+    db_session, test_user, jobs_enabled, field
+):
+    _, schedule = await _make_schedule(db_session, test_user)
+    row = await db_session.get(JobSchedule, schedule.id, populate_existing=True)
+    setattr(row, field, None)
+    await db_session.commit()
+    await _due(db_session, schedule.id)
+
+    outcome = await JobScheduleService(db_session).execute_schedule(schedule)
+    expected = "plan_unavailable" if field == "plan_id" else "volume_unavailable"
+    assert outcome["success"] is False
+    assert outcome["error"] == expected
+    stored = await db_session.get(JobSchedule, schedule.id, populate_existing=True)
+    assert stored.consecutive_failures == 1
+    assert stored.last_error == expected
+    assert stored.last_outcome == "failed"
+    count = await db_session.scalar(select(func.count()).select_from(BatchJob))
+    assert count == 0
+
+
+@pytest.mark.asyncio
+async def test_execute_submit_runtime_error_is_recorded_as_submit_failed(
+    db_session, test_user, jobs_enabled, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    from app.services.batch_job_service import BatchJobService
+
+    _, schedule = await _make_schedule(db_session, test_user)
+    await _due(db_session, schedule.id)
+    monkeypatch.setattr(
+        BatchJobService, "submit", AsyncMock(side_effect=RuntimeError("db exploded"))
+    )
+    outcome = await JobScheduleService(db_session).execute_schedule(schedule)
+    assert outcome["success"] is False
+    assert outcome["error"] == "submit_failed"
+    stored = await db_session.get(JobSchedule, schedule.id, populate_existing=True)
+    assert stored.consecutive_failures == 1
+    assert stored.last_error == "submit_failed"
+
+
+@pytest.mark.asyncio
+async def test_failed_firing_counts_occurrences_skipped_by_backoff(
+    db_session, test_user, jobs_enabled, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    from app.services.batch_job_service import BatchJobService
+
+    _, schedule = await _make_schedule(db_session, test_user, cron_expression="0 * * * *")
+    row = await db_session.get(JobSchedule, schedule.id, populate_existing=True)
+    row.next_run_at = datetime(2026, 1, 1, 10, 0)
+    row.consecutive_failures = 10  # backoff caps at 1h, skipping the 11:00 occurrence
+    row.missed_count = 0
+    await db_session.commit()
+    monkeypatch.setattr(
+        BatchJobService,
+        "submit",
+        AsyncMock(side_effect=JobError("job_limit_reached", 409)),
+    )
+    outcome = await JobScheduleService(db_session).execute_schedule(
+        row, now=datetime(2026, 1, 1, 10, 0, 30)
+    )
+    assert outcome["success"] is False
+    assert outcome["error"] == "job_limit_reached"
+    assert outcome["missed_count"] >= 1
+    stored = await db_session.get(JobSchedule, schedule.id, populate_existing=True)
+    assert stored.missed_count >= 1
+    assert stored.consecutive_failures == 11

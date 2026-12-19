@@ -489,3 +489,123 @@ class TestVerifyRateLimiterPattern:
         ]
         assert registered
         assert any(str(limit.limit) == "5 per 1 minute" for limit in registered)
+
+
+class TestTwoFactorServiceEdges:
+    """Service-level failure branches the HTTP flows do not reach."""
+
+    @pytest.mark.asyncio
+    async def test_decode_pending_token_rejects_unknown_mode_and_missing_subject(self):
+        import jwt as pyjwt
+
+        from app.services.two_factor_service import (
+            MODE_CHALLENGE,
+            PENDING_PURPOSE,
+            TwoFactorService,
+        )
+
+        bogus_mode = token_signing.create_access_token(
+            {"sub": "someone", "purpose": PENDING_PURPOSE, "totp_mode": "bogus"},
+            expires_delta=timedelta(minutes=5),
+        )
+        with pytest.raises(pyjwt.InvalidTokenError, match="Unknown two-factor pending mode"):
+            TwoFactorService.decode_pending_token(bogus_mode)
+
+        no_subject = token_signing.create_access_token(
+            {"sub": "", "purpose": PENDING_PURPOSE, "totp_mode": MODE_CHALLENGE},
+            expires_delta=timedelta(minutes=5),
+        )
+        with pytest.raises(pyjwt.InvalidTokenError, match="missing subject"):
+            TwoFactorService.decode_pending_token(no_subject)
+
+    @pytest.mark.asyncio
+    async def test_resolve_pending_user_rejects_inactive_and_unknown(self, db_session, test_user):
+        from fastapi import HTTPException
+
+        from app.services.two_factor_service import TwoFactorService
+
+        service = TwoFactorService(db_session)
+        token = service.create_pending_token(test_user, "challenge")
+        test_user.is_active = False
+        await db_session.commit()
+        with pytest.raises(HTTPException) as raised:
+            await service.resolve_pending_user(token)
+        assert raised.value.status_code == 401
+
+        ghost = token_signing.create_access_token(
+            {"sub": "no-such-user", "purpose": "totp_pending", "totp_mode": "challenge"},
+            expires_delta=timedelta(minutes=5),
+        )
+        with pytest.raises(HTTPException) as raised:
+            await service.resolve_pending_user(ghost)
+        assert raised.value.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_stage_audit_failure_is_fail_closed(self, db_session, test_user, monkeypatch):
+        from fastapi import HTTPException
+
+        from app.services import two_factor_service as tfa_module
+        from app.services.two_factor_service import TwoFactorService
+
+        def exploding_record(self, **kwargs):
+            raise RuntimeError("audit store down")
+
+        monkeypatch.setattr(tfa_module.ActivityService, "record", exploding_record)
+        with pytest.raises(HTTPException) as raised:
+            await TwoFactorService(db_session)._stage_audit("totp.enroll", test_user, {})
+        assert raised.value.status_code == 500
+        assert raised.value.detail == {"code": "audit_unavailable"}
+
+    @pytest.mark.asyncio
+    async def test_record_failure_swallows_audit_errors(self, db_session, test_user, monkeypatch):
+        from app.services import two_factor_service as tfa_module
+        from app.services.two_factor_service import TwoFactorService
+
+        def exploding_record(self, **kwargs):
+            raise RuntimeError("audit store down")
+
+        monkeypatch.setattr(tfa_module.ActivityService, "record", exploding_record)
+        # Best-effort: resolves without raising even though recording failed.
+        await TwoFactorService(db_session).record_failure(str(test_user.id))
+
+    @pytest.mark.asyncio
+    async def test_confirm_without_pending_secret_is_false(self, db_session, test_user):
+        from app.services.two_factor_service import TwoFactorService
+
+        assert test_user.totp_secret_encrypted is None
+        assert await TwoFactorService(db_session).confirm(test_user, "123456") is False
+
+    @pytest.mark.asyncio
+    async def test_confirm_with_undecryptable_secret_is_false(self, db_session, test_user):
+        from app.services.two_factor_service import TwoFactorService
+
+        test_user.totp_secret_encrypted = "not-fernet-ciphertext"
+        await db_session.commit()
+        assert await TwoFactorService(db_session).confirm(test_user, "123456") is False
+        assert not test_user.totp_enabled
+
+    @pytest.mark.asyncio
+    async def test_verify_code_not_enabled_and_undecryptable(self, db_session, test_user):
+        from app.services.two_factor_service import TwoFactorService
+
+        service = TwoFactorService(db_session)
+        assert await service.verify_code(test_user, "123456") is None
+        from datetime import UTC, datetime
+
+        test_user.totp_enabled_at = datetime.now(UTC).replace(tzinfo=None)
+        test_user.totp_secret_encrypted = "not-fernet-ciphertext"
+        await db_session.commit()
+        assert await service.verify_code(test_user, "123456") is None
+
+    @pytest.mark.asyncio
+    async def test_disable_oauth_only_user_wrong_code_refused(self, db_session, test_user):
+        from app.services.two_factor_service import TwoFactorService
+
+        service = TwoFactorService(db_session)
+        enrolled = await service.enroll(test_user)
+        assert await service.confirm(test_user, _code(enrolled["secret"])) is True
+        test_user.password_hash = None
+        await db_session.commit()
+        assert await service.disable(test_user, code=_wrong_code(enrolled["secret"])) is False
+        refreshed = await db_session.get(User, test_user.id, populate_existing=True)
+        assert refreshed.totp_enabled is True

@@ -150,3 +150,50 @@ def test_enabled_requires_flag_and_keys(monkeypatch):
     assert decrypt_secret_value(
         ciphertext, key_id=key_id, owner_id=OWNER, secret_id=SECRET, version=1
     )
+
+
+def test_parse_keyring_none_is_required_error():
+    with pytest.raises(ValueError, match="required"):
+        parse_keyring(None)
+
+
+def test_configured_keyring_malformed_setting_is_none(monkeypatch):
+    from app.core.workload_secret_encryption import configured_keyring, secrets_configured
+
+    monkeypatch.setattr(settings, "workload_secret_encryption_keys", "not-a-valid-keyring")
+    assert configured_keyring() is None
+    assert not secrets_configured()
+
+
+def test_oversized_value_rejected_at_bound():
+    from app.core.workload_secret_encryption import MAX_SECRET_VALUE_BYTES
+
+    ring = parse_keyring(f"k1:{KEY_A}")
+    with pytest.raises(ValueError, match="size bound"):
+        encrypt_secret_value(
+            "x" * (MAX_SECRET_VALUE_BYTES + 1),
+            owner_id=OWNER, secret_id=SECRET, version=1, keyring=ring,
+        )
+
+
+def test_decrypt_without_keyring_is_unavailable(monkeypatch):
+    monkeypatch.setattr(settings, "workload_secret_encryption_keys", "")
+    with pytest.raises(SecretUnavailableError):
+        decrypt_secret_value(
+            "AAAA", key_id="k1", owner_id=OWNER, secret_id=SECRET, version=1
+        )
+
+
+def test_malformed_ciphertext_fails_closed():
+    ring = parse_keyring(f"k1:{KEY_A}")
+    with pytest.raises(SecretDecryptError, match="malformed"):
+        decrypt_secret_value(
+            "!!!not-base64!!!", key_id="k1", owner_id=OWNER, secret_id=SECRET,
+            version=1, keyring=ring,
+        )
+    # Valid base64 but shorter than a nonce: still malformed, never a crash.
+    short = base64.b64encode(b"tiny").decode()
+    with pytest.raises(SecretDecryptError, match="malformed"):
+        decrypt_secret_value(
+            short, key_id="k1", owner_id=OWNER, secret_id=SECRET, version=1, keyring=ring
+        )

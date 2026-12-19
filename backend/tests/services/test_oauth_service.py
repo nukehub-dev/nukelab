@@ -696,3 +696,175 @@ class TestExtractUserDataVerification:
             assert result["issuer"] == "https://issuer.example.com/realms/x"
             fallback = svc.extract_user_data({"sub": "1"})
             assert fallback["provider"] == "discovery.example.com"
+
+
+class TestOAuthServiceEdges:
+    """Discovery/JWKS malformations, endpoint fallbacks, and PKCE."""
+
+    def _mock_settings(self, mock_settings, **overrides):
+        defaults = {
+            "oauth_client_id": "nukelab-client",
+            "oauth_client_secret": "secret",
+            "oauth_discovery_url": "",
+            "oauth_authorize_url": "",
+            "oauth_token_url": "",
+            "oauth_userdata_url": "",
+            "oauth_logout_url": "",
+            "oauth_jwks_url": "",
+            "oauth_issuer": "",
+            "oauth_callback_url": "http://localhost/callback",
+            "oauth_scope": "openid",
+            "oauth_pkce_enabled": False,
+            "oauth_provider_name": "",
+        }
+        defaults.update(overrides)
+        for key, value in defaults.items():
+            setattr(mock_settings, key, value)
+        return mock_settings
+
+    @pytest.mark.asyncio
+    async def test_discovery_non_object_document_is_ignored(self):
+        svc = OAuthService()
+        mock_response = mock.AsyncMock()
+        mock_response.json = mock.AsyncMock(return_value=["not", "an", "object"])
+        mock_response.raise_for_status = mock.Mock()
+        mock_session = mock.AsyncMock()
+        mock_session.get = mock.Mock(return_value=_make_async_context_manager(mock_response))
+        with (
+            mock.patch("app.services.oauth_service.settings") as mock_settings,
+            mock.patch("aiohttp.ClientSession", return_value=_make_async_context_manager(mock_session)),
+        ):
+            self._mock_settings(mock_settings, oauth_discovery_url="https://idp.example.com/.well-known")
+            assert await svc._load_discovery() == {}
+        assert svc._discovery_loaded is False
+
+    def test_provider_identifier_hostname_fallback(self):
+        svc = OAuthService()
+        with mock.patch("app.services.oauth_service.settings") as mock_settings:
+            self._mock_settings(
+                mock_settings, oauth_discovery_url="https://idp.example.com/.well-known"
+            )
+            assert svc.get_provider_identifier({}) == "idp.example.com"
+            assert svc.get_provider_identifier(None) == "idp.example.com"
+
+    def test_select_jwk_branches(self):
+        select_jwk = OAuthService._select_jwk
+        keys = [{"kid": "a", "kty": "RSA"}, {"kid": "b", "kty": "RSA"}]
+        assert select_jwk({"keys": keys}, "b") == keys[1]
+        assert select_jwk({"keys": keys}, "missing") is None
+        assert select_jwk({"keys": keys[:1]}, None) == keys[0]
+        assert select_jwk({"keys": keys}, None) is None
+        assert select_jwk({"keys": ["junk", keys[0]]}, None) is None
+        assert select_jwk({}, "a") is None
+
+    @pytest.mark.asyncio
+    async def test_fetch_jwks_malformed_document_rejected(self):
+        svc = OAuthService()
+        for document in ({"nope": True}, ["not-a-dict"], {"keys": "not-a-list"}):
+            mock_response = mock.AsyncMock()
+            mock_response.json = mock.AsyncMock(return_value=document)
+            mock_response.raise_for_status = mock.Mock()
+            mock_session = mock.AsyncMock()
+            mock_session.get = mock.Mock(return_value=_make_async_context_manager(mock_response))
+            with mock.patch(
+                "aiohttp.ClientSession", return_value=_make_async_context_manager(mock_session)
+            ):
+                with pytest.raises(IdTokenVerificationError, match="malformed"):
+                    await svc._fetch_jwks("https://idp.example.com/jwks", force=True)
+
+    def _verify_svc(self, mock_settings, jwks_doc):
+        svc = OAuthService()
+        svc.discovery_data = {"issuer": "https://auth.example.com", "jwks_uri": "https://auth.example.com/jwks"}
+        svc._discovery_loaded = True
+        self._mock_settings(
+            mock_settings,
+            oauth_client_id="nukelab-client",
+            oauth_discovery_url="http://discovery/.well-known",
+        )
+        mock_response = mock.AsyncMock()
+        mock_response.json = mock.AsyncMock(return_value=jwks_doc)
+        mock_response.raise_for_status = mock.Mock()
+        mock_session = mock.AsyncMock()
+        mock_session.get = mock.Mock(return_value=_make_async_context_manager(mock_response))
+        return svc, _make_async_context_manager(mock_session)
+
+    def _claims(self, **overrides):
+        claims = {
+            "sub": "user-1",
+            "iss": "https://auth.example.com",
+            "aud": "nukelab-client",
+            "exp": int(time.time()) + 3600,
+        }
+        claims.update(overrides)
+        return claims
+
+    @pytest.mark.asyncio
+    async def test_verify_unknown_kid_rejected_after_refresh(self):
+        pem, jwk = _rsa_keypair()
+        token = jwt.encode(
+            self._claims(), pem, algorithm="RS256", headers={"kid": "rotated-out-kid"}
+        )
+        with mock.patch("app.services.oauth_service.settings") as mock_settings:
+            svc, session_ctx = self._verify_svc(mock_settings, {"keys": [jwk]})
+            with mock.patch("aiohttp.ClientSession", return_value=session_ctx):
+                with pytest.raises(IdTokenVerificationError, match="Unknown ID token signing key"):
+                    await svc.verify_id_token(token)
+
+    @pytest.mark.asyncio
+    async def test_verify_invalid_signing_key_rejected(self):
+        pem, _jwk = _rsa_keypair()
+        token = jwt.encode(
+            self._claims(), pem, algorithm="RS256", headers={"kid": "test-kid"}
+        )
+        broken_jwk = {"kid": "test-kid", "kty": "oct", "k": "not-valid-key-material!!!"}
+        with mock.patch("app.services.oauth_service.settings") as mock_settings:
+            svc, session_ctx = self._verify_svc(mock_settings, {"keys": [broken_jwk]})
+            with mock.patch("aiohttp.ClientSession", return_value=session_ctx):
+                with pytest.raises(IdTokenVerificationError):
+                    await svc.verify_id_token(token)
+
+    @pytest.mark.asyncio
+    async def test_verify_issuer_falls_back_to_settings(self):
+        pem, jwk = _rsa_keypair()
+        token = jwt.encode(
+            self._claims(), pem, algorithm="RS256", headers={"kid": "test-kid"}
+        )
+        with mock.patch("app.services.oauth_service.settings") as mock_settings:
+            svc, session_ctx = self._verify_svc(mock_settings, {"keys": [jwk]})
+            # Discovery knows the JWKS URI but not the issuer; settings supply it.
+            svc.discovery_data = {"jwks_uri": "https://auth.example.com/jwks"}
+            mock_settings.oauth_issuer = "https://auth.example.com"
+            with mock.patch("aiohttp.ClientSession", return_value=session_ctx):
+                claims = await svc.verify_id_token(token)
+            assert claims["iss"] == "https://auth.example.com"
+
+    @pytest.mark.asyncio
+    async def test_exchange_code_without_token_url_raises(self):
+        svc = OAuthService()
+        with mock.patch("app.services.oauth_service.settings") as mock_settings:
+            self._mock_settings(mock_settings)
+            with pytest.raises(ValueError, match="token URL not configured"):
+                await svc.exchange_code("the-code")
+
+    @pytest.mark.asyncio
+    async def test_userinfo_without_endpoint_returns_empty(self):
+        svc = OAuthService()
+        with mock.patch("app.services.oauth_service.settings") as mock_settings:
+            self._mock_settings(mock_settings)
+            assert await svc.get_user_info("access-token") == {}
+
+    def test_generate_pkce_pair_verifies(self):
+        import base64 as _b64
+        import hashlib as _hashlib
+
+        svc = OAuthService()
+        verifier, challenge = svc.generate_pkce()
+        expected = (
+            _b64.urlsafe_b64encode(_hashlib.sha256(verifier.encode()).digest())
+            .decode()
+            .rstrip("=")
+        )
+        assert challenge == expected
+        assert len(verifier) >= 64
+        assert svc.generate_state() != svc.generate_state()
+        assert svc.generate_nonce() != svc.generate_nonce()

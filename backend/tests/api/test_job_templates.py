@@ -574,3 +574,256 @@ async def test_template_payload_submits_as_a_normal_job(
     cloned = await client.post(f"/api/jobs/{detail['id']}/clone", headers=auth(user_token), json={})
     assert cloned.status_code == 202
     assert cloned.json()["id"] != detail["id"]
+
+
+# ── Service-level error paths and full-field updates ───────────────────────────
+
+
+def _create_request(revision, plan, volume, **overrides):
+    from app.schemas.batch_job import BatchJobTemplateCreateRequest
+
+    payload = {
+        "name": "Service template",
+        "revision_id": revision.id,
+        "plan_id": plan.id,
+        "volume_id": volume.id,
+        "argv": ["python", "/work/input.py"],
+        "max_runtime_seconds": 600,
+        "outputs": ["results/out.json"],
+        "input_volumes": [],
+        "retry_policy": None,
+        "secret_id": None,
+    }
+    payload.update(overrides)
+    return BatchJobTemplateCreateRequest(**payload)
+
+
+@pytest.mark.asyncio
+async def test_create_template_secret_while_secrets_disabled(
+    db_session, test_user, enabled_jobs, monkeypatch
+):
+    from app.services.batch_job_service import JobError
+    from app.services.batch_job_template_service import BatchJobTemplateService
+
+    monkeypatch.setattr(settings, "batch_jobs_secrets_enabled", False)
+    monkeypatch.setattr(settings, "workload_secret_encryption_keys", "")
+    _, revision, plan, volume = await make_resources(db_session, test_user)
+    await db_session.commit()
+    with pytest.raises(JobError) as raised:
+        await BatchJobTemplateService(db_session).create_template(
+            test_user, _create_request(revision, plan, volume, secret_id=uuid.uuid4())
+        )
+    assert raised.value.code == "secret_unavailable"
+    assert raised.value.status_code == 503
+    assert raised.value.field == "secret_id"
+
+
+@pytest.mark.asyncio
+async def test_create_template_retry_cost_cap(db_session, test_user, enabled_jobs, monkeypatch):
+    from app.services.batch_job_service import JobError
+    from app.services.batch_job_template_service import BatchJobTemplateService
+
+    monkeypatch.setattr(settings, "batch_jobs_retry_max_total_credits_per_root", 10)
+    monkeypatch.setattr(settings, "batch_jobs_allow_paid_plans", True)
+    monkeypatch.setattr(settings, "credits_enabled", True)
+    _, revision, plan, volume = await make_resources(db_session, test_user, cost_per_hour=36)
+    await db_session.commit()
+    with pytest.raises(JobError) as raised:
+        await BatchJobTemplateService(db_session).create_template(
+            test_user,
+            _create_request(
+                revision, plan, volume,
+                retry_policy={"max_attempts": 3, "backoff_base_seconds": 0, "backoff_cap_seconds": 0},
+            ),
+        )
+    assert raised.value.code == "retry_cost_cap_exceeded"
+    assert raised.value.field == "retry_policy"
+
+
+@pytest.mark.asyncio
+async def test_update_template_all_choice_fields(db_session, test_user, enabled_jobs):
+    from app.models.environment_revision import EnvironmentRevision
+    from app.models.environment_template import EnvironmentTemplate
+    from app.schemas.batch_job import BatchJobTemplateUpdateRequest
+    from app.services.batch_job_template_service import BatchJobTemplateService
+    from tests.services.test_batch_job_admission import configuration, local_identity
+
+    _, revision, plan, volume = await make_resources(db_session, test_user)
+    volume2 = await make_volume(db_session, test_user)
+    plan2 = await make_plan(db_session)
+    template2 = EnvironmentTemplate(
+        name=f"tpl-env2-{uuid.uuid4().hex[:8]}", slug=f"tpl-env2-{uuid.uuid4().hex[:8]}",
+        image="approved:latest", tool_mounts=[], is_active=True, is_public=True,
+    )
+    db_session.add(template2)
+    await db_session.flush()
+    revision2 = EnvironmentRevision(
+        template_id=template2.id,
+        fingerprint=uuid.uuid4().hex * 2,
+        template_fingerprint=uuid.uuid4().hex * 2,
+        configuration=configuration(),
+        runtime_identity=local_identity(),
+    )
+    db_session.add(revision2)
+    await db_session.commit()
+
+    service = BatchJobTemplateService(db_session)
+    created = await service.create_template(test_user, _create_request(revision, plan, volume))
+    updated = await service.update_template(
+        test_user,
+        created.id,
+        BatchJobTemplateUpdateRequest(
+            outputs=["other/result.txt"],
+            revision_id=revision2.id,
+            plan_id=plan2.id,
+            volume_id=volume2.id,
+            retry_policy={"max_attempts": 2, "backoff_base_seconds": 5, "backoff_cap_seconds": 9},
+        ),
+    )
+    assert updated.outputs == ["other/result.txt"]
+    assert updated.revision_id == revision2.id
+    assert updated.plan_id == plan2.id
+    assert updated.volume_id == volume2.id
+    assert updated.retry_policy == {
+        "max_attempts": 2, "backoff_base_seconds": 5, "backoff_cap_seconds": 9
+    }
+
+    cleared = await service.update_template(
+        test_user, created.id, BatchJobTemplateUpdateRequest(retry_policy=None)
+    )
+    assert cleared.retry_policy is None
+
+
+@pytest.mark.asyncio
+async def test_update_template_inputs_without_output_volume(
+    db_session, test_user, enabled_jobs
+):
+    from app.models.batch_job_template import BatchJobTemplate
+    from app.schemas.batch_job import BatchJobTemplateUpdateRequest, JobInputVolume
+    from app.services.batch_job_service import JobError
+    from app.services.batch_job_template_service import BatchJobTemplateService
+
+    _, revision, plan, volume = await make_resources(db_session, test_user)
+    input_volume = await make_volume(db_session, test_user)
+    await db_session.commit()
+    service = BatchJobTemplateService(db_session)
+    created = await service.create_template(test_user, _create_request(revision, plan, volume))
+    row = await db_session.get(BatchJobTemplate, created.id, populate_existing=True)
+    row.volume_id = None
+    await db_session.commit()
+    with pytest.raises(JobError) as raised:
+        await service.update_template(
+            test_user,
+            created.id,
+            BatchJobTemplateUpdateRequest(
+                input_volumes=[JobInputVolume(volume_id=input_volume.id, mount_path="inputs/d")]
+            ),
+        )
+    assert raised.value.code == "volume_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_update_template_secret_revalidation(
+    db_session, test_user, enabled_jobs, secrets_on
+):
+    from app.schemas.batch_job import BatchJobTemplateUpdateRequest
+    from app.services.batch_job_service import JobError
+    from app.services.batch_job_template_service import BatchJobTemplateService
+
+    _, revision, plan, volume = await make_resources(db_session, test_user)
+    await db_session.commit()
+    secrets = WorkloadSecretService(db_session)
+    active = await secrets.create_secret(test_user, name="active-secret", value=SENTINEL, environment_template_id=None)
+    revoked = await secrets.create_secret(test_user, name="revoked-secret", value=SENTINEL, environment_template_id=None)
+    await secrets.revoke_secret(test_user, revoked.id)
+    await db_session.commit()
+
+    service = BatchJobTemplateService(db_session)
+    created = await service.create_template(test_user, _create_request(revision, plan, volume))
+    updated = await service.update_template(
+        test_user, created.id, BatchJobTemplateUpdateRequest(secret_id=active.id)
+    )
+    assert updated.secret_id == active.id
+
+    with pytest.raises(JobError) as raised:
+        await service.update_template(
+            test_user, created.id, BatchJobTemplateUpdateRequest(secret_id=revoked.id)
+        )
+    assert raised.value.code == "secret_unavailable"
+    assert raised.value.status_code == 422
+    # The failed update left the stored reference untouched.
+    stored = await service.get_template(test_user, created.id)
+    assert stored.secret_id == active.id
+
+
+@pytest.mark.asyncio
+async def test_update_template_cost_cap_on_policy_change(
+    db_session, test_user, enabled_jobs, monkeypatch
+):
+    from app.schemas.batch_job import BatchJobTemplateUpdateRequest
+    from app.services.batch_job_service import JobError
+    from app.services.batch_job_template_service import BatchJobTemplateService
+
+    monkeypatch.setattr(settings, "batch_jobs_retry_max_total_credits_per_root", 10)
+    monkeypatch.setattr(settings, "batch_jobs_allow_paid_plans", True)
+    monkeypatch.setattr(settings, "credits_enabled", True)
+    _, revision, plan, volume = await make_resources(db_session, test_user, cost_per_hour=36)
+    await db_session.commit()
+    service = BatchJobTemplateService(db_session)
+    created = await service.create_template(test_user, _create_request(revision, plan, volume))
+    with pytest.raises(JobError) as raised:
+        await service.update_template(
+            test_user,
+            created.id,
+            BatchJobTemplateUpdateRequest(
+                retry_policy={"max_attempts": 3, "backoff_base_seconds": 0, "backoff_cap_seconds": 0}
+            ),
+        )
+    assert raised.value.code == "retry_cost_cap_exceeded"
+
+
+@pytest.mark.asyncio
+async def test_create_template_name_race_surfaces_conflict(
+    db_session, test_user, enabled_jobs, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    from app.services.batch_job_service import JobError
+    from app.services.batch_job_template_service import BatchJobTemplateService
+
+    _, revision, plan, volume = await make_resources(db_session, test_user)
+    await db_session.commit()
+    service = BatchJobTemplateService(db_session)
+    await service.create_template(test_user, _create_request(revision, plan, volume))
+    # Simulate the race the DB constraint guards: availability pre-check is
+    # bypassed, so the unique (owner, name) index must catch the duplicate.
+    monkeypatch.setattr(service, "_require_name_available", AsyncMock())
+    with pytest.raises(JobError) as raised:
+        await service.create_template(test_user, _create_request(revision, plan, volume))
+    assert raised.value.code == "job_template_name_conflict"
+    assert raised.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_update_template_name_race_surfaces_conflict(
+    db_session, test_user, enabled_jobs, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    from app.schemas.batch_job import BatchJobTemplateUpdateRequest
+    from app.services.batch_job_service import JobError
+    from app.services.batch_job_template_service import BatchJobTemplateService
+
+    _, revision, plan, volume = await make_resources(db_session, test_user)
+    await db_session.commit()
+    service = BatchJobTemplateService(db_session)
+    first = await service.create_template(test_user, _create_request(revision, plan, volume))
+    second = await service.create_template(
+        test_user, _create_request(revision, plan, volume, name="Second template")
+    )
+    monkeypatch.setattr(service, "_require_name_available", AsyncMock())
+    with pytest.raises(JobError) as raised:
+        await service.update_template(
+            test_user, second.id, BatchJobTemplateUpdateRequest(name=first.name)
+        )
+    assert raised.value.code == "job_template_name_conflict"
