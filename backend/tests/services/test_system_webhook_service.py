@@ -762,3 +762,165 @@ def test_batch_job_webhook_keys_registered():
     assert "batch_job_cancelled" in EVENT_KEYS
     assert EVENT_KEY_MAP["batch_job_completed"] == "batch_job_completed"
     assert EVENT_KEY_MAP["batch_job_cancelled"] == "batch_job_cancelled"
+
+
+# ─── Service failure branches ───
+
+
+def test_decrypt_secret_undecryptable_returns_none():
+    from types import SimpleNamespace
+
+    assert decrypt_secret(SimpleNamespace(secret_ciphertext="not-fernet")) is None
+    assert decrypt_secret(SimpleNamespace(secret_ciphertext="")) is None
+    assert decrypt_secret(SimpleNamespace(secret_ciphertext=None)) is None
+
+
+@pytest.mark.asyncio
+async def test_create_without_actor_skips_audit(db_session, admin_user):
+    service = SystemWebhookService(db_session)
+    endpoint, _secret = await service.create_endpoint(
+        name="no-actor", url=PUBLIC_IP_URL, notify_jobs=True, actor_id=None
+    )
+    rows = (
+        await db_session.execute(
+            select(ActivityLog).where(ActivityLog.target_id == endpoint.id)
+        )
+    ).scalars().all()
+    assert rows == []
+
+
+@pytest.mark.asyncio
+async def test_create_audit_failure_rolls_back(db_session, admin_user, monkeypatch):
+    from fastapi import HTTPException
+
+    from app.services import system_webhook_service as webhook_module
+
+    def exploding_record(self, **kwargs):
+        raise RuntimeError("audit store down")
+
+    monkeypatch.setattr(webhook_module.ActivityService, "record", exploding_record)
+    service = SystemWebhookService(db_session)
+    with pytest.raises(HTTPException) as raised:
+        await service.create_endpoint(
+            name="audit-fail", url=PUBLIC_IP_URL, notify_jobs=True,
+            actor_id=str(admin_user.id), created_by=admin_user.id,
+        )
+    assert raised.value.status_code == 500
+    assert raised.value.detail == {"code": "audit_unavailable"}
+    assert await db_session.scalar(select(SystemWebhookEndpoint.id).limit(1)) is None
+
+
+@pytest.mark.asyncio
+async def test_create_without_any_family_rejected(db_session, admin_user):
+    from fastapi import HTTPException
+
+    service = SystemWebhookService(db_session)
+    with pytest.raises(HTTPException) as raised:
+        await service.create_endpoint(
+            name="silent", url=PUBLIC_IP_URL, actor_id=str(admin_user.id)
+        )
+    assert raised.value.status_code == 422
+    assert raised.value.detail == {"code": "webhook_no_events"}
+    assert await db_session.scalar(select(SystemWebhookEndpoint.id).limit(1)) is None
+
+
+@pytest.mark.asyncio
+async def test_update_endpoint_fields_and_guards(db_session, admin_user):
+    from fastapi import HTTPException
+
+    service = SystemWebhookService(db_session)
+    endpoint, _secret = await service.create_endpoint(
+        name="before", url=PUBLIC_IP_URL, notify_jobs=True, actor_id=str(admin_user.id)
+    )
+
+    updated = await service.update_endpoint(
+        endpoint.id,
+        actor_id=str(admin_user.id),
+        name="  after  ",
+        url=PUBLIC_IP_URL,
+        notify_alerts=True,
+        is_active=False,
+    )
+    assert updated.name == "after"
+    assert updated.url == PUBLIC_IP_URL
+    assert updated.notify_alerts is True
+    assert updated.is_active is False
+
+    with pytest.raises(HTTPException) as missing:
+        await service.update_endpoint(uuid.uuid4(), name="x")
+    assert missing.value.status_code == 404
+    assert missing.value.detail == {"code": "webhook_endpoint_not_found"}
+
+    # Clearing the last subscribed family is refused.
+    with pytest.raises(HTTPException) as no_events:
+        await service.update_endpoint(
+            endpoint.id, notify_jobs=False, notify_alerts=False
+        )
+    assert no_events.value.status_code == 422
+    assert no_events.value.detail == {"code": "webhook_no_events"}
+
+    with pytest.raises(HTTPException) as ssrf:
+        await service.update_endpoint(
+            endpoint.id, url="https://169.254.169.254/latest/meta-data"
+        )
+    assert ssrf.value.status_code == 422
+    assert ssrf.value.detail == {"code": "webhook_url_ssrf_blocked"}
+
+
+@pytest.mark.asyncio
+async def test_rotate_and_delete_missing_endpoint_404(db_session):
+    from fastapi import HTTPException
+
+    service = SystemWebhookService(db_session)
+    with pytest.raises(HTTPException) as rotate_raised:
+        await service.rotate_secret(uuid.uuid4())
+    assert rotate_raised.value.status_code == 404
+    with pytest.raises(HTTPException) as delete_raised:
+        await service.delete_endpoint(uuid.uuid4())
+    assert delete_raised.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_delete_endpoint_removes_row(db_session, admin_user):
+    service = SystemWebhookService(db_session)
+    endpoint, _secret = await service.create_endpoint(
+        name="deletable", url=PUBLIC_IP_URL, notify_jobs=True, actor_id=str(admin_user.id)
+    )
+    await service.delete_endpoint(endpoint.id, actor_id=str(admin_user.id))
+    assert await service.get_endpoint(endpoint.id) is None
+
+
+@pytest.mark.asyncio
+async def test_record_delivery_missing_endpoint_is_noop(db_session):
+    service = SystemWebhookService(db_session)
+    await service.record_delivery(uuid.uuid4(), success=True)  # must not raise
+
+
+@pytest.mark.asyncio
+async def test_emit_system_webhook_listing_failure_returns_zero(db_session, monkeypatch):
+    async def exploding_list(self):
+        raise RuntimeError("store down")
+
+    monkeypatch.setattr(SystemWebhookService, "list_endpoints", exploding_list)
+    monkeypatch.setattr(
+        db_session, "rollback", AsyncMock(side_effect=RuntimeError("rollback also down"))
+    )
+    assert await emit_system_webhook(db_session, "job.completed", {"x": 1}) == 0
+
+
+@pytest.mark.asyncio
+async def test_emit_server_webhook_rejects_unbounded_inputs(db_session):
+    from app.services.system_webhook_service import EVENT_SERVER_STARTED
+
+    assert (
+        await emit_server_system_webhook(db_session, "server.bogus", server_id="srv-1") == 0
+    )
+    assert (
+        await emit_server_system_webhook(db_session, EVENT_SERVER_STARTED, server_id=None) == 0
+    )
+    assert (
+        await emit_server_system_webhook(
+            db_session, EVENT_SERVER_STARTED, server_id="x" * 300
+        )
+        == 0
+    )

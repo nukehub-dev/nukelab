@@ -496,10 +496,17 @@ class ServerSnapshotService:
                 .execution_options(populate_existing=True)
             )
         )
+        snapshot_ids = [row.id for row in rows]
         await self._reset()
         items = []
-        for row in rows:
-            refreshed = await self.refresh(row)
+        for snapshot_id in snapshot_ids:
+            # Re-load per row: refresh() resets/commits the session, which
+            # expires instances loaded above; touching their attributes
+            # would lazy-load outside a greenlet and fail.
+            current = await self.db.get(ServerSnapshot, snapshot_id, populate_existing=True)
+            if current is None:
+                continue
+            refreshed = await self.refresh(current)
             items.append(refreshed.id)
         if items:
             await self._reset()

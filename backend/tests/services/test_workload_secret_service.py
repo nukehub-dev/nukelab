@@ -258,3 +258,258 @@ async def test_oversized_value_rejected(db_session, test_user):
         await make_secret(db_session, test_user, value="x" * 8193)
     assert excinfo.value.code == "invalid_request"
     assert excinfo.value.field == "value"
+
+
+# ── Validators and pin revalidation branches ───────────────────────────────────
+
+
+class TestSecretValidators:
+    @pytest.mark.parametrize("value", [None, 123, "", "nul\x00byte", "\ud800"])
+    def test_validate_secret_value_rejects(self, value):
+        from app.services.workload_secret_service import validate_secret_value
+
+        with pytest.raises(SecretError) as raised:
+            validate_secret_value(value)
+        assert raised.value.code == "invalid_request"
+        assert raised.value.field == "value"
+
+    def test_validate_secret_value_returns_utf8_bytes(self):
+        from app.services.workload_secret_service import validate_secret_value
+
+        assert validate_secret_value("héllo") == "héllo".encode("utf-8")
+
+    @pytest.mark.parametrize("name", [None, 42, "   ", "x" * 121, "bad\nname"])
+    def test_validate_secret_name_rejects(self, name):
+        from app.services.workload_secret_service import validate_secret_name
+
+        with pytest.raises(SecretError) as raised:
+            validate_secret_name(name)
+        assert raised.value.code == "invalid_request"
+        assert raised.value.field == "name"
+
+    def test_validate_secret_name_strips(self):
+        from app.services.workload_secret_service import validate_secret_name
+
+        assert validate_secret_name("  db-pass  ") == "db-pass"
+
+
+async def _pinned_job(db_session, test_user, secret):
+    _template, revision, plan, volume = await make_resources(db_session, test_user)
+    await db_session.commit()
+    detail = await BatchJobService(db_session).submit(
+        test_user,
+        uuid.uuid4().hex,
+        submit_request(revision, plan, volume, secret_id=secret.id),
+    )
+    return detail, revision
+
+
+@pytest.mark.asyncio
+async def test_validate_and_decrypt_pinned_secret(db_session, test_user):
+    from app.services.workload_secret_service import (
+        SecretPinUnavailable,
+        decrypt_pinned_secret,
+        validate_pinned_secret,
+    )
+
+    created = await make_secret(db_session, test_user)
+    detail, revision = await _pinned_job(db_session, test_user, created)
+
+    validated = await validate_pinned_secret(
+        db_session, job_id=detail.id, owner_id=test_user.id, template_id=revision.template_id
+    )
+    assert validated is not None
+    plaintext = await decrypt_pinned_secret(
+        db_session, job_id=detail.id, owner_id=test_user.id, template_id=revision.template_id
+    )
+    assert plaintext == SENTINEL.encode()
+
+    # Wrong owner is indistinguishable from every other pin failure.
+    with pytest.raises(SecretPinUnavailable):
+        await validate_pinned_secret(
+            db_session, job_id=detail.id, owner_id=uuid.uuid4(), template_id=revision.template_id
+        )
+
+    # Rotation moves current past the pin: the pinned job must fail closed.
+    await WorkloadSecretService(db_session).rotate_secret(test_user, created.id, value="rotated")
+    with pytest.raises(SecretPinUnavailable):
+        await validate_pinned_secret(
+            db_session, job_id=detail.id, owner_id=test_user.id, template_id=revision.template_id
+        )
+
+
+@pytest.mark.asyncio
+async def test_validate_pinned_secret_scope_and_disabled(db_session, test_user, monkeypatch):
+    from app.config import settings as _settings
+    from app.services.workload_secret_service import (
+        SecretPinUnavailable,
+        validate_pinned_secret,
+    )
+
+    template, revision, plan, volume = await make_resources(db_session, test_user)
+    await db_session.commit()
+    scoped = await make_secret(db_session, test_user, template_id=template.id)
+    detail = await BatchJobService(db_session).submit(
+        test_user,
+        uuid.uuid4().hex,
+        submit_request(revision, plan, volume, secret_id=scoped.id),
+    )
+
+    with pytest.raises(SecretPinUnavailable):
+        await validate_pinned_secret(
+            db_session, job_id=detail.id, owner_id=test_user.id, template_id=uuid.uuid4()
+        )
+
+    monkeypatch.setattr(_settings, "batch_jobs_secrets_enabled", False)
+    with pytest.raises(SecretPinUnavailable):
+        await validate_pinned_secret(
+            db_session, job_id=detail.id, owner_id=test_user.id, template_id=template.id
+        )
+
+
+@pytest.mark.asyncio
+async def test_pinned_secret_missing_version_row_fails(db_session, test_user):
+    from app.services.workload_secret_service import (
+        SecretPinUnavailable,
+        resolve_secret_for_submit,
+        validate_pinned_secret,
+    )
+
+    created = await make_secret(db_session, test_user)
+    detail, revision = await _pinned_job(db_session, test_user, created)
+    version_row = await db_session.scalar(
+        select(WorkloadSecretVersion).where(WorkloadSecretVersion.secret_id == created.id)
+    )
+    await db_session.delete(version_row)
+    await db_session.commit()
+
+    with pytest.raises(SecretPinUnavailable):
+        await validate_pinned_secret(
+            db_session, job_id=detail.id, owner_id=test_user.id, template_id=revision.template_id
+        )
+    with pytest.raises(SecretPinUnavailable):
+        await resolve_secret_for_submit(
+            db_session, owner_id=test_user.id, secret_id=created.id, template_id=None
+        )
+
+
+@pytest.mark.asyncio
+async def test_no_secret_use_helpers_return_none(db_session, test_user):
+    from app.services.workload_secret_service import (
+        decrypt_pinned_secret,
+        job_secret_summary,
+        validate_pinned_secret,
+    )
+
+    missing_job = uuid.uuid4()
+    assert (
+        await validate_pinned_secret(
+            db_session, job_id=missing_job, owner_id=test_user.id, template_id=None
+        )
+        is None
+    )
+    assert (
+        await decrypt_pinned_secret(
+            db_session, job_id=missing_job, owner_id=test_user.id, template_id=None
+        )
+        is None
+    )
+    assert await job_secret_summary(db_session, missing_job) is None
+
+
+@pytest.mark.asyncio
+async def test_decrypt_pinned_tampered_ciphertext_fails(db_session, test_user):
+    from app.services.workload_secret_service import (
+        SecretPinUnavailable,
+        decrypt_pinned_secret,
+    )
+
+    created = await make_secret(db_session, test_user)
+    detail, revision = await _pinned_job(db_session, test_user, created)
+    version_row = await db_session.scalar(
+        select(WorkloadSecretVersion).where(WorkloadSecretVersion.secret_id == created.id)
+    )
+    version_row.ciphertext = "AAAA" * 8
+    await db_session.commit()
+    with pytest.raises(SecretPinUnavailable):
+        await decrypt_pinned_secret(
+            db_session, job_id=detail.id, owner_id=test_user.id, template_id=revision.template_id
+        )
+
+
+@pytest.mark.asyncio
+async def test_create_secret_unknown_template_rejected(db_session, test_user):
+    service = WorkloadSecretService(db_session)
+    with pytest.raises(SecretError) as raised:
+        await service.create_secret(
+            test_user, name="scoped", value="v", environment_template_id=uuid.uuid4()
+        )
+    assert raised.value.code == "invalid_request"
+    assert raised.value.field == "environment_template_id"
+
+
+@pytest.mark.asyncio
+async def test_create_secret_encrypt_unavailable(db_session, test_user, monkeypatch):
+    from app.core.workload_secret_encryption import SecretUnavailableError
+    from app.services import workload_secret_service as secret_module
+
+    def no_keyring(*args, **kwargs):
+        raise SecretUnavailableError("no keys")
+
+    monkeypatch.setattr(secret_module, "encrypt_secret_value", no_keyring)
+    with pytest.raises(SecretError) as raised:
+        await make_secret(db_session, test_user)
+    assert raised.value.code == "secret_unavailable"
+    assert raised.value.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_create_secret_audit_failure_rolls_back(db_session, test_user, monkeypatch):
+    from app.services import workload_secret_service as secret_module
+    from app.services.workload_secret_service import WorkloadSecret
+
+    def exploding_record(self, **kwargs):
+        raise RuntimeError("audit store down")
+
+    monkeypatch.setattr(secret_module.ActivityService, "record", exploding_record)
+    with pytest.raises(SecretError) as raised:
+        await make_secret(db_session, test_user)
+    assert raised.value.code == "audit_unavailable"
+    assert raised.value.status_code == 500
+    assert await db_session.scalar(select(WorkloadSecret)) is None
+
+
+@pytest.mark.asyncio
+async def test_rotate_and_revoke_missing_secret(db_session, test_user):
+    from app.services.workload_secret_service import WorkloadSecretService as Service
+
+    service = Service(db_session)
+    with pytest.raises(SecretError) as rotate_raised:
+        await service.rotate_secret(test_user, uuid.uuid4(), value="x")
+    assert rotate_raised.value.code == "secret_not_found"
+    with pytest.raises(SecretError) as revoke_raised:
+        await service.revoke_secret(test_user, uuid.uuid4())
+    assert revoke_raised.value.code == "secret_not_found"
+
+
+@pytest.mark.asyncio
+async def test_rotate_encrypt_unavailable_rolls_back(db_session, test_user, monkeypatch):
+    from app.core.workload_secret_encryption import SecretUnavailableError
+    from app.services import workload_secret_service as secret_module
+
+    created = await make_secret(db_session, test_user)
+    owner_id, secret_id = test_user.id, created.id
+
+    def no_keyring(*args, **kwargs):
+        raise SecretUnavailableError("no keys")
+
+    monkeypatch.setattr(secret_module, "encrypt_secret_value", no_keyring)
+    with pytest.raises(SecretError) as raised:
+        await WorkloadSecretService(db_session).rotate_secret(
+            test_user, secret_id, value="rotated"
+        )
+    assert raised.value.code == "secret_unavailable"
+    assert raised.value.status_code == 503
+    owner = await db_session.get(User, owner_id, populate_existing=True)
+    current = await WorkloadSecretService(db_session).get_secret(owner, secret_id)
+    assert current.current_version == 1

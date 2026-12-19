@@ -535,3 +535,94 @@ async def test_job_schedule_freezes_and_fires_input_volumes(db_session, test_use
     ]
     stored = await db_session.get(JobSchedule, schedule.id, populate_existing=True)
     assert stored is not None
+
+
+# -- parse_input_volumes / frozen_input_volumes pure-function contracts --------
+
+
+class TestParseInputVolumes:
+    def test_none_and_empty_parse_to_empty(self):
+        from app.services.job_input_volumes import parse_input_volumes
+
+        assert parse_input_volumes(None) == []
+        assert parse_input_volumes([]) == []
+
+    def test_mount_target_prefixes_slash(self):
+        from app.services.job_input_volumes import input_mount_target
+
+        assert input_mount_target("inputs/data") == "/inputs/data"
+
+    def test_non_list_rejected(self):
+        from app.services.job_input_volumes import parse_input_volumes
+
+        with pytest.raises(ValueError, match="must be a list"):
+            parse_input_volumes({"volume_id": str(uuid.uuid4()), "mount_path": "inputs/x"})
+
+    def test_too_many_rejected(self):
+        from app.services.job_input_volumes import MAX_INPUT_VOLUMES, parse_input_volumes
+
+        entries = [
+            {"volume_id": str(uuid.uuid4()), "mount_path": f"inputs/v{i}"}
+            for i in range(MAX_INPUT_VOLUMES + 1)
+        ]
+        with pytest.raises(ValueError, match="too many input volumes"):
+            parse_input_volumes(entries)
+
+    def test_invalid_uuid_string_rejected(self):
+        from app.services.job_input_volumes import parse_input_volumes
+
+        with pytest.raises(ValueError, match="invalid input volume id"):
+            parse_input_volumes([{"volume_id": "not-a-uuid", "mount_path": "inputs/x"}])
+
+    def test_non_uuid_volume_id_rejected(self):
+        from app.services.job_input_volumes import parse_input_volumes
+
+        with pytest.raises(ValueError, match="invalid input volume id"):
+            parse_input_volumes([{"volume_id": 12345, "mount_path": "inputs/x"}])
+        with pytest.raises(ValueError, match="invalid input volume id"):
+            parse_input_volumes([{"mount_path": "inputs/x"}])
+
+    @pytest.mark.parametrize(
+        "mount_path",
+        ["/inputs/x", "inputs/", "inputs/-bad", "inputs/UPPER", "inputs/a/b", "other/x", "", None, 42],
+    )
+    def test_invalid_mount_paths_rejected(self, mount_path):
+        from app.services.job_input_volumes import parse_input_volumes
+
+        with pytest.raises(ValueError, match="invalid input mount path"):
+            parse_input_volumes([{"volume_id": str(uuid.uuid4()), "mount_path": mount_path}])
+
+    def test_string_uuid_and_object_entries_normalize(self):
+        from app.services.job_input_volumes import parse_input_volumes
+
+        first, second = uuid.uuid4(), uuid.uuid4()
+        parsed = parse_input_volumes(
+            [
+                {"volume_id": str(first), "mount_path": "inputs/one"},
+                SimpleNamespace(volume_id=second, mount_path="inputs/two"),
+            ]
+        )
+        assert parsed == [
+            {"volume_id": first, "mount_path": "inputs/one"},
+            {"volume_id": second, "mount_path": "inputs/two"},
+        ]
+
+    def test_frozen_returns_empty_for_malformed_rows(self):
+        from app.services.job_input_volumes import frozen_input_volumes
+
+        assert frozen_input_volumes("garbage") == []
+        assert frozen_input_volumes([{"volume_id": "bad", "mount_path": "inputs/x"}]) == []
+        good = frozen_input_volumes(
+            [{"volume_id": str(uuid.uuid4()), "mount_path": "inputs/ok"}]
+        )
+        assert len(good) == 1 and good[0]["mount_path"] == "inputs/ok"
+        # Output-volume collision in a frozen row also collapses to [] here;
+        # admission revalidation (parse_input_volumes) is what fails the job.
+        output_id = uuid.uuid4()
+        assert (
+            frozen_input_volumes(
+                [{"volume_id": str(output_id), "mount_path": "inputs/x"}],
+                output_volume_id=output_id,
+            )
+            == []
+        )

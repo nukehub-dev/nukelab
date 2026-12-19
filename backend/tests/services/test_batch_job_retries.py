@@ -29,6 +29,7 @@ from app.services.batch_job_finalizer import BatchJobFinalizer
 from app.services.batch_job_retry_service import (
     BatchJobRetryService,
     compute_backoff_seconds,
+    derived_child_idempotency_key,
     is_retryable_outcome,
     maybe_stamp_retry_intent,
     normalize_retry_policy,
@@ -754,3 +755,335 @@ async def test_sweep_children_queue_sequentially_on_one_volume(
     second = await load_job(second_id)
     assert second.state == "queued"
     assert second.reason_code == "volume_busy"
+
+
+# ── Classification / policy / stamp guards (pure) ──────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("outcome", "exit_code", "reason", "expected"),
+    [
+        (None, 3, "oom_killed", True),
+        (None, 3, "nonzero_exit", True),
+        (None, 3, None, True),
+        (None, 3, "some_other_reason", False),
+        (None, 0, None, False),
+        (None, None, None, False),
+    ],
+)
+def test_retryable_outcome_none_outcome_reason_gate(outcome, exit_code, reason, expected):
+    assert is_retryable_outcome("failed", outcome, exit_code, reason) is expected
+
+
+def test_normalize_retry_policy_rejects_bad_types_and_bounds(monkeypatch):
+    for raw in (
+        {"max_attempts": True},
+        {"max_attempts": 2.5},
+        {"max_attempts": 0},
+        {"max_attempts": 6},
+        {"max_attempts": 2, "backoff_base_seconds": -1},
+        {"max_attempts": 2, "backoff_cap_seconds": -1},
+        {"max_attempts": 2, "backoff_base_seconds": 86401, "backoff_cap_seconds": 86401},
+    ):
+        with pytest.raises(ValueError, match="invalid_retry_policy"):
+            normalize_retry_policy(raw)
+    # Missing max_attempts in a present policy defaults to the no-retry 1.
+    assert normalize_retry_policy({"backoff_base_seconds": 0, "backoff_cap_seconds": 0})[
+        "max_attempts"
+    ] == 1
+    # Object-style policy (attribute access) normalizes the same way.
+    policy = normalize_retry_policy(
+        SimpleNamespace(max_attempts=2, backoff_base_seconds=5, backoff_cap_seconds=9)
+    )
+    assert policy == {"max_attempts": 2, "backoff_base_seconds": 5, "backoff_cap_seconds": 9}
+    # Configured caps bind below the hard caps.
+    monkeypatch.setattr(settings, "batch_jobs_retry_max_backoff_seconds", 60)
+    with pytest.raises(ValueError, match="invalid_retry_policy"):
+        normalize_retry_policy(
+            {"max_attempts": 2, "backoff_base_seconds": 61, "backoff_cap_seconds": 61}
+        )
+
+
+def test_maybe_stamp_retry_intent_guards():
+    now = utc_now()
+    base = dict(
+        retry_spawn_pending=False,
+        retry_spawned_child_id=None,
+        retry_policy=dict(ZERO_BACKOFF),
+        attempt_number=1,
+        state="failed",
+        outcome_code="failed",
+        exit_code=3,
+        reason_code="nonzero_exit",
+    )
+
+    def variant(**overrides):
+        return SimpleNamespace(**{**base, **overrides})
+
+    assert maybe_stamp_retry_intent(variant(retry_spawn_pending=True), now) is False
+    assert maybe_stamp_retry_intent(variant(retry_spawned_child_id=uuid.uuid4()), now) is False
+    assert maybe_stamp_retry_intent(variant(retry_policy={"max_attempts": 99}), now) is False
+    assert maybe_stamp_retry_intent(variant(attempt_number=3), now) is False
+    stamped = SimpleNamespace(**base)
+    assert maybe_stamp_retry_intent(stamped, now) is True
+    assert stamped.retry_spawn_pending is True
+    assert stamped.next_attempt_at == now  # ZERO_BACKOFF policy
+
+
+def test_derived_child_key_hash_and_report_dict():
+    from app.services.batch_job_retry_service import (
+        SpawnReport,
+        derived_child_key_hash,
+    )
+
+    parent = SimpleNamespace(
+        idempotency_key_hash="a" * 64, request_fingerprint="b" * 64, attempt_number=2
+    )
+    assert derived_child_idempotency_key(parent) != derived_child_idempotency_key(
+        SimpleNamespace(
+            idempotency_key_hash="a" * 64, request_fingerprint="b" * 64, attempt_number=1
+        )
+    )
+    assert derived_child_key_hash(parent) == derived_child_key_hash(parent)
+    assert len(derived_child_key_hash(parent)) == 64
+    report = SpawnReport(scanned=3, spawned=1, replayed=1, exhausted=0, deferred=1, errors=0)
+    assert report.as_dict() == {
+        "scanned": 3,
+        "spawned": 1,
+        "replayed": 1,
+        "exhausted": 0,
+        "deferred": 1,
+        "errors": 0,
+    }
+
+
+# ── Spawn service outcomes ─────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_spawn_retry_missing_parent(db_session):
+    result = await BatchJobRetryService(db_session).spawn_retry(uuid.uuid4())
+    assert result.outcome == "missing"
+    assert result.child_id is None
+
+
+@pytest.mark.asyncio
+async def test_spawn_retry_requires_clean_session(db_session, test_user):
+    from app.models.volume import Volume
+
+    db_session.add(Volume(name=f"dirty-{uuid.uuid4().hex[:8]}", owner_id=test_user.id))
+    with pytest.raises(RuntimeError, match="clean session"):
+        await BatchJobRetryService(db_session).spawn_retry(uuid.uuid4())
+
+
+@pytest.mark.asyncio
+async def test_clear_and_mark_exhausted_missing_parent_are_noops(db_session):
+    service = BatchJobRetryService(db_session)
+    await service._clear_intent(uuid.uuid4(), uuid.uuid4())
+    await service._mark_exhausted(uuid.uuid4(), "whatever")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_limit", [0, 501, True, 1.5, "10"])
+async def test_spawn_due_retries_rejects_bad_limit(db_session, bad_limit):
+    with pytest.raises(ValueError, match="between 1 and 500"):
+        await BatchJobRetryService(db_session).spawn_due_retries(limit=bad_limit)
+
+
+@pytest.mark.asyncio
+async def test_spawn_retry_not_due_then_replayed(retries_enabled):
+    fixture = await _committed_fixture()
+    try:
+        parent = await _submit_committed(fixture, retry_policy=dict(ZERO_BACKOFF))
+        assert await _stamp_terminal(
+            parent.id, state="failed", outcome_code="failed", exit_code=3,
+            reason_code="nonzero_exit",
+        )
+        await set_job(parent.id, next_attempt_at=utc_now() + timedelta(hours=1))
+        async with AsyncSession(test_engine, expire_on_commit=False) as db:
+            early = await BatchJobRetryService(db).spawn_retry(parent.id)
+        assert early.outcome == "not_due"
+
+        await set_job(parent.id, next_attempt_at=utc_now() - timedelta(seconds=1))
+        report = await _spawn_scan()
+        assert report.spawned == 1
+        spawned_parent = await load_job(parent.id)
+        assert spawned_parent.retry_spawned_child_id is not None
+
+        async with AsyncSession(test_engine, expire_on_commit=False) as db:
+            again = await BatchJobRetryService(db).spawn_retry(parent.id)
+        assert again.outcome == "replayed"
+        assert again.child_id == spawned_parent.retry_spawned_child_id
+        assert again.replayed is True
+    finally:
+        await _cleanup_committed(fixture.owner_id)
+
+
+@pytest.mark.asyncio
+async def test_spawn_retry_deferred_on_capacity_and_exhausted_on_billing(
+    retries_enabled, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    fixture = await _committed_fixture()
+    try:
+        first = await _submit_committed(fixture, retry_policy=dict(ZERO_BACKOFF))
+        second = await _submit_committed(fixture, retry_policy=dict(ZERO_BACKOFF))
+        for parent in (first, second):
+            assert await _stamp_terminal(
+                parent.id, state="failed", outcome_code="failed", exit_code=3,
+                reason_code="nonzero_exit",
+            )
+        monkeypatch.setattr(
+            BatchJobService,
+            "submit",
+            AsyncMock(
+                side_effect=[
+                    JobError("job_limit_reached", 409),
+                    JobError("insufficient_credits", 402),
+                ]
+            ),
+        )
+        async with AsyncSession(test_engine, expire_on_commit=False) as db:
+            service = BatchJobRetryService(db)
+            deferred = await service.spawn_retry(first.id)
+            exhausted = await service.spawn_retry(second.id)
+        assert deferred.outcome == "deferred"
+        assert exhausted.outcome == "exhausted"
+        first_row = await load_job(first.id)
+        assert first_row.retry_spawn_pending is True  # intent kept for a later scan
+        assert first_row.retry_exhausted_reason is None
+        second_row = await load_job(second.id)
+        assert second_row.retry_spawn_pending is False
+        assert second_row.retry_exhausted_reason == "billing_unavailable"
+    finally:
+        await _cleanup_committed(fixture.owner_id)
+
+
+@pytest.mark.asyncio
+async def test_spawn_retry_owner_inactive_exhausts(retries_enabled):
+    fixture = await _committed_fixture()
+    try:
+        parent = await _submit_committed(fixture, retry_policy=dict(ZERO_BACKOFF))
+        assert await _stamp_terminal(
+            parent.id, state="failed", outcome_code="failed", exit_code=3,
+            reason_code="nonzero_exit",
+        )
+        async with AsyncSession(test_engine, expire_on_commit=False) as db, db.begin():
+            owner = await db.get(User, fixture.owner_id)
+            owner.is_active = False
+        async with AsyncSession(test_engine, expire_on_commit=False) as db:
+            result = await BatchJobRetryService(db).spawn_retry(parent.id)
+        assert result.outcome == "exhausted"
+        row = await load_job(parent.id)
+        assert row.retry_exhausted_reason == "permission_revoked"
+        assert row.retry_spawn_pending is False
+    finally:
+        await _cleanup_committed(fixture.owner_id)
+
+
+@pytest.mark.asyncio
+async def test_spawn_retry_invalid_policy_and_attempt_cap_exhaust(retries_enabled):
+    fixture = await _committed_fixture()
+    try:
+        bad_policy = await _submit_committed(fixture, retry_policy=dict(ZERO_BACKOFF))
+        capped = await _submit_committed(fixture, retry_policy=dict(ZERO_BACKOFF))
+        await set_job(
+            bad_policy.id,
+            retry_policy={"max_attempts": 99, "backoff_base_seconds": 0, "backoff_cap_seconds": 0},
+            retry_spawn_pending=True,
+            next_attempt_at=utc_now() - timedelta(seconds=1),
+        )
+        await set_job(
+            capped.id,
+            attempt_number=3,
+            retry_spawn_pending=True,
+            next_attempt_at=utc_now() - timedelta(seconds=1),
+        )
+        async with AsyncSession(test_engine, expire_on_commit=False) as db:
+            service = BatchJobRetryService(db)
+            invalid = await service.spawn_retry(bad_policy.id)
+            capped_result = await service.spawn_retry(capped.id)
+        assert invalid.outcome == "exhausted"
+        assert (await load_job(bad_policy.id)).retry_exhausted_reason == "invalid_retry_policy"
+        assert capped_result.outcome == "exhausted"
+        assert (
+            await load_job(capped.id)
+        ).retry_exhausted_reason == "max_attempts_exceeded"
+    finally:
+        await _cleanup_committed(fixture.owner_id)
+
+
+@pytest.mark.asyncio
+async def test_spawn_due_scan_survives_bad_intent_and_counts(retries_enabled, monkeypatch):
+    fixture = await _committed_fixture()
+    try:
+        bad = await _submit_committed(fixture, retry_policy=dict(ZERO_BACKOFF))
+        good = await _submit_committed(fixture, retry_policy=dict(ZERO_BACKOFF))
+        for parent in (bad, good):
+            assert await _stamp_terminal(
+                parent.id, state="failed", outcome_code="failed", exit_code=3,
+                reason_code="nonzero_exit",
+            )
+        original_spawn = BatchJobRetryService.spawn_retry
+
+        async def flaky_spawn(self, parent_id):
+            if parent_id == bad.id:
+                raise RuntimeError("spawn exploded")
+            return await original_spawn(self, parent_id)
+
+        monkeypatch.setattr(BatchJobRetryService, "spawn_retry", flaky_spawn)
+        report = await _spawn_scan()
+        assert report.errors == 1
+        assert report.spawned == 1
+        assert (await load_job(good.id)).retry_spawned_child_id is not None
+        assert (await load_job(bad.id)).retry_spawn_pending is True  # untouched for next scan
+    finally:
+        await _cleanup_committed(fixture.owner_id)
+
+
+@pytest.mark.asyncio
+async def test_spawn_due_scan_counts_replayed_intents(retries_enabled):
+    fixture = await _committed_fixture()
+    try:
+        parent = await _submit_committed(fixture, retry_policy=dict(ZERO_BACKOFF))
+        assert await _stamp_terminal(
+            parent.id, state="failed", outcome_code="failed", exit_code=3,
+            reason_code="nonzero_exit",
+        )
+        assert (await _spawn_scan()).spawned == 1
+        # Re-arm the intent on an already-spawned parent: the scan must count
+        # it as replayed instead of creating a second child.
+        await set_job(parent.id, retry_spawn_pending=True, next_attempt_at=None)
+        report = await _spawn_scan()
+        assert report.replayed == 1
+        assert report.spawned == 0
+        children = await _chain_children(parent.id)
+        assert len(children) == 2  # parent + one child only
+    finally:
+        await _cleanup_committed(fixture.owner_id)
+
+
+@pytest.mark.asyncio
+async def test_spawn_with_malformed_frozen_inputs_spawns_without_inputs(retries_enabled):
+    fixture = await _committed_fixture()
+    try:
+        parent = await _submit_committed(fixture, retry_policy=dict(ZERO_BACKOFF))
+        await set_job(
+            parent.id,
+            state="failed",
+            outcome_code="failed",
+            exit_code=3,
+            reason_code="nonzero_exit",
+            input_volumes=[{"volume_id": "not-a-uuid", "mount_path": "inputs/x"}],
+            retry_spawn_pending=True,
+            next_attempt_at=utc_now() - timedelta(seconds=1),
+        )
+        async with AsyncSession(test_engine, expire_on_commit=False) as db:
+            result = await BatchJobRetryService(db).spawn_retry(parent.id)
+        assert result.outcome == "spawned"
+        child = await load_job(result.child_id)
+        assert child.parent_id == parent.id
+        assert not child.input_volumes
+    finally:
+        await _cleanup_committed(fixture.owner_id)
