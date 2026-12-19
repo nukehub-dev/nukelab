@@ -931,6 +931,7 @@ async def test_toolchain_is_prepared_and_mounted_read_only(committed_toolchain_j
         "ReadOnly": True,
     }
     assert created["env"]["TOOLCHAIN_ENV"] == "enabled"
+    assert created["env"]["NUKE_DIR"] == "/opt/nuke"
     # Manifest defaults expand against the toolchain image, not the runtime.
     assert created["env"]["PATH"] == "/opt/nuke/bin:/toolchain/bin"
     assert created["env"]["PATH_EXTRA"] == "/opt/nuke/bin:/toolchain/bin"

@@ -374,12 +374,23 @@ class ServerLaunchService:
         status = 503 if error.code in {"registry_unreachable", "registry_auth_failed"} else 409
         raise LaunchError(error.code, status) from None
 
+    @staticmethod
+    def _image_driver_error(error: ContainerDriverError) -> LaunchError:
+        """Map local image/driver failures to a truthful launch error code."""
+        code = getattr(error, "code", None)
+        if code not in {"artifact_missing", "artifact_unavailable", "artifact_mismatch"}:
+            code = "artifact_unavailable"
+        return LaunchError(code, 503)
+
     async def _resolve_reference_identity(self, reference: str) -> ImageIdentity:
         """Resolve one approved reference under the registry verification policy."""
         if reference.startswith("sha256:"):
             if not await self.driver.image_exists(reference):
                 raise LaunchError("artifact_missing")
-            return ImageIdentity.model_validate(await self.driver.resolve_image(reference))
+            try:
+                return ImageIdentity.model_validate(await self.driver.resolve_image(reference))
+            except ContainerDriverError as error:
+                raise self._image_driver_error(error) from None
 
         try:
             resolution = await self.registry.resolve(reference)
@@ -404,8 +415,14 @@ class ServerLaunchService:
         if not await self.driver.image_exists(reference):
             if reference.startswith("sha256:"):
                 raise LaunchError("artifact_missing")
-            await self.driver.pull_image(reference)
-        return ImageIdentity.model_validate(await self.driver.resolve_image(reference))
+            try:
+                await self.driver.pull_image(reference)
+            except ContainerDriverError as error:
+                raise self._image_driver_error(error) from None
+        try:
+            return ImageIdentity.model_validate(await self.driver.resolve_image(reference))
+        except ContainerDriverError as error:
+            raise self._image_driver_error(error) from None
 
     async def _verify_approved_identity(self, approved: ImageIdentity) -> None:
         """Prove an approved identity is locally usable without a tag fallback."""
@@ -425,7 +442,12 @@ class ServerLaunchService:
 
         if not await self.driver.image_exists(approved.local_id):
             raise LaunchError("artifact_missing")
-        actual = ImageIdentity.model_validate(await self.driver.resolve_image(approved.local_id))
+        try:
+            actual = ImageIdentity.model_validate(
+                await self.driver.resolve_image(approved.local_id)
+            )
+        except ContainerDriverError as error:
+            raise self._image_driver_error(error) from None
         if (actual.local_id, actual.os, actual.architecture) != (
             approved.local_id,
             approved.os,

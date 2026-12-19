@@ -340,8 +340,14 @@ class ServerSpawner:
                         manifest = await container_client.prepare_toolchain_volume(
                             tool_image, tool_volume_name, mounts
                         )
-                    for mount_path in manifest.get("mounts", mounts):
+                    toolchain_paths = manifest.get("mounts", mounts)
+                    for mount_path in toolchain_paths:
                         volumes[tool_volume_name] = {"bind": mount_path, "mode": "ro"}
+                    # Expose the mounted toolchain root for NukeIDE/toolchain
+                    # discovery (e.g. auto-configuring $NUKE_DIR/bin/python)
+                    # without overriding an explicit template value.
+                    if toolchain_paths and isinstance(toolchain_paths[0], str):
+                        environment.setdefault("NUKE_DIR", toolchain_paths[0])
                     # Expand env vars against the runtime image's default env so
                     # PATH/LD_LIBRARY_PATH prepend correctly.
                     image_env = await container_client.get_image_env(image)

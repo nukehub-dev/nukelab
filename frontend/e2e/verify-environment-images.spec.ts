@@ -196,6 +196,7 @@ test.describe('Toolchain composition into the workspace runtime', () => {
     // env scalars are set directly and env_prepend entries lead PATH.
     expect(execInContainer(containerId, 'printenv NUKE_E2E_TOOLCHAIN')).toBe('fixture')
     expect(execInContainer(containerId, 'printenv NUKE_TOOLCHAIN_DATA_DIR')).toBe('/opt/nuke/data')
+    expect(execInContainer(containerId, 'printenv NUKE_DIR')).toBe('/opt/nuke')
     expect(execInContainer(containerId, 'printenv PATH')).toMatch(/^\/opt\/nuke\/bin:/)
     expect(execInContainer(containerId, 'command -v e2e-toolchain-probe')).toBe(
       '/opt/nuke/bin/e2e-toolchain-probe'

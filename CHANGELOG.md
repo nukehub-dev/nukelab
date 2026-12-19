@@ -14,6 +14,21 @@ section.
 
 ## [Unreleased]
 
+## [2.5.1] - 2026-12-19
+
+### Fixed
+
+- Runtime-composed toolchains now export `NUKE_DIR` pointing at the mounted
+  toolchain root, so NukeIDE auto-configures the toolchain Python environment
+  and toolchain discovery finds `/opt/nuke`; batch jobs receive the same value.
+- The base environment image creates `/usr/local/lib/nukelab` with traversable
+  permissions so `libnukelab_cpu.so` loads under the non-root runtime instead of
+  being ignored by the dynamic loader.
+- Failed template image pulls and local image resolution errors now return the
+  typed `artifact_unavailable`/`artifact_missing` error instead of the
+  misleading operator-recovery message; the UI reports the unavailable image
+  clearly.
+
 ## [2.5.0] - 2026-12-17
 
 ### Added

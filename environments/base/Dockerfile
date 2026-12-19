@@ -49,7 +49,10 @@ RUN groupadd -r nukelab -g 65532 && \
 COPY --from=auth-sidecar --chmod=755 /auth-sidecar /usr/local/bin/auth-sidecar
 
 # Copy the CPU mask library from the inline build stage. The .so is baked into
-# the base image; no separate cpu-lib image is published.
+# the base image; no separate cpu-lib image is published. Create the parent
+# directory explicitly with traversable permissions before COPY --chmod so the
+# non-root runtime can preload the library.
+RUN install -d -m 755 /usr/local/lib/nukelab
 COPY --from=cpu-lib-builder --chmod=644 /libnukelab_cpu.so /usr/local/lib/nukelab/libnukelab_cpu.so
 
 # Copy shared nginx config

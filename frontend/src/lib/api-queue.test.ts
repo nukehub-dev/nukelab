@@ -106,6 +106,26 @@ describe('queued server transport', () => {
     })
   })
 
+  it('reports an unavailable environment image instead of operator recovery', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ detail: { code: 'artifact_unavailable' } }), {
+          status: 503,
+        })
+      )
+    )
+
+    try {
+      await api.post('/servers/123/start', {})
+      expect.fail('Expected image failure')
+    } catch (error) {
+      expect(error).toBeInstanceOf(ApiError)
+      expect(error).toMatchObject({ status: 503, code: 'artifact_unavailable' })
+      expect((error as Error).message).toContain('environment image is unavailable')
+    }
+  })
+
   it('does not turn an untrusted path into a request navigation reference', async () => {
     vi.stubGlobal(
       'fetch',

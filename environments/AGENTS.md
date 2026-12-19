@@ -15,7 +15,7 @@ All files under `environments/`.
 ## Local Contracts
 
 - Each subdirectory contains a `Dockerfile` defining one environment image.
-- `base/` is the shared runtime base layer (nginx + auth-sidecar + non-root user + health endpoint). It installs nginx from Debian 13 and fails the build below the nginx2root-fixed `1.26.3-3+deb13u11`; keep the pinned Debian digest current so base packages receive security updates. The auth sidecar builder and frontend runtime must likewise track fixed Go and nginx releases.
+- `base/` is the shared runtime base layer (nginx + auth-sidecar + non-root user + health endpoint). It installs nginx from Debian 13 and fails the build below the nginx2root-fixed `1.26.3-3+deb13u11`; keep the pinned Debian digest current so base packages receive security updates. The auth sidecar builder and frontend runtime must likewise track fixed Go and nginx releases. `/usr/local/lib/nukelab` is created with mode `0755` before copying the `0644` CPU-mask library so the non-root runtime can preload `libnukelab_cpu.so`.
 - `conda-base/` is the shared conda/Python/build foundation used by `workspace/` and by scientific toolchain images in `nukelab-environments`. Keeping it separate from `workspace/` means IDE updates do not force rebuilds of heavy C++/Fortran scientific stacks. It also installs `/usr/local/bin/nukelab-generate-toolchain-manifest` (`generate-toolchain-manifest.py`), the canonical generator every toolchain image runs during its build to produce `/opt/nuke/nukelab-toolchain.json` — so changing manifest semantics requires a conda-base rebuild/publish before toolchain images pick it up.
 - Container health is defined at the runtime layer, not in images: OCI image format drops Dockerfile `HEALTHCHECK` and Kubernetes ignores it, so `docker_driver.py` injects a uniform healthcheck (`/usr/local/bin/nukelab-healthcheck.sh`, 30s interval / 90s start-period / 3 retries) into every spawned container's create config — the same definition a future k8s driver translates into pod probes. `base/healthcheck.sh` probes nginx `/health` and, when `NUKELAB_AUTH_ENABLED=true`, the sidecar directly on `:8081` (not via `/auth/health` — nginx rewrites sidecar outages to a 200 starting.html, which would mask the failure). Child images declare app probes via `ENV NUKELAB_HEALTH_PROBE_URLS` (`dev/` → ttyd :7681, `workspace/` → IDE :3000). Process-level kills (sidecar/app dead, nginx alive) flip `State.Health.Status` to unhealthy, which the backend `HealthCheckService` uses for auto-restart after 3 consecutive failures.
 - `workspace/` extends `conda-base/` with the IDE foundation (Node.js, Miniforge, nuke-ide). The nuke-ide build passes `NUKE_EXTENSIONS=all` so the NukeLab-only `nukelab-integration` extension (excluded from nuke-ide builds by default) is bundled.
@@ -47,7 +47,10 @@ scientific toolchains:
    the container: `env_prepend` entries (e.g. `PATH`, `LD_LIBRARY_PATH`) are
    prepended to the runtime container's existing values, and `env` scalars
    (e.g. code-specific data paths) are applied only when not already set
-   explicitly.
+   explicitly. The spawner also exports `NUKE_DIR` pointing at the mounted
+   toolchain root (normally `/opt/nuke`) when the template does not set it, so
+   NukeIDE auto-configures `$NUKE_DIR/bin/python` and toolchain discovery sees
+   the image tree (batch-job runtimes receive the same default).
 
 This design is compatible with Kubernetes: a future k3s driver implements the
 same flow using an init container to populate an `emptyDir` volume and the same

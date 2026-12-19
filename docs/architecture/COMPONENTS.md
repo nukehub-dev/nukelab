@@ -216,6 +216,9 @@ Responsibilities:
   auth sidecar on port 8081
 - Enforce that only the owning user (or a role with `servers:access_others`) can
   access the IDE
+- Mount the approved toolchain read-only at its declared root and inject the
+  manifest environment plus `NUKE_DIR` (when unset) so NukeIDE and toolchain
+  providers discover the composed environment
 - Report container health to the backend
 
 ## Deployment overlays

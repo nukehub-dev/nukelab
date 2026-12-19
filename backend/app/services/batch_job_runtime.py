@@ -770,6 +770,9 @@ class BatchJobRuntimeService:
             await self._apply_toolchain_environment(
                 snapshot, toolchain_image, manifest, environment
             )
+            target = mount.get("Target")
+            if isinstance(target, str) and target:
+                environment.setdefault("NUKE_DIR", target)
 
         try:
             await self.driver.prepare_batch_volume(

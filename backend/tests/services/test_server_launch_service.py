@@ -775,6 +775,22 @@ async def test_workspace_read_only_ceiling_blocks_owner_write_mount(db_session, 
 
 
 @pytest.mark.asyncio
+async def test_failed_image_pull_maps_to_artifact_unavailable(db_session, launch_fixture):
+    from app.container.driver import ContainerDriverError
+
+    driver = runtime_driver()
+    driver.image_exists.return_value = False
+    driver.pull_image.side_effect = ContainerDriverError("pull failed", status=500)
+    service = ServerLaunchService(db_session, driver)
+    with pytest.raises(LaunchError) as failure:
+        await service.resolve_revision(launch_fixture.owner_id, launch_fixture.request())
+    assert failure.value.code == "artifact_unavailable"
+    assert failure.value.status_code == 503
+    driver.pull_image.assert_awaited_once_with("approved:latest")
+    driver.resolve_image.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_missing_approved_local_image_is_not_replaced_by_tag_pull(db_session, launch_fixture):
     from app.models.environment_template import EnvironmentTemplate
 

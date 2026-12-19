@@ -811,6 +811,7 @@ class TestSpawnSuccess:
         expected_volume = make_toolchain_volume_name("nukelab/radiation-transport:v1.2.3")
         assert expected_volume in vols
         assert vols[expected_volume]["mode"] == "ro"
+        assert call_kwargs["env"]["NUKE_DIR"] == "/opt/nuke"
         fresh_spawner.container_client.prepare_toolchain_volume.assert_awaited_once_with(
             "nukelab/radiation-transport:v1.2.3", expected_volume, ["/opt/nuke"]
         )
@@ -910,11 +911,12 @@ class TestSpawnSuccess:
                 username="testuser",
                 server_name="srv1",
                 tool_image="nukelab/radiation-transport:v1.2.3",
-                env_vars={"OPENMC_DATA_DIR": "/custom/data"},
+                env_vars={"OPENMC_DATA_DIR": "/custom/data", "NUKE_DIR": "/custom/nuke"},
             )
 
         env = fresh_spawner.container_client.create_container.await_args.kwargs["env"]
         assert env["OPENMC_DATA_DIR"] == "/custom/data"
+        assert env["NUKE_DIR"] == "/custom/nuke"
         assert env["EXTRA"] == "toolchain"
 
     @pytest.mark.asyncio

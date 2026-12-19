@@ -136,6 +136,7 @@ function extractErrorDetail(body: unknown, fallback: string): string {
         queue_limit_exceeded: 'The waiting request limit has been reached. Try again later.',
         revision_unavailable: 'The selected environment revision is unavailable.',
         artifact_missing: 'A required environment image is unavailable.',
+        artifact_unavailable: 'A required environment image is unavailable.',
         upload_too_large: 'This file exceeds the maximum upload size.',
         volume_quota_exceeded: 'This file exceeds the remaining space on the volume.',
         folder_download_too_large: 'This folder exceeds the maximum download size or entry count.',
