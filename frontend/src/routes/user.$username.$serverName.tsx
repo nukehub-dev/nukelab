@@ -22,6 +22,7 @@ import {
   Sparkles,
 } from 'lucide-react'
 import { useServerByPath } from '../hooks/use-servers'
+import { saveOnboardingPatch } from '../hooks/use-onboarding'
 import { useServerActionsWithReason } from '../hooks/use-server-actions-with-reason'
 import { useAuthStore } from '../stores/auth-store'
 import { StatusBadge } from '../components/data/status-badge'
@@ -718,6 +719,8 @@ function ServerGatewayPage() {
     const getAccessTokenAndRedirect = async () => {
       try {
         await getServerAccessToken(server.id)
+        // Own-server open is the final onboarding step (best-effort).
+        void saveOnboardingPatch({ checklist: { open: true } }).catch(() => {})
         // Force a real navigation so the service worker bypass for /user/ routes
         // sends the request to the terminal container instead of the SPA shell.
         await ensureServiceWorkerUpdated()
@@ -760,6 +763,9 @@ function ServerGatewayPage() {
     try {
       if (server?.id) {
         await getServerAccessToken(server.id, reason)
+        if (isOwnServer) {
+          void saveOnboardingPatch({ checklist: { open: true } }).catch(() => {})
+        }
       }
       // Same-tab navigation avoids popup blockers and is consistent with the
       // auto-redirect flow. Update the service worker first so a stale SW does

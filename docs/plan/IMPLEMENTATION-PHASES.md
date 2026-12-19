@@ -2,7 +2,7 @@
 
 This document records the original v2.0 implementation plan and current delivery status. Phases 1–5 and 7–10 are complete. Phase 6 (Kubernetes/production hardening) remains partially deferred.
 
-**Last code review:** November 29, 2026. This review checked the capabilities below against the 2.4.0 batch-job candidate; it did not rerun benchmarks or a production deployment. See [ROADMAP.md](ROADMAP.md) for the current capability gaps.
+**Last code review:** December 17, 2026. This review checked the capabilities below against the 2.5.0 candidate (all waves merged on `feat/2.5.0`); it did not rerun benchmarks or a production deployment. See [ROADMAP.md](ROADMAP.md) for the current capability gaps.
 
 ## Phase 1: Foundation & Scaffolding
 
@@ -96,11 +96,12 @@ This document records the original v2.0 implementation plan and current delivery
 
 - GitHub repository enforcement: `CI Gate`/`Security Gate` required checks, protected signed tags, and signed-commit enforcement are maintainer-owned settings
 - Podman parity: registry pulls, hardening and crash recovery are verified on Docker 29.9.2; Podman remains untested
-- The deployment verifier and isolated upgrade rehearsal are implemented.
-  Operators perform the cutover and rollback using the
-  [production runbook](../operations/PRODUCTION-DEPLOYMENT.md#upgrade-runbook).
-  Automated traffic switching is deferred.
-- 2.4.0 batch-job rollout: target-storage load measurements, private-volume recovery, full application cutover, and registry `preload_only` verification remain (tracked in [ROADMAP.md](ROADMAP.md))
+- The deployment verifier, isolated upgrade rehearsal, and the shipped
+  `./nukelabctl upgrade` controller are implemented: the controller automates
+  the cutover phases (detached, resumable, cross-phase lock), and the manual
+  [production runbook](../operations/PRODUCTION-DEPLOYMENT.md#upgrade-runbook)
+  remains the reference and fallback. Automated traffic switching is deferred.
+- Batch-job rollout: target-storage load measurements, private-volume recovery, real-GPU smoke, secrets-pilot staging enablement, Podman CDI/pause verification, and registry `preload_only` verification remain (tracked in [ROADMAP.md](ROADMAP.md))
 - Scheduled base-image digest refresh: the weekly review opens or updates a tracked issue, but updating digests remains a reviewed pull request
 
 ## Phase 7: Production Hardening — Quick Wins
@@ -118,7 +119,7 @@ This document records the original v2.0 implementation plan and current delivery
 
 ## Phase 8: Load Testing & Performance Validation
 
-**Status**: Complete — load-testing infrastructure delivered; current performance results were not revalidated in the November code review
+**Status**: Complete — load-testing infrastructure delivered; smoke and baseline profiles revalidated on 2026-12-15 against a local dev stack with zero failures and p95 at or below 34 ms (see [load test results](../../backend/tests/load/README.md#revalidation-results)); stress, spike, and endurance profiles were not rerun
 
 - Locust + k6 hybrid setup
 - Five test profiles: smoke, baseline, stress, spike, endurance
@@ -156,11 +157,16 @@ This document records the original v2.0 implementation plan and current delivery
 
 ## Known tech debt
 
-- Continue monitoring browser test flakes in CI.
+- Continue monitoring browser test flakes in CI. Each CI browser job now
+  publishes a non-blocking retry-then-pass flake list (`playwright-flakes-*`
+  artifacts from `frontend/scripts/report-flakes.mjs` over the Playwright
+  JSON report); review repeat offenders there before considering any
+  quarantine.
 - Registry verification and portable-fingerprint matching are implemented.
   Operator registry credentials/allowlists and retention of local-only artifacts
   remain deployment responsibilities.
-- Traffic cutover and rollback require an operator. The read-only verifier
-  checks local and public readiness during the documented procedure.
+- Traffic cutover and rollback require an operator. The shipped upgrade
+  controller automates the phases; the read-only verifiers check local and
+  public readiness during the documented procedure.
 
 Security findings live in [PENETRATION-TEST-FINDINGS.md](../security/PENETRATION-TEST-FINDINGS.md) and [PENETRATION-TEST-REMEDIATION.md](../security/PENETRATION-TEST-REMEDIATION.md).

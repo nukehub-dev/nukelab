@@ -28,8 +28,9 @@ inputs:
   attest:
     description: >-
       Publish build-provenance and CycloneDX SBOM attestations for the pushed
-      image. Requires the caller job to grant contents: read, packages: write,
-      id-token: write, and attestations: write.
+      image and sign its digest with Cosign keyless (GitHub OIDC). Requires
+      the caller job to grant contents: read, packages: write, id-token:
+      write, and attestations: write.
     required: false
     default: 'false'
 
@@ -82,3 +83,16 @@ runs:
         sbom-path: sbom-${{ inputs.cache-scope }}.cdx.json
         push-to-registry: true
         create-storage-record: false
+
+    - name: Install Cosign
+      if: inputs.attest == 'true' && steps.build.outputs.digest != ''
+      # SHA-pinned because this action runs in the image signing path.
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      with:
+        cosign-release: 'v3.1.5'
+
+    - name: Sign image with Cosign (keyless)
+      if: inputs.attest == 'true' && steps.build.outputs.digest != ''
+      shell: bash
+      # Keyless signing via GitHub OIDC (caller job id-token: write).
+      run: cosign sign --yes "${{ inputs.image }}@${{ steps.build.outputs.digest }}"

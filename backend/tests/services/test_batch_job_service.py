@@ -21,6 +21,7 @@ from app.config import settings
 from app.core.time_utils import utc_now
 from app.db.base import Base
 from app.models.batch_job import BatchJob, BatchJobLog
+from app.models.batch_job_template import BatchJobTemplate
 from app.models.credit_hold import CreditHold
 from app.models.environment_revision import EnvironmentRevision
 from app.models.environment_template import EnvironmentTemplate
@@ -517,15 +518,18 @@ async def test_nonzero_cost_plan_requires_paid_flag_and_creates_a_hold(
 
 
 @pytest.mark.asyncio
-async def test_submit_rejects_non_cpu_plan(db_session, test_user, enabled_jobs):
+async def test_submit_accepts_gpu_plan(db_session, test_user, enabled_jobs):
+    # allow_batch_jobs is the sole opt-in; GPU devices reserve at admission.
     _, revision, plan, volume = await make_resources(db_session, test_user, gpu_limit=1)
-    with pytest.raises(JobError) as exc:
-        await BatchJobService(db_session).submit(
-            test_user,
-            "gpu-plan",
-            submit_request(revision, plan, volume),
-        )
-    assert exc.value.code == "plan_unavailable"
+    detail = await BatchJobService(db_session).submit(
+        test_user,
+        "gpu-plan",
+        submit_request(revision, plan, volume),
+    )
+    assert detail.state == "queued"
+    assert detail.plan.gpu_count == 1
+    assert detail.reserved_gpu == 0
+    assert detail.reserved_gpu_devices == []
 
 
 @pytest.mark.asyncio
@@ -885,15 +889,33 @@ def test_model_registration_and_migration_head():
     assert BatchJob.__tablename__ == "batch_jobs"
     assert BatchJobLog.__tablename__ == "batch_job_logs"
     assert CreditHold.__tablename__ == "credit_holds"
+    assert BatchJobTemplate.__tablename__ == "batch_job_templates"
     assert "batch_jobs" in Base.metadata.tables
     assert "batch_job_logs" in Base.metadata.tables
+    assert "batch_job_templates" in Base.metadata.tables
     assert "credit_holds" in Base.metadata.tables
 
     root = Path(__file__).parents[2]
     config = Config(str(root / "alembic.ini"))
     config.set_main_option("script_location", str(root / "alembic"))
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == ["d42cf30ea917"]
+    assert script.get_heads() == ["c21f9e8a7b42"]
+    assert script.get_revision("c21f9e8a7b42").down_revision == "d41f8a2c6e90"
+    assert script.get_revision("d41f8a2c6e90").down_revision == "a91d4c7e2f63"
+    assert script.get_revision("a91d4c7e2f63").down_revision == "7c9e2a4b6d81"
+    assert script.get_revision("7c9e2a4b6d81").down_revision == "b45d8e2f7a91"
+    assert script.get_revision("b45d8e2f7a91").down_revision == "0a10151b165f"
+    assert script.get_revision("0a10151b165f").down_revision == "23fd1dfbcab5"
+    assert script.get_revision("9f4c2a7b8e31").down_revision == "d4e8f1a2b603"
+    assert script.get_revision("d4e8f1a2b603").down_revision == "e7b4c9a2d301"
+    assert script.get_revision("e7b4c9a2d301").down_revision == "c3f9a8d2e517"
+    assert script.get_revision("23fd1dfbcab5").down_revision == "9f4c2a7b8e31"
+    assert script.get_revision("9f4c2a7b8e31").down_revision == "d4e8f1a2b603"
+    assert script.get_revision("d4e8f1a2b603").down_revision == "e7b4c9a2d301"
+    assert script.get_revision("e7b4c9a2d301").down_revision == "c3f9a8d2e517"
+    assert script.get_revision("c3f9a8d2e517").down_revision == "c7e5a9b2d814"
+    assert script.get_revision("c7e5a9b2d814").down_revision == "b8c4a2f19d03"
+    assert script.get_revision("b8c4a2f19d03").down_revision == "d42cf30ea917"
     assert script.get_revision("d42cf30ea917").down_revision == "a3b8c1d4e5f6"
     assert script.get_revision("a3b8c1d4e5f6").down_revision == "f1a2b3c4d5e6"
     assert script.get_revision("f1a2b3c4d5e6").down_revision == "e2c7a9f4d6b1"
@@ -1126,3 +1148,733 @@ async def test_same_key_replay_returns_accepted_job_at_full_queue(
         assert holds[0].amount == original.billing.authorized
     else:
         assert holds == []
+
+
+# ── Validators and pure helpers ────────────────────────────────────────────────
+
+
+class TestSubmitValidators:
+    def test_idempotency_key_validation(self, db_session):
+        service = BatchJobService(db_session)
+        for bad in (None, 123, "", "bad key with spaces", "x" * 200):
+            with pytest.raises(JobError) as raised:
+                service._validate_idempotency_key(bad)
+            assert raised.value.code == "invalid_request"
+            assert raised.value.field == "Idempotency-Key"
+        assert service._validate_idempotency_key("valid-key-123") == "valid-key-123"
+
+    def test_name_validation(self, db_session):
+        service = BatchJobService(db_session)
+        for bad in (None, 42, "   ", "x" * 300, "bad\nname"):
+            with pytest.raises(JobError) as raised:
+                service._validate_name(bad)
+            assert raised.value.field == "name"
+        assert service._validate_name("  trimmed  ") == "trimmed"
+
+    def test_argv_validation(self, db_session, monkeypatch):
+        service = BatchJobService(db_session)
+        for bad in ("notalist", [], [123], ["ok\x00bad"], ["\ud800"]):
+            with pytest.raises(JobError) as raised:
+                service._validate_argv(bad)
+            assert raised.value.field == "argv"
+        monkeypatch.setattr(settings, "batch_jobs_max_argv_items", 2)
+        with pytest.raises(JobError) as raised:
+            service._validate_argv(["a", "b", "c"])
+        assert raised.value.code == "argv_too_large"
+        monkeypatch.setattr(settings, "batch_jobs_max_argv_items", 16)
+        monkeypatch.setattr(settings, "batch_jobs_max_input_bytes", 4)
+        with pytest.raises(JobError) as raised:
+            service._validate_argv(["12345"])
+        assert raised.value.code == "argv_too_large"
+        monkeypatch.setattr(settings, "batch_jobs_max_input_bytes", 65536)
+        assert service._validate_argv(["python", "/work/x.py"]) == ["python", "/work/x.py"]
+
+    def test_runtime_validation(self, db_session, monkeypatch):
+        service = BatchJobService(db_session)
+        assert service._validate_runtime(None) == settings.batch_jobs_default_runtime_seconds
+        for bad in (True, 1.5, "600"):
+            with pytest.raises(JobError) as raised:
+                service._validate_runtime(bad)
+            assert raised.value.code == "invalid_request"
+        for bad in (0, 59, settings.batch_jobs_max_runtime_seconds + 1):
+            with pytest.raises(JobError) as raised:
+                service._validate_runtime(bad)
+            assert raised.value.code == "runtime_too_long"
+            assert raised.value.field == "max_runtime_seconds"
+        assert service._validate_runtime(600) == 600
+
+    def test_scheduled_for_validation(self, db_session):
+        service = BatchJobService(db_session)
+        now = utc_now()
+        assert service._validate_scheduled_for(None, now) is None
+        future = now + timedelta(hours=1)
+        assert service._validate_scheduled_for(future, now) == future
+        with pytest.raises(JobError) as raised:
+            service._validate_scheduled_for(now - timedelta(seconds=1), now)
+        assert raised.value.code == "scheduled_for_in_past"
+
+    def test_outputs_validation(self, db_session):
+        service = BatchJobService(db_session)
+        assert service._validate_outputs(["out/a.txt"]) == ["out/a.txt"]
+        with pytest.raises(JobError) as raised:
+            service._validate_outputs(["/absolute/path.txt"])
+        assert raised.value.field == "outputs"
+
+    def test_cursor_decode_rejects_garbage_and_converts_tz(self):
+        from datetime import UTC as _UTC
+        from datetime import datetime as _dt
+
+        from app.services.batch_job_service import _decode_cursor, _encode_cursor
+
+        for bad in ("!!!not-base64!!!", "aGVsbG8"):
+            with pytest.raises(JobError) as raised:
+                _decode_cursor(bad)
+            assert raised.value.field == "cursor"
+        aware = _dt(2026, 1, 1, 12, 0, tzinfo=_UTC)
+        created, job_id = _decode_cursor(_encode_cursor(aware, uuid.uuid4()))
+        assert created.tzinfo is None
+        assert created == aware.replace(tzinfo=None)
+
+
+class TestSafeHelpers:
+    def test_safe_image_reference(self):
+        from app.services.batch_job_service import _safe_image_reference
+
+        assert _safe_image_reference(None) is None
+        assert _safe_image_reference("raw-string") is None
+        assert (
+            _safe_image_reference(
+                {"registry_verified": False, "verified_reference": IMAGE_REFERENCE}
+            )
+            is None
+        )
+        assert (
+            _safe_image_reference({"registry_verified": True, "verified_reference": "evil"}) is None
+        )
+        assert (
+            _safe_image_reference(
+                {"registry_verified": True, "verified_reference": "repo@sha256:short"}
+            )
+            is None
+        )
+        assert (
+            _safe_image_reference(
+                {"registry_verified": True, "verified_reference": IMAGE_REFERENCE}
+            )
+            == IMAGE_REFERENCE
+        )
+
+    def test_safe_memory_mib_and_display_label(self):
+        from app.services.batch_job_service import _display_label, _safe_memory_mib
+
+        assert _safe_memory_mib(None) == 0
+        assert _safe_memory_mib("garbage") == 0
+        assert _safe_memory_mib("2g") == 2048
+        assert _display_label("Env", None) == "Env — approved unknown"
+        assert _display_label(
+            "Env", utc_now().replace(hour=0, minute=0, second=0, microsecond=0)
+        ).endswith("approved " + utc_now().strftime("%Y-%m-%d"))
+
+    def test_snapshot_uuid_fallbacks(self):
+        from app.services.batch_job_service import _snapshot_uuid
+
+        fallback = uuid.uuid4()
+        assert _snapshot_uuid({}, "id", fallback) == fallback
+        assert _snapshot_uuid({"id": "not-a-uuid"}, "id", fallback) == fallback
+        assert _snapshot_uuid({}, "id", None) == uuid.UUID(int=0)
+        good = uuid.uuid4()
+        assert _snapshot_uuid({"id": str(good)}, "id", fallback) == good
+
+    def test_effective_log_state_matrix(self):
+        from app.services.batch_job_service import _effective_log_state
+
+        def job(**overrides):
+            base = {
+                "state": "queued",
+                "log_state": "pending",
+                "log_truncated": False,
+                "log_expires_at": None,
+            }
+            base.update(overrides)
+            return SimpleNamespace(**base)
+
+        future = utc_now() + timedelta(hours=1)
+        past = utc_now() - timedelta(hours=1)
+        assert _effective_log_state(job(log_state="expired"), None) == "expired"
+        assert _effective_log_state(job(log_expires_at=past), None) == "expired"
+        assert (
+            _effective_log_state(job(), SimpleNamespace(expires_at=past, truncated=True))
+            == "expired"
+        )
+        assert (
+            _effective_log_state(job(), SimpleNamespace(expires_at=future, truncated=True))
+            == "truncated"
+        )
+        assert (
+            _effective_log_state(job(), SimpleNamespace(expires_at=future, truncated=False))
+            == "available"
+        )
+        assert _effective_log_state(job(state="succeeded"), None) == "unavailable"
+        assert _effective_log_state(job(log_state="available"), None) == "unavailable"
+        assert _effective_log_state(job(), None) == "pending"
+
+    def test_declared_outputs_and_evidence_sanitizing(self):
+        from app.services.batch_job_service import _declared_outputs, _output_evidence
+
+        assert _declared_outputs(SimpleNamespace(declared_outputs="nope")) == []
+        assert _declared_outputs(SimpleNamespace(declared_outputs=["a", 1, "b"])) == ["a", "b"]
+        assert _output_evidence(SimpleNamespace(output_evidence="nope")) == []
+        evidence = _output_evidence(
+            SimpleNamespace(
+                output_evidence=[
+                    {"path": "a.txt", "exists": True, "size_bytes": 10},
+                    {"path": "b.txt", "exists": "yes", "size_bytes": -1},
+                    {"path": 3, "exists": True, "size_bytes": 5},
+                    "junk",
+                    {"path": "c.txt", "exists": True, "size_bytes": "big"},
+                ]
+            )
+        )
+        assert [(e.path, e.exists, e.size_bytes) for e in evidence] == [
+            ("a.txt", True, 10),
+            ("b.txt", False, None),
+            ("c.txt", True, None),
+        ]
+
+    def test_detail_retry_policy_falls_back_on_invalid_stored(self):
+        from app.services.batch_job_service import _detail_retry_policy
+
+        bad = _detail_retry_policy(SimpleNamespace(retry_policy={"max_attempts": 99}))
+        assert bad.max_attempts == 1
+        good = _detail_retry_policy(
+            SimpleNamespace(
+                retry_policy={
+                    "max_attempts": 3,
+                    "backoff_base_seconds": 5,
+                    "backoff_cap_seconds": 9,
+                }
+            )
+        )
+        assert good.max_attempts == 3
+
+    def test_result_duration_rules(self):
+        from app.services.batch_job_service import _result
+
+        def job(**overrides):
+            base = {
+                "state": "succeeded",
+                "outcome_code": "succeeded",
+                "started_at": None,
+                "finished_at": None,
+                "exit_code": 0,
+                "proof_class": "runtime",
+            }
+            base.update(overrides)
+            return SimpleNamespace(**base)
+
+        assert _result(job(state="running")) is None
+        assert _result(job(outcome_code=None)) is None
+        assert _result(job()).duration_seconds is None
+        start = utc_now()
+        result = _result(job(started_at=start, finished_at=start + timedelta(seconds=90)))
+        assert result.duration_seconds == 90
+        assert result.exit_code == 0
+
+
+# ── Submission gates ───────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_capabilities_storage_unenforced(db_session, test_user, monkeypatch):
+    monkeypatch.setattr(settings, "batch_jobs_submission_enabled", True)
+    monkeypatch.setattr(
+        "app.services.batch_job_service.StorageCapabilityService.probe",
+        staticmethod(lambda: SimpleNamespace(required=True, enforced=False)),
+    )
+    caps = await BatchJobService(db_session).capabilities(test_user)
+    assert caps.can_submit is False
+    assert caps.reason_code == "storage_limits_unenforced"
+
+
+@pytest.mark.asyncio
+async def test_submit_feature_disabled_and_cohort_denied(db_session, test_user, monkeypatch):
+    _, revision, plan, volume = await make_resources(db_session, test_user)
+    await db_session.commit()
+    service = BatchJobService(db_session)
+    request = submit_request(revision, plan, volume)
+
+    monkeypatch.setattr(settings, "batch_jobs_submission_enabled", False)
+    with pytest.raises(JobError) as raised:
+        await service.submit(test_user, uuid.uuid4().hex, request)
+    assert raised.value.code == "feature_disabled"
+
+    monkeypatch.setattr(settings, "batch_jobs_submission_enabled", True)
+    monkeypatch.setattr(settings, "batch_jobs_allowed_user_ids", str(uuid.uuid4()))
+    with pytest.raises(JobError) as raised:
+        await service.submit(test_user, uuid.uuid4().hex, request)
+    assert raised.value.code == "cohort_not_allowed"
+
+
+@pytest.mark.asyncio
+async def test_submit_storage_enforcement_required_but_unavailable(
+    db_session, test_user, enabled_jobs, monkeypatch
+):
+    _, revision, plan, volume = await make_resources(db_session, test_user)
+    await db_session.commit()
+    monkeypatch.setattr(settings, "batch_jobs_require_storage_enforcement", True)
+    monkeypatch.setattr(
+        "app.services.batch_job_service.StorageCapabilityService.probe",
+        staticmethod(lambda: SimpleNamespace(required=True, enforced=False)),
+    )
+    with pytest.raises(JobError) as raised:
+        await BatchJobService(db_session).submit(
+            test_user, uuid.uuid4().hex, submit_request(revision, plan, volume)
+        )
+    assert raised.value.code == "storage_limits_unenforced"
+    assert raised.value.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_submit_secret_id_while_secrets_disabled(
+    db_session, test_user, enabled_jobs, monkeypatch
+):
+    monkeypatch.setattr(settings, "batch_jobs_secrets_enabled", False)
+    monkeypatch.setattr(settings, "workload_secret_encryption_keys", "")
+    _, revision, plan, volume = await make_resources(db_session, test_user)
+    await db_session.commit()
+    with pytest.raises(JobError) as raised:
+        await BatchJobService(db_session).submit(
+            test_user,
+            uuid.uuid4().hex,
+            submit_request(revision, plan, volume, secret_id=uuid.uuid4()),
+        )
+    assert raised.value.code == "secret_unavailable"
+    assert raised.value.status_code == 503
+
+
+# ── _require_* resource validation ─────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_require_revision_template_inactive(db_session, test_user):
+    template, revision, plan, volume = await make_resources(db_session, test_user)
+    template.is_active = False
+    await db_session.commit()
+    with pytest.raises(JobError) as raised:
+        await BatchJobService(db_session)._require_revision(test_user, revision.id)
+    assert raised.value.code == "revision_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_require_plan_rejections(db_session, test_user):
+    _, revision, plan, volume = await make_resources(db_session, test_user)
+    await db_session.commit()
+    service = BatchJobService(db_session)
+
+    plan.is_active = False
+    await db_session.commit()
+    with pytest.raises(JobError) as raised:
+        await service._require_plan(test_user, plan.id)
+    assert raised.value.code == "plan_unavailable"
+
+    plan.is_active = True
+    plan.allow_batch_jobs = False
+    await db_session.commit()
+    with pytest.raises(JobError) as raised:
+        await service._require_plan(test_user, plan.id)
+    assert raised.value.code == "plan_unavailable"
+
+    plan.allow_batch_jobs = True
+    plan.is_public = False
+    plan.visible_to_roles = ["admin"]
+    await db_session.commit()
+    with pytest.raises(JobError) as raised:
+        await service._require_plan(test_user, plan.id)
+    assert raised.value.code == "plan_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_require_volume_rejections(db_session, test_user):
+    _, revision, plan, volume = await make_resources(db_session, test_user)
+    foreign = User(
+        username=f"foreign-{uuid.uuid4().hex[:8]}",
+        email=f"foreign-{uuid.uuid4().hex[:8]}@example.test",
+        role="user",
+        is_active=True,
+        is_verified=True,
+    )
+    db_session.add(foreign)
+    await db_session.flush()
+    foreign_volume = await make_volume(db_session, foreign)
+    await db_session.commit()
+    service = BatchJobService(db_session)
+
+    with pytest.raises(JobError) as missing:
+        await service._require_volume(test_user, uuid.uuid4())
+    assert missing.value.code == "volume_unavailable"
+    with pytest.raises(JobError) as foreign_raised:
+        await service._require_volume(test_user, foreign_volume.id)
+    assert foreign_raised.value.code == "volume_unavailable"
+
+    volume.visibility = "workspace"
+    await db_session.commit()
+    with pytest.raises(JobError) as shared:
+        await service._require_volume(test_user, volume.id)
+    assert shared.value.code == "volume_unavailable"
+
+    volume.visibility = "private"
+    volume.status = "deleting"
+    await db_session.commit()
+    with pytest.raises(JobError) as busy:
+        await service._require_volume(test_user, volume.id)
+    assert busy.value.code == "volume_busy"
+
+    volume.status = "disabled"
+    await db_session.commit()
+    with pytest.raises(JobError) as disabled:
+        await service._require_volume(test_user, volume.id)
+    assert disabled.value.code == "volume_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_require_input_volumes_rejections(db_session, test_user):
+    _, revision, plan, volume = await make_resources(db_session, test_user)
+    foreign = User(
+        username=f"foreign-{uuid.uuid4().hex[:8]}",
+        email=f"foreign-{uuid.uuid4().hex[:8]}@example.test",
+        role="user",
+        is_active=True,
+        is_verified=True,
+    )
+    db_session.add(foreign)
+    await db_session.flush()
+    foreign_volume = await make_volume(db_session, foreign)
+    busy_volume = await make_volume(db_session, test_user, status="restoring")
+    await db_session.commit()
+    service = BatchJobService(db_session)
+
+    async def require(volume_id):
+        return await service._require_input_volumes(
+            test_user, [{"volume_id": volume_id, "mount_path": "inputs/x"}]
+        )
+
+    with pytest.raises(JobError) as missing:
+        await require(uuid.uuid4())
+    assert missing.value.code == "volume_unavailable"
+    assert missing.value.field == "input_volumes"
+    with pytest.raises(JobError) as busy:
+        await require(busy_volume.id)
+    assert busy.value.code == "volume_busy"
+    with pytest.raises(JobError) as foreign_raised:
+        await require(foreign_volume.id)
+    assert foreign_raised.value.code == "volume_unavailable"
+
+
+# ── Secret pinning / audit / billing failure paths inside submit ──────────────
+
+
+def _secrets_on(monkeypatch):
+    import base64
+
+    monkeypatch.setattr(settings, "batch_jobs_secrets_enabled", True)
+    monkeypatch.setattr(
+        settings,
+        "workload_secret_encryption_keys",
+        "svc1:" + base64.b64encode(b"S" * 32).decode(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_submit_secret_revoked_between_precheck_and_lock(
+    db_session, test_user, enabled_jobs, monkeypatch
+):
+    from app.services import batch_job_service as job_module
+    from app.services.workload_secret_service import (
+        SecretPinUnavailable,
+        WorkloadSecretService,
+    )
+
+    _secrets_on(monkeypatch)
+    _, revision, plan, volume = await make_resources(db_session, test_user)
+    await db_session.commit()
+    secret = await WorkloadSecretService(db_session).create_secret(
+        test_user, name="pin-race", value="s3cr3t-value", environment_template_id=None
+    )
+    await db_session.commit()
+
+    real_resolve = job_module.resolve_secret_for_submit
+
+    async def racing_resolve(db, *, owner_id, secret_id, template_id, lock=False):
+        if lock:
+            raise SecretPinUnavailable("revoked in between")
+        return await real_resolve(
+            db, owner_id=owner_id, secret_id=secret_id, template_id=template_id, lock=lock
+        )
+
+    monkeypatch.setattr(job_module, "resolve_secret_for_submit", racing_resolve)
+    with pytest.raises(JobError) as raised:
+        await BatchJobService(db_session).submit(
+            test_user,
+            uuid.uuid4().hex,
+            submit_request(revision, plan, volume, secret_id=secret.id),
+        )
+    assert raised.value.code == "secret_unavailable"
+    assert raised.value.status_code == 422
+    count = await db_session.scalar(
+        select(__import__("sqlalchemy", fromlist=["func"]).func.count()).select_from(BatchJob)
+    )
+    assert count == 0
+
+
+@pytest.mark.asyncio
+async def test_submit_secret_audit_failure_rolls_back(
+    db_session, test_user, enabled_jobs, monkeypatch
+):
+    from app.services import batch_job_service as job_module
+    from app.services.workload_secret_service import WorkloadSecretService
+
+    _secrets_on(monkeypatch)
+    _, revision, plan, volume = await make_resources(db_session, test_user)
+    await db_session.commit()
+    secret = await WorkloadSecretService(db_session).create_secret(
+        test_user, name="audit-fail", value="s3cr3t-value", environment_template_id=None
+    )
+    await db_session.commit()
+
+    class ExplodingActivity:
+        def __init__(self, db):
+            pass
+
+        def record(self, **kwargs):
+            raise RuntimeError("audit store down")
+
+    monkeypatch.setattr(job_module, "ActivityService", ExplodingActivity)
+    with pytest.raises(JobError) as raised:
+        await BatchJobService(db_session).submit(
+            test_user,
+            uuid.uuid4().hex,
+            submit_request(revision, plan, volume, secret_id=secret.id),
+        )
+    assert raised.value.code == "audit_unavailable"
+    assert raised.value.status_code == 500
+    count = await db_session.scalar(
+        select(__import__("sqlalchemy", fromlist=["func"]).func.count()).select_from(BatchJob)
+    )
+    assert count == 0
+
+
+@pytest.mark.asyncio
+async def test_submit_paid_hold_generic_failure_is_billing_unavailable(
+    db_session, test_user, enabled_jobs, monkeypatch
+):
+    from app.services import batch_job_service as job_module
+    from app.services.credit_hold_service import CreditHoldError
+
+    monkeypatch.setattr(settings, "batch_jobs_allow_paid_plans", True)
+    monkeypatch.setattr(settings, "credits_enabled", True)
+    test_user.nuke_balance = 1000
+    _, revision, plan, volume = await make_resources(db_session, test_user, cost_per_hour=36)
+    await db_session.commit()
+
+    async def exploding_hold(db, *, user_id, job_id, amount):
+        raise CreditHoldError("hold_store_down")
+
+    monkeypatch.setattr(job_module.CreditHoldService, "create_hold", exploding_hold)
+    with pytest.raises(JobError) as raised:
+        await BatchJobService(db_session).submit(
+            test_user, uuid.uuid4().hex, submit_request(revision, plan, volume)
+        )
+    assert raised.value.code == "billing_unavailable"
+    assert raised.value.status_code == 409
+    count = await db_session.scalar(
+        select(__import__("sqlalchemy", fromlist=["func"]).func.count()).select_from(BatchJob)
+    )
+    assert count == 0
+
+
+# ── Listing / cancellation edges ───────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_list_rejects_bad_filter_limit_and_cursor(db_session, test_user, enabled_jobs):
+    service = BatchJobService(db_session)
+    with pytest.raises(JobError) as bad_state:
+        await service.list(test_user, state_filter="bogus")
+    assert bad_state.value.field == "state"
+    for bad_limit in (0, 101, True, "10"):
+        with pytest.raises(JobError) as raised:
+            await service.list(test_user, limit=bad_limit)
+        assert raised.value.field == "limit"
+    with pytest.raises(JobError) as bad_cursor:
+        await service.list(test_user, cursor="!!!garbage!!!")
+    assert bad_cursor.value.field == "cursor"
+
+
+@pytest.mark.asyncio
+async def test_cancel_transition_requires_caller_transaction(test_user):
+    async with AsyncSession(test_engine, expire_on_commit=False) as db:
+        with pytest.raises(RuntimeError, match="caller-owned transaction"):
+            await BatchJobService(db).cancel_transition(uuid.uuid4(), owner_id=test_user.id)
+
+
+@pytest.mark.asyncio
+async def test_bulk_cancel_dedupes_and_isolates_generic_failures(
+    db_session, test_user, enabled_jobs, monkeypatch
+):
+    _, revision, plan, volume = await make_resources(db_session, test_user)
+    await db_session.commit()
+    service = BatchJobService(db_session)
+    first = await service.submit(
+        test_user, uuid.uuid4().hex, submit_request(revision, plan, volume)
+    )
+    second = await service.submit(
+        test_user, uuid.uuid4().hex, submit_request(revision, plan, volume)
+    )
+
+    original = service.cancel_transition
+
+    async def flaky_transition(job_id, *, owner_id):
+        if job_id == first.id:
+            raise RuntimeError("store exploded")
+        return await original(job_id, owner_id=owner_id)
+
+    monkeypatch.setattr(service, "cancel_transition", flaky_transition)
+    response = await service.bulk_cancel(test_user, [first.id, second.id, first.id])
+    assert response.total == 2
+    by_id = {item.job_id: item for item in response.results}
+    assert by_id[first.id].status == "failed"
+    assert by_id[first.id].error == "cancellation_failed"
+    assert by_id[second.id].status == "ok"
+    assert response.success_count == 1 and response.failure_count == 1
+    assert (await db_session.get(BatchJob, second.id, populate_existing=True)).state == "cancelled"
+
+
+# ── Clone edges ────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_clone_refused_for_recovery_required_source(db_session, test_user, enabled_jobs):
+    _, revision, plan, volume = await make_resources(db_session, test_user)
+    await db_session.commit()
+    service = BatchJobService(db_session)
+    submitted = await service.submit(
+        test_user, uuid.uuid4().hex, submit_request(revision, plan, volume)
+    )
+    row = await db_session.get(BatchJob, submitted.id, populate_existing=True)
+    row.state = "recovery_required"
+    await db_session.commit()
+    with pytest.raises(JobError) as raised:
+        await service.clone(test_user, submitted.id)
+    assert raised.value.code == "recovery_required"
+    assert raised.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_clone_rejects_malformed_frozen_inputs(db_session, test_user, enabled_jobs):
+    _, revision, plan, volume = await make_resources(db_session, test_user)
+    await db_session.commit()
+    service = BatchJobService(db_session)
+    submitted = await service.submit(
+        test_user, uuid.uuid4().hex, submit_request(revision, plan, volume)
+    )
+    row = await db_session.get(BatchJob, submitted.id, populate_existing=True)
+    row.input_volumes = [{"volume_id": "not-a-uuid", "mount_path": "inputs/x"}]
+    await db_session.commit()
+    with pytest.raises(JobError) as raised:
+        await service.clone(test_user, submitted.id)
+    assert raised.value.code == "invalid_request"
+    assert raised.value.field == "input_volumes"
+
+
+@pytest.mark.asyncio
+async def test_clone_inherits_retry_policy(db_session, test_user, enabled_jobs):
+    from app.schemas.batch_job import RetryPolicy
+
+    _, revision, plan, volume = await make_resources(db_session, test_user)
+    await db_session.commit()
+    service = BatchJobService(db_session)
+    submitted = await service.submit(
+        test_user,
+        uuid.uuid4().hex,
+        submit_request(
+            revision,
+            plan,
+            volume,
+            retry_policy=RetryPolicy(max_attempts=3, backoff_base_seconds=0, backoff_cap_seconds=0),
+        ),
+    )
+    cloned = await service.clone(test_user, submitted.id)
+    assert cloned.id != submitted.id
+    assert cloned.retry_policy.max_attempts == 3
+
+
+# ── Sweep edges ────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_submit_sweep_rejects_empty_and_oversized_parameters(
+    db_session, test_user, enabled_jobs, monkeypatch
+):
+    _, revision, plan, volume = await make_resources(db_session, test_user)
+    await db_session.commit()
+    service = BatchJobService(db_session)
+    base = {
+        "name": None,
+        "revision_id": revision.id,
+        "plan_id": plan.id,
+        "volume_id": volume.id,
+        "max_runtime_seconds": 600,
+        "outputs": [],
+        "retry_policy": None,
+        "input_volumes": None,
+        "secret_id": None,
+    }
+    with pytest.raises(JobError) as empty:
+        await service.submit_sweep(
+            test_user, uuid.uuid4().hex, SimpleNamespace(**{**base, "parameters": []})
+        )
+    assert empty.value.field == "parameters"
+
+    monkeypatch.setattr(settings, "batch_jobs_sweep_max_children", 1)
+    with pytest.raises(JobError) as oversized:
+        await service.submit_sweep(
+            test_user, uuid.uuid4().hex, SimpleNamespace(**{**base, "parameters": [["a"], ["b"]]})
+        )
+    assert oversized.value.field == "parameters"
+
+
+@pytest.mark.asyncio
+async def test_submit_sweep_queue_full_refuses_whole_group(
+    db_session, test_user, enabled_jobs, monkeypatch
+):
+    from app.models.batch_job import BatchJobGroup
+    from app.schemas.batch_job import BatchJobSweepRequest
+
+    _, revision, plan, volume = await make_resources(db_session, test_user)
+    await db_session.commit()
+    owner_id = test_user.id
+    monkeypatch.setattr(settings, "batch_jobs_max_queued_per_owner", 1)
+    with pytest.raises(JobError) as raised:
+        await BatchJobService(db_session).submit_sweep(
+            test_user,
+            uuid.uuid4().hex,
+            BatchJobSweepRequest(
+                name="Too many",
+                revision_id=revision.id,
+                plan_id=plan.id,
+                volume_id=volume.id,
+                parameters=[["python", "a.py"], ["python", "b.py"]],
+                max_runtime_seconds=600,
+            ),
+        )
+    assert raised.value.code == "queue_full"
+    assert raised.value.status_code == 409
+    from sqlalchemy import func as _func
+
+    assert await db_session.scalar(select(_func.count()).select_from(BatchJobGroup)) == 0
+    assert (
+        await db_session.scalar(
+            select(_func.count()).select_from(BatchJob).where(BatchJob.user_id == owner_id)
+        )
+        == 0
+    )

@@ -21,6 +21,19 @@ ADMISSION_REVISION = "e2c7a9f4d6b1"
 BEFORE_PLAN_AVAILABILITY = "f1a2b3c4d5e6"
 PLAN_AVAILABILITY = "a3b8c1d4e5f6"
 HEAD_REVISION = "d42cf30ea917"
+ACCOUNT_REVISION = "b8c4a2f19d03"
+SCHEDULING_REVISION = "c7e5a9b2d814"
+ARTIFACTS_REVISION = "c3f9a8d2e517"
+WEBHOOK_REVISION = "e7b4c9a2d301"
+SECRETS_REVISION = "d4e8f1a2b603"
+STARTER_REVISION = "9f4c2a7b8e31"
+RETRIES_REVISION = "23fd1dfbcab5"
+GPU_REVISION = "0a10151b165f"
+MULTIVOL_REVISION = "b45d8e2f7a91"
+PAUSE_REVISION = "7c9e2a4b6d81"
+SHARED_BACKUP_REVISION = "a91d4c7e2f63"
+TEMPLATE_REVISION = "d41f8a2c6e90"
+TOTP_REVISION = "c21f9e8a7b42"
 
 REQUIRED_JOB_COLUMNS = {
     "user_id",
@@ -31,6 +44,9 @@ REQUIRED_JOB_COLUMNS = {
     "plan_id",
     "volume_id",
     "argv",
+    "declared_outputs",
+    "input_volumes",
+    "output_evidence",
     "max_runtime_seconds",
     "state",
     "reason_code",
@@ -297,16 +313,35 @@ def test_plan_availability_migration_backfills_only_when_adding_flag(
 def test_batch_job_migration_upgrade_downgrade_and_reupgrade(migration_database):
     config, database = migration_database
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == [HEAD_REVISION]
+    assert script.get_heads() == [TOTP_REVISION]
+    assert script.get_revision(TOTP_REVISION).down_revision == TEMPLATE_REVISION
+    assert script.get_revision(TEMPLATE_REVISION).down_revision == SHARED_BACKUP_REVISION
+    assert script.get_revision(SHARED_BACKUP_REVISION).down_revision == PAUSE_REVISION
+    assert script.get_revision(PAUSE_REVISION).down_revision == MULTIVOL_REVISION
+    assert script.get_revision(MULTIVOL_REVISION).down_revision == GPU_REVISION
+    assert script.get_revision(GPU_REVISION).down_revision == RETRIES_REVISION
+    assert script.get_revision(RETRIES_REVISION).down_revision == STARTER_REVISION
+    assert script.get_revision(STARTER_REVISION).down_revision == SECRETS_REVISION
+    assert script.get_revision(SECRETS_REVISION).down_revision == WEBHOOK_REVISION
+    assert script.get_revision(WEBHOOK_REVISION).down_revision == ARTIFACTS_REVISION
     assert script.get_revision(BATCH_REVISION).down_revision == PREVIOUS_REVISION
     assert script.get_revision(ADMISSION_REVISION).down_revision == BATCH_REVISION
     assert script.get_revision(HEAD_REVISION).down_revision == PLAN_AVAILABILITY
+    assert script.get_revision(ACCOUNT_REVISION).down_revision == HEAD_REVISION
+    assert script.get_revision(SCHEDULING_REVISION).down_revision == ACCOUNT_REVISION
+    assert script.get_revision(ARTIFACTS_REVISION).down_revision == SCHEDULING_REVISION
     assert script.get_revision(PLAN_AVAILABILITY).down_revision == BEFORE_PLAN_AVAILABILITY
     assert script.get_revision(BEFORE_PLAN_AVAILABILITY).down_revision == ADMISSION_REVISION
 
     command.upgrade(config, "head")
     upgraded = asyncio.run(schema_state(database))
-    assert upgraded["revision"] == HEAD_REVISION
+    assert upgraded["revision"] == TOTP_REVISION
+    assert {"reserved_gpu", "reserved_gpu_devices"} <= upgraded["columns"]
+    assert "server_snapshots" in upgraded["tables"]
+    assert "batch_job_templates" in upgraded["tables"]
+    assert "system_webhook_endpoints" in upgraded["tables"]
+    assert {"job_schedules", "schedule_run_history"} <= upgraded["tables"]
+    assert {"scheduled_for", "activated_at"} <= upgraded["columns"]
     assert {"batch_jobs", "batch_job_logs", "credit_holds"} <= upgraded["tables"]
     assert REQUIRED_JOB_COLUMNS <= upgraded["columns"]
     assert upgraded["hold_columns"] == REQUIRED_HOLD_COLUMNS
@@ -350,6 +385,9 @@ def test_batch_job_migration_upgrade_downgrade_and_reupgrade(migration_database)
 
     row, log, hold = asyncio.run(seed_rows(database))
     assert row["state"] == "queued"
+    assert row["declared_outputs"] in ([], "[]")
+    assert row["input_volumes"] in ([], "[]")
+    assert row["output_evidence"] is None
     assert row["billing_mode"] == "zero_cost"
     assert row["charged_credits"] == 0
     assert row["authorized_credits"] == 0
@@ -371,6 +409,9 @@ def test_batch_job_migration_upgrade_downgrade_and_reupgrade(migration_database)
 
     command.downgrade(config, PLAN_AVAILABILITY)
     before_checkpoints = asyncio.run(schema_state(database))
+    assert {"declared_outputs", "output_evidence", "input_volumes"}.isdisjoint(
+        before_checkpoints["columns"]
+    )
     assert {"prepare_requested_at", "prepared_at"}.isdisjoint(before_checkpoints["columns"])
     command.upgrade(config, "head")
     with_checkpoints = asyncio.run(schema_state(database))
@@ -422,7 +463,19 @@ def test_batch_job_migration_upgrade_downgrade_and_reupgrade(migration_database)
 
     command.upgrade(config, "head")
     reupgraded = asyncio.run(schema_state(database))
-    assert reupgraded["revision"] == HEAD_REVISION
+    assert reupgraded["revision"] == TOTP_REVISION
+    assert {"reserved_gpu", "reserved_gpu_devices"} <= reupgraded["columns"]
+    assert "system_webhook_endpoints" in reupgraded["tables"]
     assert {"batch_jobs", "batch_job_logs", "credit_holds"} <= reupgraded["tables"]
     assert REQUIRED_JOB_COLUMNS <= reupgraded["columns"]
     assert reupgraded["hold_columns"] == REQUIRED_HOLD_COLUMNS
+
+    # Scheduling + artifacts downgrade cleanly back to account tokens.
+    command.downgrade(config, ACCOUNT_REVISION)
+    scheduling_downgraded = asyncio.run(schema_state(database))
+    assert scheduling_downgraded["revision"] == ACCOUNT_REVISION
+    assert "job_schedules" not in scheduling_downgraded["tables"]
+    assert "schedule_run_history" not in scheduling_downgraded["tables"]
+    assert {"scheduled_for", "activated_at", "missed_count"}.isdisjoint(
+        scheduling_downgraded["columns"]
+    )

@@ -13,7 +13,11 @@ import {
   shortAdminJobReference,
 } from '../../lib/admin-jobs'
 import type { AdminJobErrorInfo } from '../../lib/admin-jobs'
-import type { AdminJobCancelResult, AdminJobEntry } from '../../types/admin-jobs'
+import type {
+  AdminJobBulkCancelResponse,
+  AdminJobCancelResult,
+  AdminJobEntry,
+} from '../../types/admin-jobs'
 import { Button } from '../ui/button'
 import {
   Dialog,
@@ -245,6 +249,167 @@ export function AdminJobCancelOutcome({
               </dd>
             </div>
           </dl>
+        </div>
+        {onDismiss && (
+          <Button type="button" size="sm" variant="ghost" onClick={onDismiss}>
+            Dismiss
+          </Button>
+        )}
+      </div>
+    </section>
+  )
+}
+
+export interface AdminJobBulkCancelDialogProps {
+  entries: AdminJobEntry[]
+  busy: boolean
+  error: AdminJobErrorInfo | null
+  onSubmit: (reason: string) => void
+  onClose: () => void
+}
+
+export function AdminJobBulkCancelDialog({
+  entries,
+  busy,
+  error,
+  onSubmit,
+  onClose,
+}: AdminJobBulkCancelDialogProps) {
+  const [reason, setReason] = useState('')
+  const [reasonError, setReasonError] = useState<string | null>(null)
+  const submitEnabled = canSubmitAdminJobReason(reason, busy)
+
+  const handleSubmit = (event: React.FormEvent) => {
+    event.preventDefault()
+    if (busy) return
+    const validation = adminJobReasonValidationError(reason)
+    if (validation) {
+      setReasonError(validation)
+      return
+    }
+    setReasonError(null)
+    onSubmit(normalizeAdminJobReason(reason))
+  }
+
+  return (
+    <Dialog open onOpenChange={(next) => !next && onClose()}>
+      <DialogContent data-testid="admin-job-bulk-cancel-dialog">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <Clock className="h-5 w-5 text-primary" />
+            Cancel selected batch jobs
+          </DialogTitle>
+          <DialogDescription>
+            Record one reason and request cancellation for{' '}
+            <span className="font-mono text-foreground">{entries.length}</span> selected job
+            {entries.length === 1 ? '' : 's'} (
+            {entries.map((e) => shortAdminJobReference(e.id)).join(', ')}). Each job is audited and
+            committed separately; the server decides each safe transition.
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="mt-4 flex items-start gap-2 rounded-xl border border-border/60 bg-muted/30 p-3 text-xs text-muted-foreground">
+          <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+          <p>
+            A queued job cancels immediately. A starting or running job records a stop request and
+            stops only after verified runtime termination. Cancellation never force-releases a
+            reservation, volume guard, or credit hold. Recovery-required jobs use proof-backed
+            reconcile instead.
+          </p>
+        </div>
+
+        <form id="admin-job-bulk-cancel-form" onSubmit={handleSubmit} className="mt-4 space-y-4">
+          <div className="space-y-2">
+            <Label htmlFor="admin-job-bulk-cancel-reason">Reason</Label>
+            <Textarea
+              id="admin-job-bulk-cancel-reason"
+              data-testid="admin-job-bulk-cancel-reason"
+              value={reason}
+              minLength={ADMIN_JOB_REASON_MIN_LENGTH}
+              maxLength={ADMIN_JOB_REASON_MAX_LENGTH}
+              disabled={busy}
+              rows={3}
+              autoResize={false}
+              placeholder="Why is this cancellation needed?"
+              aria-invalid={reasonError ? true : undefined}
+              aria-describedby="admin-job-bulk-cancel-reason-help"
+              onChange={(event) => {
+                setReason(event.target.value)
+                if (reasonError) setReasonError(null)
+              }}
+            />
+            {reasonError && (
+              <p className="text-xs text-destructive" role="alert">
+                {reasonError}
+              </p>
+            )}
+            <div
+              id="admin-job-bulk-cancel-reason-help"
+              className="flex items-center justify-between gap-2 text-xs text-muted-foreground"
+            >
+              <span>
+                Recorded in each job audit log and sent to each owner. Required,{' '}
+                {ADMIN_JOB_REASON_MIN_LENGTH}-{ADMIN_JOB_REASON_MAX_LENGTH} characters.
+              </span>
+              <span className="shrink-0 font-mono">
+                {reason.length}/{ADMIN_JOB_REASON_MAX_LENGTH}
+              </span>
+            </div>
+          </div>
+
+          {error && <CancelErrorNotice error={error} />}
+        </form>
+
+        <DialogFooter>
+          <Button variant="outline" type="button" onClick={onClose} disabled={busy}>
+            Keep jobs
+          </Button>
+          <Button
+            type="submit"
+            form="admin-job-bulk-cancel-form"
+            data-testid="admin-job-bulk-cancel-submit"
+            variant="destructive"
+            loading={busy}
+            disabled={!submitEnabled}
+          >
+            Request cancellation
+          </Button>
+        </DialogFooter>
+        <DialogClose onClick={onClose} />
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+export function AdminJobBulkCancelOutcome({
+  result,
+  onDismiss,
+}: {
+  result: AdminJobBulkCancelResponse
+  onDismiss?: () => void
+}) {
+  return (
+    <section
+      role="status"
+      data-testid="admin-job-bulk-cancel-outcome"
+      className="rounded-xl border border-border/60 bg-muted/30 p-4 text-foreground"
+    >
+      <div className="flex items-start gap-2">
+        <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+        <div className="min-w-0 flex-1 space-y-2">
+          <p className="text-sm font-medium">
+            Bulk cancellation: {result.success_count} ok, {result.failure_count} failed
+          </p>
+          <ul className="space-y-1 text-xs">
+            {result.results.map((item) => (
+              <li key={item.job_id} className="flex flex-wrap gap-2">
+                <span className="font-mono">{shortAdminJobReference(item.job_id)}</span>
+                <span>
+                  {item.status === 'ok' ? (item.outcome ?? 'ok') : (item.error ?? 'failed')}
+                </span>
+              </li>
+            ))}
+          </ul>
         </div>
         {onDismiss && (
           <Button type="button" size="sm" variant="ghost" onClick={onDismiss}>

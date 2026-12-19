@@ -233,6 +233,8 @@ def _operations(snapshot, kind: str):
 async def test_collect_reports_bounded_recovery_state(db_session, test_user, monkeypatch):
     monkeypatch.setattr(settings, "registry_verification_policy", "require")
     await db_session.execute(delete(WorkerHeartbeat))
+    await db_session.execute(delete(EnvironmentRevision))
+    await db_session.execute(delete(EnvironmentTemplate))
     await db_session.flush()
     now = utc_now()
     fresh_executor = uuid.uuid4()
@@ -395,6 +397,8 @@ async def test_recovery_required_rows_are_not_counted_as_stalled(db_session, tes
 @pytest.mark.asyncio
 async def test_collect_with_no_rows_reports_zeroes(db_session):
     await db_session.execute(delete(WorkerHeartbeat))
+    await db_session.execute(delete(EnvironmentRevision))
+    await db_session.execute(delete(EnvironmentTemplate))
     await db_session.flush()
     snapshot = await collect_recovery_metrics(db_session, now=utc_now())
 

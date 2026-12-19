@@ -20,6 +20,7 @@ from app.core.security import get_user_permissions
 from app.db.session import get_db
 from app.dependencies import PermissionChecker, require_permissions
 from app.models.user import User
+from app.services.email_service import enqueue_welcome_email
 from app.services.user_service import UserService
 
 router = APIRouter()
@@ -78,6 +79,8 @@ class UserResponse(BaseModel):
     credit_requests_blocked: bool = False
     credit_requests_blocked_until: str | None = None
     has_active_credit_request_block: bool = False
+    totp_enabled: bool = False
+    totp_enabled_at: str | None = None
 
 
 class UserListResponse(BaseModel):
@@ -87,7 +90,7 @@ class UserListResponse(BaseModel):
 
 class DisableUserRequest(BaseModel):
     disabled: bool = True
-    reason: str | None = None
+    reason: str | None = Field(default=None, max_length=500)
 
 
 class ChangePasswordRequest(BaseModel):
@@ -95,8 +98,17 @@ class ChangePasswordRequest(BaseModel):
     new_password: str = Field(..., min_length=6)
 
 
-def serialize_user(user: User) -> dict:
-    """Serialize user to dict"""
+class AdminPasswordResetRequest(BaseModel):
+    reason: str = Field(..., min_length=8, max_length=500)
+
+
+def serialize_user(user: User, merged_preferences: dict | None = None) -> dict:
+    """Serialize user to dict.
+
+    ``merged_preferences`` lets self-profile endpoints pass defaults merged
+    over the stored preferences (resolved starter IDs + normalised
+    onboarding state); admin/list serialisation keeps the raw stored dict.
+    """
     return {
         "id": str(user.id),
         "username": user.username,
@@ -109,7 +121,9 @@ def serialize_user(user: User) -> dict:
         "permissions": get_user_permissions(user),
         "nuke_balance": user.nuke_balance,
         "profile": user.profile or {},
-        "preferences": user.preferences or {},
+        "preferences": merged_preferences
+        if merged_preferences is not None
+        else (user.preferences or {}),
         "profile_visibility": user.profile_visibility or "private",
         "oauth_provider": user.oauth_provider,
         "is_active": user.is_active,
@@ -133,6 +147,8 @@ def serialize_user(user: User) -> dict:
             else None
         ),
         "has_active_credit_request_block": user.has_active_credit_request_block,
+        "totp_enabled": user.totp_enabled,
+        "totp_enabled_at": user.totp_enabled_at.isoformat() if user.totp_enabled_at else None,
     }
 
 
@@ -186,9 +202,12 @@ async def discover_users(
 @router.get("/me/profile", response_model=UserResponse)
 async def get_my_profile(
     current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """Get current user's profile"""
-    return serialize_user(current_user)
+    from app.services.onboarding_service import merge_user_preferences
+
+    return serialize_user(current_user, await merge_user_preferences(db, current_user))
 
 
 @router.put("/me/profile", response_model=UserResponse)
@@ -217,7 +236,9 @@ async def update_my_profile(
         update_data["profile_visibility"] = request.profile_visibility
 
     user = await service.update_user(str(current_user.id), update_data)
-    return serialize_user(user)
+    from app.services.onboarding_service import merge_user_preferences
+
+    return serialize_user(user, await merge_user_preferences(db, user))
 
 
 @router.post("/me/avatar", response_model=UserResponse)
@@ -465,6 +486,10 @@ async def create_user(
         created_by=current_user,
     )
 
+    # Best-effort welcome email after the create commit (service.create_user
+    # commits); delivery failure must never block account creation.
+    enqueue_welcome_email(user.email, user.username, int(user.nuke_balance or 0))
+
     return serialize_user(user)
 
 
@@ -565,7 +590,7 @@ async def delete_user(
         )
 
     service = UserService(db)
-    await service.delete_user(user_id)
+    await service.delete_user(user_id, actor_id=str(current_user.id))
     return None
 
 
@@ -585,8 +610,44 @@ async def disable_user(
         )
 
     service = UserService(db)
-    user = await service.disable_user(user_id, disabled=request.disabled, reason=request.reason)
+    user = await service.disable_user(
+        user_id,
+        disabled=request.disabled,
+        reason=request.reason,
+        actor_id=str(current_user.id),
+    )
     return serialize_user(user)
+
+
+@router.post("/{user_id}/password-reset")
+async def admin_issue_password_reset(
+    user_id: str,
+    request: AdminPasswordResetRequest,
+    _jwt=Depends(require_jwt_auth()),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Issue a password-reset email for a user (JWT + admin permission)."""
+    checker = PermissionChecker(current_user)
+    checker.require_all([Permission.ADMIN_ACCESS, Permission.USERS_UPDATE])
+
+    if not request.reason.strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="A reason is required")
+
+    service = UserService(db)
+    user = await service.get_by_id(user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    from app.services.account_token_service import AccountTokenService
+
+    issued = await AccountTokenService(db).request_password_reset(user.email)
+    if not issued:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password reset cannot be issued for this user",
+        )
+    return {"message": "Password reset link sent to the user"}
 
 
 @router.post("/{user_id}/impersonate")
@@ -596,8 +657,16 @@ async def impersonate_user(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_permissions(Permission.USERS_IMPERSONATE)),
 ):
-    """Impersonate a user (Super Admin only). Returns temporary JWT."""
+    """Impersonate a user (Super Admin only). Returns temporary JWT.
+
+    Issuance is an explicit fail-closed audit pocket: a ``user.impersonate``
+    row is committed before the token is returned, and an audit failure
+    blocks issuance with 500 ``audit_unavailable``. The token itself is
+    never written to the audit log. There is no separate use/expiry
+    endpoint; the issued JWT carries ``impersonated_by`` for its lifetime.
+    """
     from app.api.auth import create_access_token
+    from app.services.activity_service import ActivityService
 
     service = UserService(db)
     user = await service.get_by_id(user_id)
@@ -610,11 +679,32 @@ async def impersonate_user(
         data={"sub": user.username, "impersonated_by": str(current_user.id)},
         expires_delta=__import__("datetime").timedelta(minutes=30),
     )
+    impersonated_user = serialize_user(user)
+
+    try:
+        ActivityService(db).record(
+            action="user.impersonate",
+            target_type="user",
+            target_id=str(user.id),
+            actor_id=str(current_user.id),
+            details={
+                "username": user.username,
+                "impersonated_role": user.role,
+                "expires_in_minutes": 30,
+            },
+        )
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"code": "audit_unavailable"},
+        ) from None
 
     return {
         "access_token": token,
         "token_type": "bearer",
-        "impersonated_user": serialize_user(user),
+        "impersonated_user": impersonated_user,
     }
 
 

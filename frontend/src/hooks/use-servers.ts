@@ -65,8 +65,8 @@ interface UpdateServerData {
 
 type PendingOperation = {
   serverId: string
-  type: 'start' | 'stop' | 'restart' | 'delete'
-  targetStatus: 'running' | 'stopped' | 'deleted'
+  type: 'start' | 'stop' | 'restart' | 'delete' | 'pause' | 'resume'
+  targetStatus: 'running' | 'paused' | 'stopped' | 'deleted'
 }
 
 export function useServerActions() {
@@ -302,6 +302,68 @@ export function useServerActions() {
     },
   })
 
+  const pauseServer = useMutation({
+    mutationFn: ({ serverId, reason }: { serverId: string; reason?: string }) =>
+      api.post<{ message: string; server_id: string; status: Server['status'] }>(
+        `/servers/${serverId}/pause`,
+        { reason }
+      ),
+    onMutate: (variables) => {
+      addPendingOp(variables.serverId, 'pause', 'paused')
+    },
+    onSuccess: (data, variables) => {
+      const serverId = variables.serverId
+      queryClient.setQueryData(['servers'], (old: Server[] | undefined) => {
+        if (!old) return old
+        return old.map((s) => (s.id === serverId ? { ...s, status: data.status } : s))
+      })
+      removePendingOp(serverId)
+      queryClient.invalidateQueries({ queryKey: ['servers'] })
+      queryClient.invalidateQueries({ queryKey: ['dashboard'] })
+    },
+    onError: (error: Error, variables) => {
+      removePendingOp(variables.serverId)
+      console.error('Failed to pause server:', error.message)
+      useToastStore.getState().addToast({
+        type: 'error',
+        title: 'Failed to pause server',
+        message: error.message,
+        duration: 8000,
+      })
+    },
+  })
+
+  const resumeServer = useMutation({
+    mutationFn: ({ serverId, reason }: { serverId: string; reason?: string }) =>
+      api.post<{ message: string; server_id: string; status: Server['status'] }>(
+        `/servers/${serverId}/resume`,
+        { reason }
+      ),
+    onMutate: (variables) => {
+      addPendingOp(variables.serverId, 'resume', 'running')
+    },
+    onSuccess: (data, variables) => {
+      const serverId = variables.serverId
+      queryClient.setQueryData(['servers'], (old: Server[] | undefined) => {
+        if (!old) return old
+        return old.map((s) => (s.id === serverId ? { ...s, status: data.status } : s))
+      })
+      removePendingOp(serverId)
+      queryClient.invalidateQueries({ queryKey: ['servers'] })
+      queryClient.invalidateQueries({ queryKey: ['dashboard'] })
+    },
+    onError: (error: Error, variables) => {
+      removePendingOp(variables.serverId)
+      console.error('Failed to resume server:', error.message)
+      useToastStore.getState().addToast({
+        type: 'error',
+        title: 'Failed to resume server',
+        message: error.message,
+        duration: 8000,
+      })
+    },
+  })
+
   const deleteServer = useMutation({
     mutationFn: ({ serverId, reason }: { serverId: string; reason?: string }) =>
       api.delete<{ message: string }>(`/servers/${serverId}`, reason ? { reason } : undefined),
@@ -338,6 +400,8 @@ export function useServerActions() {
     startServer,
     stopServer,
     restartServer,
+    pauseServer,
+    resumeServer,
     deleteServer,
     isOperationPending,
   }
@@ -354,7 +418,38 @@ export interface ServerSchedule {
   last_run_at?: string
   next_run_at?: string
   run_count: number
+  missed_count?: number
+  consecutive_failures?: number
+  last_error?: string | null
+  last_outcome?: string | null
   created_at?: string
+}
+
+export interface ServerScheduleRun {
+  id: string
+  schedule_kind: string
+  schedule_id: string
+  outcome: string
+  reason_code: string | null
+  detail: string | null
+  occurrence_at: string | null
+  evaluated_at: string | null
+  missed_count: number
+  result_id: string | null
+  created_at: string | null
+}
+
+export function useServerScheduleRuns(serverId: string, scheduleId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ['server-schedules', serverId, scheduleId, 'runs'],
+    queryFn: async () => {
+      const response = await api.get<{ runs: ServerScheduleRun[] }>(
+        `/schedules/servers/${serverId}/schedules/${scheduleId}/runs`
+      )
+      return response.runs
+    },
+    enabled: !!serverId && !!scheduleId && enabled,
+  })
 }
 
 export function useServerSchedules(serverId: string) {

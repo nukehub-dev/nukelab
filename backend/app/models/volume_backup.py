@@ -28,6 +28,16 @@ class VolumeBackup(Base):
         UUID(as_uuid=True), ForeignKey("volumes.id", ondelete="SET NULL"), nullable=True, index=True
     )
     source_display_name = Column(String(255), nullable=True)
+    # Visibility/workspace the source had when the backup was reserved (audit
+    # context only; authorization is rechecked at reserve/execute time).
+    # Legacy rows captured before shared backups existed keep NULLs.
+    source_visibility = Column(String(20), nullable=True)
+    source_workspace_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("shared_workspaces.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     source_metadata = Column(JSONB, nullable=True)
     format_version = Column(String(50), nullable=True)
     sha256 = Column(String(64), nullable=True)

@@ -103,6 +103,11 @@ class HealthCheckService:
             container_client = await get_fresh_driver()
             info = await container_client.get_container_info(container_id)
             state = info.get("State", {})
+            if state.get("Paused") is True or state.get("Status") == "paused":
+                # Health tasks skip paused servers entirely: a frozen
+                # container is not unhealthy, and the runtime observer owns
+                # mapping it to the first-class "paused" server status.
+                return
             health = state.get("Health", {})
             health_status = health.get("Status", "unknown")
             if health_status == "unknown":
@@ -239,7 +244,10 @@ class HealthCheckService:
             )
             await self.db.commit()
             await NotificationService(self.db).server_restarted(
-                user_id=owner_id, server_name=server_name, action_url=f"/servers/{server_id}"
+                user_id=owner_id,
+                server_name=server_name,
+                action_url=f"/servers/{server_id}",
+                server_id=str(server_id),
             )
             logger.info("Server %s: auto-restart successful", server_id)
         except Exception as error:

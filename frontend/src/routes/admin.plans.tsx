@@ -33,6 +33,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useDiscoverUsers } from '../hooks/use-users'
 import { useWorkspaces } from '../hooks/use-workspaces'
 import { useDataTable } from '../hooks/use-data-table'
+import { useReasonDialog } from '../hooks/use-reason-dialog'
 import { useThemeStore } from '../stores/theme-store'
 import { useAuthStore, PERMISSIONS } from '../stores/auth-store'
 import { usePageGuard } from '../hooks/use-page-guard'
@@ -82,6 +83,7 @@ function PlansPage() {
   })
   const density = useThemeStore((state) => state.density)
   const { confirm, dialog } = useConfirmDialog()
+  const { prompt: promptReason, dialog: reasonDialog } = useReasonDialog()
   const canManagePlans = useAuthStore((state) => state.canManagePlans())
 
   const {
@@ -154,6 +156,7 @@ function PlansPage() {
     visible_to_roles: ['user'] as string[],
     allow_servers: true,
     allow_batch_jobs: false,
+    is_starter: false,
     priority: 0,
   })
 
@@ -182,6 +185,7 @@ function PlansPage() {
       visible_to_roles: ['user'],
       allow_servers: true,
       allow_batch_jobs: false,
+      is_starter: false,
       priority: 0,
     })
     setDialogOpen(true)
@@ -204,7 +208,8 @@ function PlansPage() {
       is_public: plan.is_public,
       visible_to_roles: plan.visible_to_roles || ['user'],
       allow_servers: plan.allow_servers ?? true,
-      allow_batch_jobs: (plan.allow_batch_jobs ?? true) && plan.gpu_limit === 0,
+      is_starter: plan.is_starter ?? false,
+      allow_batch_jobs: plan.allow_batch_jobs ?? true,
       priority: plan.priority,
     })
     setDialogOpen(true)
@@ -213,6 +218,24 @@ function PlansPage() {
   const openAccessDialog = (plan: Plan) => {
     setAccessPlan(plan)
     setAccessDialogOpen(true)
+  }
+
+  // Permanent deletion requires a bounded reason (8-500 chars) for the audit log.
+  const confirmPermanentDelete = async (plan: Plan) => {
+    const confirmed = await confirm({
+      title: 'Delete Plan',
+      description: `Are you sure you want to delete ${plan.name}?`,
+      confirmLabel: 'Delete',
+      cancelLabel: 'Cancel',
+      variant: 'danger',
+    })
+    if (!confirmed) return
+    const reason = await promptReason({
+      title: 'Reason Required',
+      description: `Provide a reason for permanently deleting ${plan.name} (8-500 characters). It is recorded in the audit log.`,
+      actionLabel: 'Delete',
+    })
+    if (reason) deletePlan.mutate({ planId: plan.id, reason })
   }
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -235,6 +258,7 @@ function PlansPage() {
           visible_to_roles: formData.visible_to_roles,
           allow_servers: formData.allow_servers,
           allow_batch_jobs: formData.allow_batch_jobs,
+          is_starter: formData.is_starter,
           priority: formData.priority,
         },
       })
@@ -255,6 +279,7 @@ function PlansPage() {
         visible_to_roles: formData.visible_to_roles,
         allow_servers: formData.allow_servers,
         allow_batch_jobs: formData.allow_batch_jobs,
+        is_starter: formData.is_starter,
         priority: formData.priority,
       })
     }
@@ -477,16 +502,7 @@ function PlansPage() {
                   )}
                   <Tooltip content="Delete">
                     <motion.button
-                      onClick={async () => {
-                        const confirmed = await confirm({
-                          title: 'Delete Plan',
-                          description: `Are you sure you want to delete ${plan.name}?`,
-                          confirmLabel: 'Delete',
-                          cancelLabel: 'Cancel',
-                          variant: 'danger',
-                        })
-                        if (confirmed) deletePlan.mutate(plan.id)
-                      }}
+                      onClick={() => confirmPermanentDelete(plan)}
                       disabled={deletePlan.isPending}
                       className="inline-flex p-1.5 rounded-lg hover:bg-destructive/10 text-destructive transition-colors"
                     >
@@ -644,16 +660,7 @@ function PlansPage() {
             )}
             <Tooltip content="Delete">
               <button
-                onClick={async () => {
-                  const confirmed = await confirm({
-                    title: 'Delete Plan',
-                    description: `Are you sure you want to delete ${plan.name}?`,
-                    confirmLabel: 'Delete',
-                    cancelLabel: 'Cancel',
-                    variant: 'danger',
-                  })
-                  if (confirmed) deletePlan.mutate(plan.id)
-                }}
+                onClick={() => confirmPermanentDelete(plan)}
                 disabled={deletePlan.isPending}
                 className="p-1.5 rounded-lg hover:bg-destructive/10 text-destructive transition-colors inline-flex"
               >
@@ -808,14 +815,9 @@ function PlansPage() {
                     type="number"
                     min={0}
                     value={formData.gpu_limit}
-                    onChange={(e) => {
-                      const gpu = parseInt(e.target.value) || 0
-                      setFormData({
-                        ...formData,
-                        gpu_limit: gpu,
-                        allow_batch_jobs: gpu > 0 ? false : formData.allow_batch_jobs,
-                      })
-                    }}
+                    onChange={(e) =>
+                      setFormData({ ...formData, gpu_limit: parseInt(e.target.value) || 0 })
+                    }
                   />
                 </div>
                 <div className="space-y-2">
@@ -882,28 +884,29 @@ function PlansPage() {
                     />
                     <span className="text-sm">Servers</span>
                   </label>
-                  <label
-                    className={
-                      formData.gpu_limit > 0
-                        ? 'flex items-center gap-3 cursor-not-allowed opacity-60'
-                        : 'flex items-center gap-3 cursor-pointer group'
-                    }
-                  >
+                  <label className="flex items-center gap-3 cursor-pointer group">
                     <Checkbox
                       checked={formData.allow_batch_jobs}
-                      disabled={formData.gpu_limit > 0}
                       onChange={(checked) =>
                         setFormData({ ...formData, allow_batch_jobs: checked })
                       }
                     />
                     <span className="text-sm">Batch jobs</span>
                   </label>
+                  <label className="flex items-center gap-3 cursor-pointer group">
+                    <Checkbox
+                      checked={formData.is_starter}
+                      onChange={(checked) => setFormData({ ...formData, is_starter: checked })}
+                    />
+                    <span className="text-sm">Starter plan — preselected for new users</span>
+                  </label>
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  Enable Batch jobs to offer this plan in the job form. Batch jobs require a
-                  CPU-only plan; job-only plans are hidden from server deployment. Queued jobs using
-                  this plan fail admission if Batch jobs is disabled. The same hourly cost is used
-                  for both.
+                  Enable Batch jobs to offer this plan in the job form, including GPU plans (devices
+                  are reserved exclusively at admission). Job-only plans are hidden from server
+                  deployment. Queued jobs using this plan fail admission if Batch jobs is disabled.
+                  The same hourly cost is used for both. Mark one server plan as the starter so
+                  first-run guidance preselects it for new users.
                 </p>
               </div>
 
@@ -966,6 +969,7 @@ function PlansPage() {
         />
       )}
       {dialog}
+      {reasonDialog}
     </>
   )
 }

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2023-2026 NukeHub Developers
 // SPDX-License-Identifier: BSD-2-Clause
 
-import { useState, useMemo, useRef, useCallback } from 'react'
+import { useState, useMemo, useRef, useCallback, useEffect } from 'react'
 import { useToastStore } from '../stores/toast-store'
 import {
   Folder,
@@ -18,9 +18,11 @@ import {
   ArrowUp as ArrowUpIcon,
   ArrowDown,
   Loader2,
+  Upload,
+  Archive,
 } from 'lucide-react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { useVolumeFiles, useDeleteVolumeFile } from '../hooks/use-volumes'
+import { useVolumeFiles, useDeleteVolumeFile, useUploadVolumeFile } from '../hooks/use-volumes'
 import { api } from '../lib/api'
 import { formatBytes } from '../lib/utils'
 import { Button } from './ui/button'
@@ -35,11 +37,18 @@ interface FileBrowserProps {
   volumeId: string
   volumeName: string
   onClose: () => void
+  initialPath?: string
 }
 
 const PAGE_SIZE = 100
 
-export function FileBrowser({ open, volumeId, volumeName, onClose }: FileBrowserProps) {
+export function FileBrowser({
+  open,
+  volumeId,
+  volumeName,
+  onClose,
+  initialPath,
+}: FileBrowserProps) {
   const [currentPath, setCurrentPath] = useState('')
   const [searchQuery, setSearchQuery] = useState('')
   const [debouncedSearch, setDebouncedSearch] = useState('')
@@ -62,10 +71,24 @@ export function FileBrowser({ open, volumeId, volumeName, onClose }: FileBrowser
 
   const { data, isLoading, error } = useVolumeFiles(volumeId, params)
   const deleteFile = useDeleteVolumeFile()
+  const uploadFile = useUploadVolumeFile()
+  const fileInputRef = useRef<HTMLInputElement>(null)
   const { confirm, dialog } = useConfirmDialog()
   const { error: toastError } = useToast()
   const [deleting, setDeleting] = useState<string | null>(null)
+  const [downloadingFolder, setDownloadingFolder] = useState<string | null>(null)
   const [scrolledItems, setScrolledItems] = useState(50) // Virtual scrolling window
+
+  // Deep links (e.g. from a job's declared outputs) open the browser in a
+  // specific folder; reset navigation whenever the dialog opens for a volume.
+  useEffect(() => {
+    if (!open) return
+    setCurrentPath(initialPath ?? '')
+    setSearchQuery('')
+    setDebouncedSearch('')
+    setPage(1)
+    setScrolledItems(50)
+  }, [open, volumeId, initialPath])
 
   // Handle search with debounce
   const handleSearchChange = (value: string) => {
@@ -142,6 +165,46 @@ export function FileBrowser({ open, volumeId, volumeName, onClose }: FileBrowser
         message: e instanceof Error ? e.message : 'Unknown error',
         duration: 8000,
       })
+    }
+  }
+
+  const handleFolderDownload = async (folderPath: string, folderName: string) => {
+    setDownloadingFolder(folderPath)
+    try {
+      await api.download(
+        `/volumes/${volumeId}/files/download?path=${encodeURIComponent(folderPath)}`,
+        `${folderName}.tar.gz`
+      )
+    } catch (e) {
+      useToastStore.getState().addToast({
+        type: 'error',
+        title: 'Folder download failed',
+        message: e instanceof Error ? e.message : 'Unknown error',
+        duration: 8000,
+      })
+    } finally {
+      setDownloadingFolder(null)
+    }
+  }
+
+  const handleUpload = async (selected: File | undefined) => {
+    if (!selected) return
+    try {
+      await uploadFile.mutateAsync({ volumeId, path: currentPath, file: selected })
+      useToastStore.getState().addToast({
+        type: 'success',
+        title: 'File uploaded',
+        message: selected.name,
+      })
+    } catch (e) {
+      useToastStore.getState().addToast({
+        type: 'error',
+        title: 'Upload failed',
+        message: e instanceof Error ? e.message : 'Unknown error',
+        duration: 8000,
+      })
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = ''
     }
   }
 
@@ -231,6 +294,43 @@ export function FileBrowser({ open, volumeId, volumeName, onClose }: FileBrowser
               <Button variant="outline" size="sm" onClick={handleGoUp}>
                 <ArrowUp className="w-3.5 h-3.5 mr-1" />
                 Up
+              </Button>
+            )}
+            <input
+              ref={fileInputRef}
+              type="file"
+              className="sr-only"
+              aria-label="Choose a file to upload"
+              onChange={(event) => void handleUpload(event.target.files?.[0])}
+            />
+            <Button
+              variant="outline"
+              size="sm"
+              loading={uploadFile.isPending}
+              disabled={uploadFile.isPending}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <Upload className="w-3.5 h-3.5 mr-1" aria-hidden="true" />
+              Upload
+            </Button>
+            {currentPath && (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={downloadingFolder !== null}
+                onClick={() =>
+                  void handleFolderDownload(
+                    currentPath,
+                    currentPath.split('/').filter(Boolean).pop() || volumeName
+                  )
+                }
+              >
+                {downloadingFolder === currentPath ? (
+                  <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Archive className="w-3.5 h-3.5 mr-1" aria-hidden="true" />
+                )}
+                Download folder
               </Button>
             )}
             <div className="relative flex-1">
@@ -354,6 +454,28 @@ export function FileBrowser({ open, volumeId, volumeName, onClose }: FileBrowser
 
                     {/* Actions */}
                     <div className="flex items-center justify-end gap-1">
+                      {item.type === 'directory' && (
+                        <Tooltip content="Download folder as archive">
+                          <button
+                            aria-label={`Download folder ${item.name}`}
+                            onClick={() =>
+                              void handleFolderDownload(
+                                currentPath ? `${currentPath}/${item.name}` : item.name,
+                                item.name
+                              )
+                            }
+                            disabled={downloadingFolder !== null}
+                            className="p-1.5 rounded hover:bg-primary/10 text-muted-foreground hover:text-primary disabled:opacity-50 opacity-0 group-hover:opacity-100 transition-opacity"
+                          >
+                            {downloadingFolder ===
+                            (currentPath ? `${currentPath}/${item.name}` : item.name) ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Archive className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </Tooltip>
+                      )}
                       {item.type === 'file' && (
                         <Tooltip content="Download">
                           <button

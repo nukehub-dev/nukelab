@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import copy
 import uuid
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -38,9 +38,11 @@ from app.models.server_plan import ServerPlan
 from app.models.user import User
 from app.models.volume import Volume
 from app.models.volume_operation import VolumeOperation
+from app.models.workload_secret import USE_AUTHORIZED, USE_FAILED, BatchJobSecretUse
 from app.schemas.environment_manifest import ImageIdentity
 from app.services.admission_service import acquire_admission_lock
 from app.services.batch_job_evidence import ExecutionDisposition, JobExecutionEvidence
+from app.services.batch_job_retry_service import maybe_stamp_retry_intent
 from app.services.credit_hold_service import (
     HELD,
     RELEASED,
@@ -52,6 +54,9 @@ from app.services.environment_revision_service import (
     RevisionUnavailable,
 )
 from app.services.environment_service import EnvironmentService
+from app.services.gpu_allocator import GpuAllocatorService
+from app.services.job_input_volumes import parse_input_volumes
+from app.services.job_output_evidence import collect_output_evidence
 from app.services.plan_service import PlanService
 from app.services.quota_service import QuotaService
 from app.services.registry_artifact_service import RegistryArtifactService
@@ -61,6 +66,7 @@ from app.services.storage_capability_service import (
     SelectedVolumeStorageProof,
     StorageCapabilityService,
 )
+from app.services.volume_access_service import VolumeAccessService
 from app.services.volume_operation_service import (
     ACTIVE_STATES as ACTIVE_VOLUME_STATES,
 )
@@ -68,6 +74,10 @@ from app.services.volume_operation_service import (
     VolumeOperationError,
     acquire_volume_operations,
     transition_volume_operation,
+)
+from app.services.workload_secret_service import (
+    SecretPinUnavailable,
+    validate_pinned_secret,
 )
 
 _RESERVED_JOB_STATES = tuple(state for state in ACTIVE_JOB_STATES if state != "queued")
@@ -111,6 +121,14 @@ class JobAdmission:
     memory_mib: int
     disk_mib: int
     max_runtime_seconds: int
+    # Exclusive GPU reservation journaled at admission. ``gpu_devices`` holds
+    # allocator pool names in exclusive mode and is empty in shared/legacy
+    # mode (driver falls back to the configured CDI device / count).
+    gpu_count: int = 0
+    gpu_devices: tuple[str, ...] = ()
+    # Frozen read-only input mounts: volume_id, daemon volume_name,
+    # mount_path, target ("/inputs/<slug>"), visibility and guard token.
+    input_volumes: list[dict] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,7 +269,7 @@ class BatchJobAdmissionService:
         await self._clean_session()
         try:
             result = await self.db.execute(
-                select(ServerPlan, Volume)
+                select(ServerPlan, Volume, BatchJob.scheduled_for, BatchJob.activated_at)
                 .select_from(BatchJob)
                 .outerjoin(ServerPlan, ServerPlan.id == BatchJob.plan_id)
                 .outerjoin(Volume, Volume.id == BatchJob.volume_id)
@@ -261,7 +279,9 @@ class BatchJobAdmissionService:
             row = result.one_or_none()
             if row is None:
                 return None
-            plan, volume = row
+            plan, volume, scheduled_for, activated_at = row
+            if scheduled_for is not None and activated_at is None and scheduled_for > utc_now():
+                return None
             if plan is None:
                 raise _ProofFailure("plan_unavailable", _POLICY_PROOF)
             if volume is None:
@@ -284,6 +304,13 @@ class BatchJobAdmissionService:
             select(BatchJob).where(BatchJob.id == job_id).execution_options(populate_existing=True)
         )
         if job is None or job.state != "queued":
+            await self.db.rollback()
+            return None
+        if self._is_dormant(job, utc_now()):
+            # Not yet due: leave the dormant row queued and unexpired.
+            await self.db.rollback()
+            return None
+        if self._before_next_attempt(job, utc_now()):
             await self.db.rollback()
             return None
         if self._queue_deadline_passed(job, utc_now()):
@@ -400,12 +427,37 @@ class BatchJobAdmissionService:
     async def _release_hold(self, job: BatchJob) -> None:
         """Release an active hold without charging; safe to repeat."""
         released = await CreditHoldService.release(self.db, job.id)
-        if released or job.billing_state == HELD or job.billing_mode == "paid":
+        # A dormant scheduled paid job that fails before its deferred hold was
+        # created keeps billing_state "none": no hold ever existed to release.
+        if released or job.billing_state == HELD:
             job.billing_state = RELEASED
             job.charged_credits = 0
 
+    async def _mark_secret_use_terminal(self, job: BatchJob, now) -> None:
+        """A queued job failing before reservation never received its secret."""
+        use = await self.db.scalar(
+            select(BatchJobSecretUse)
+            .where(BatchJobSecretUse.job_id == job.id)
+            .execution_options(populate_existing=True)
+        )
+        if use is not None and use.state == USE_AUTHORIZED:
+            use.state = USE_FAILED
+            use.cleaned_at = now
+            use.updated_at = now
+
+    async def _release_gpu(self, job: BatchJob) -> None:
+        """Release this job's exclusive GPU devices inside the caller txn.
+
+        Only terminal paths call this: admission failures that never reserved
+        devices are a no-op delete, the fenced finalizer calls it after
+        executor-termination proof, and recovery-required rows never reach it.
+        """
+        await GpuAllocatorService(self.db).release_for_job(str(job.id), commit=False)
+
     async def _fail_job(self, job: BatchJob, reason: str, proof_class: str, now) -> None:
+        await self._release_gpu(job)
         await self._release_hold(job)
+        await self._mark_secret_use_terminal(job, now)
         job.state = "failed"
         job.outcome_code = "failed"
         job.reason_code = reason
@@ -415,9 +467,14 @@ class BatchJobAdmissionService:
         job.result_recorded_at = now
         job.reservation_active = False
         job.updated_at = now
+        # Policy failures classify as non-retryable, so this is a no-op for
+        # every admission failure today; stamping here keeps one funnel.
+        maybe_stamp_retry_intent(job, now)
 
     async def _expire_job(self, job: BatchJob, now) -> None:
+        await self._release_gpu(job)
         await self._release_hold(job)
+        await self._mark_secret_use_terminal(job, now)
         job.state = "expired"
         job.outcome_code = "expired"
         job.reason_code = "queue_expired"
@@ -427,9 +484,35 @@ class BatchJobAdmissionService:
         job.result_recorded_at = now
         job.reservation_active = False
         job.updated_at = now
+        # Expired queued jobs never retry.
+        maybe_stamp_retry_intent(job, now)
+
+    @staticmethod
+    def _is_dormant(job: BatchJob, now: datetime) -> bool:
+        """A scheduled job that has not reached its activation instant yet."""
+        return (
+            getattr(job, "scheduled_for", None) is not None
+            and getattr(job, "activated_at", None) is None
+            and job.scheduled_for > now
+        )
+
+    @staticmethod
+    def _before_next_attempt(job: BatchJob, now: datetime) -> bool:
+        """A queued retry child whose backoff instant has not arrived yet.
+
+        Such rows simply wait: admission neither expires nor fails them, and
+        their queue deadline (next_attempt_at + TTL) cannot have passed
+        while the backoff instant is still in the future.
+        """
+        next_attempt_at = getattr(job, "next_attempt_at", None)
+        return next_attempt_at is not None and next_attempt_at > now
 
     @staticmethod
     def _queue_deadline_passed(job: BatchJob, now: datetime) -> bool:
+        # Dormant scheduled jobs never expire: their queue deadline is only
+        # stamped at activation.
+        if BatchJobAdmissionService._is_dormant(job, now):
+            return False
         return job.queue_expires_at is not None and job.queue_expires_at <= now
 
     async def _update_queued(
@@ -443,6 +526,10 @@ class BatchJobAdmissionService:
             if job is None or job.state != "queued":
                 return False
             now = utc_now()
+            if self._is_dormant(job, now):
+                return False
+            if self._before_next_attempt(job, now):
+                return False
             if self._queue_deadline_passed(job, now):
                 await self._expire_job(job, now)
             elif reason is None:
@@ -512,6 +599,18 @@ class BatchJobAdmissionService:
                 return None
 
             now = utc_now()
+            if self._is_dormant(job, now):
+                return None
+            if self._before_next_attempt(job, now):
+                return None
+            # Activation: the queue deadline (and, for paid jobs, the credit
+            # hold below) starts at the first locked admission attempt at or
+            # after scheduled_for — never at submission time.
+            if getattr(job, "scheduled_for", None) is not None and job.activated_at is None:
+                job.activated_at = now
+                job.queue_expires_at = now + timedelta(
+                    seconds=settings.batch_jobs_queue_ttl_seconds
+                )
             if self._queue_deadline_passed(job, now):
                 await self._expire_job(job, now)
                 return None
@@ -565,6 +664,20 @@ class BatchJobAdmissionService:
                 await self._fail_job(job, "revision_unavailable", _POLICY_PROOF, now)
                 return None
 
+            # Secret pin revalidation under the admission lock: a secret
+            # revoked/rotated or re-scoped since submission fails the queued
+            # job truthfully before any reservation or runtime exists.
+            try:
+                await validate_pinned_secret(
+                    self.db,
+                    job_id=job.id,
+                    owner_id=job.user_id,
+                    template_id=revision.template_id,
+                )
+            except SecretPinUnavailable:
+                await self._fail_job(job, "secret_unavailable", _POLICY_PROOF, now)
+                return None
+
             current_runtime = _parse_identity(revision.runtime_identity)
             current_toolchain = (
                 _parse_identity(revision.toolchain_identity)
@@ -600,9 +713,9 @@ class BatchJobAdmissionService:
             if not plan.allow_batch_jobs:
                 await self._fail_job(job, "plan_unavailable", _POLICY_PROOF, now)
                 return None
-            if (plan.gpu_limit or 0) != 0:
-                await self._fail_job(job, "plan_unavailable", _POLICY_PROOF, now)
-                return None
+            # GPU plans are admitted like CPU plans: allow_batch_jobs is the
+            # sole opt-in, and the snapshot comparison below still fails a
+            # plan whose gpu_count changed since submission as plan_changed.
 
             snapshot_values = _snapshot_plan_values(job.plan_snapshot)
             current_values = _current_plan_values(plan)
@@ -616,9 +729,36 @@ class BatchJobAdmissionService:
                 if not (settings.batch_jobs_allow_paid_plans and settings.credits_enabled):
                     await self._fail_job(job, "paid_plan_unsupported", _POLICY_PROOF, now)
                     return None
-                if job.billing_mode != "paid" or job.billing_state != HELD:
+                if job.billing_mode != "paid":
                     await self._fail_job(job, "billing_unavailable", _POLICY_PROOF, now)
                     return None
+                if job.billing_state != HELD:
+                    # Deferred activation hold: scheduled submissions create
+                    # no hold at submit time, so the first admission attempt
+                    # creates (and balance-proves) it now, under the same
+                    # admission -> user -> hold lock order as submission.
+                    # Immediate jobs without a hold keep failing closed.
+                    if getattr(job, "scheduled_for", None) is None:
+                        await self._fail_job(job, "billing_unavailable", _POLICY_PROOF, now)
+                        return None
+                    try:
+                        await CreditHoldService.create_hold(
+                            self.db,
+                            user_id=job.user_id,
+                            job_id=job.id,
+                            amount=int(job.authorized_credits or 0),
+                        )
+                    except CreditHoldError as exc:
+                        await self._fail_job(
+                            job,
+                            "insufficient_credits"
+                            if exc.code == "insufficient_credits"
+                            else "billing_unavailable",
+                            _POLICY_PROOF,
+                            now,
+                        )
+                        return None
+                    job.billing_state = HELD
                 hold = await self.db.scalar(
                     select(CreditHold)
                     .where(CreditHold.job_id == job.id)
@@ -659,6 +799,42 @@ class BatchJobAdmissionService:
             if volume.status != "active":
                 await self._fail_job(job, "volume_unavailable", _POLICY_PROOF, now)
                 return None
+
+            # Frozen read-only inputs revalidate under this lock exactly like
+            # the output volume: a revocation, deletion or status change
+            # since submission fails the queued job truthfully instead of
+            # mounting a volume the owner may no longer read. A busy input
+            # only defers (volume_busy), mirroring the output-volume rule.
+            try:
+                parsed_inputs = parse_input_volumes(
+                    getattr(job, "input_volumes", None),
+                    output_volume_id=job.volume_id,
+                )
+            except ValueError:
+                await self._fail_job(job, "volume_unavailable", _POLICY_PROOF, now)
+                return None
+            input_volume_rows: list[Volume] = []
+            input_access = VolumeAccessService(self.db)
+            for entry in parsed_inputs:
+                input_volume = await self.db.scalar(
+                    select(Volume)
+                    .where(Volume.id == entry["volume_id"])
+                    .execution_options(populate_existing=True)
+                )
+                if input_volume is None:
+                    await self._fail_job(job, "volume_unavailable", _POLICY_PROOF, now)
+                    return None
+                if input_volume.status in _BUSY_VOLUME_STATUSES:
+                    job.reason_code = "volume_busy"
+                    job.updated_at = now
+                    return None
+                if input_volume.status != "active":
+                    await self._fail_job(job, "volume_unavailable", _POLICY_PROOF, now)
+                    return None
+                if await input_access.job_input_access(input_volume, str(job.user_id)) is None:
+                    await self._fail_job(job, "volume_unavailable", _POLICY_PROOF, now)
+                    return None
+                input_volume_rows.append(input_volume)
 
             locked_plan_bytes = StorageCapabilityService.plan_storage_bytes(plan)
             if not selected_storage.matches(volume, plan_limit_bytes=locked_plan_bytes):
@@ -713,6 +889,10 @@ class BatchJobAdmissionService:
                 job.updated_at = now
                 return None
 
+            # The user's GPU quota above is always enforced (recalculate_usage
+            # counts reserved job GPUs); include_gpu_pool stays False so
+            # physical scarcity waits here as gpu_wait instead of failing as
+            # a quota rejection, mirroring server launch queueing.
             quota = await QuotaService(self.db).check_spawn_allowed(
                 str(job.user_id),
                 str(plan.id),
@@ -723,30 +903,88 @@ class BatchJobAdmissionService:
                 await self._fail_job(job, "quota_exceeded", _POLICY_PROOF, now)
                 return None
 
+            # Exclusive GPU reservation, still before the volume guard: a
+            # gpu_wait return must leave no guard (or device) behind, and a
+            # later guard failure releases the devices below.
+            gpu_count = int(current_values["gpu_count"] or 0)
+            gpu_devices: list[str] = []
+            if gpu_count > 0:
+                if not settings.gpu_enabled:
+                    # Mirror server launch truthfulness: a GPU plan on a
+                    # deployment without GPU support fails the job.
+                    await self._fail_job(job, "gpu_unavailable", _POLICY_PROOF, now)
+                    return None
+                allocator = GpuAllocatorService(self.db)
+                if allocator.enabled():
+                    if len(await allocator.available()) < gpu_count:
+                        job.reason_code = "gpu_wait"
+                        job.updated_at = now
+                        return None
+                    allocated = await allocator.allocate_for_job(
+                        str(job.id), gpu_count, commit=False
+                    )
+                    if allocated is None:
+                        # A concurrent admission won the device race.
+                        job.reason_code = "gpu_wait"
+                        job.updated_at = now
+                        return None
+                    gpu_devices = allocated
+
+            # All mounted volumes (the RW output plus every RO input) take an
+            # exclusive job_writer guard in this one transaction. The helper
+            # locks volume rows in sorted id order and checks every volume
+            # for an active conflict before inserting any guard row, so a
+            # busy input leaves the job queued with no guard leaked on the
+            # output (or any earlier input) volume.
+            all_volume_ids = [volume.id] + [row.id for row in input_volume_rows]
             try:
                 guards = await acquire_volume_operations(
                     self.db,
-                    volume_ids=[volume.id],
+                    volume_ids=all_volume_ids,
                     owner_id=user.id,
                     operation_id=job.id,
                     kind="job_writer",
                 )
             except VolumeOperationError as exc:
                 if exc.code == "volume_busy":
+                    # Still queued: hand the devices back for the next job.
+                    await self._release_gpu(job)
                     job.reason_code = "volume_busy"
                     job.updated_at = now
                     return None
                 if exc.code == "volume_unavailable":
+                    # _fail_job releases the GPU reservation too.
                     await self._fail_job(job, "volume_unavailable", _POLICY_PROOF, now)
                     return None
                 raise
-            if (
-                len(guards) != 1
-                or guards[0].volume_id != volume.id
-                or guards[0].state not in ACTIVE_VOLUME_STATES
+            guards_by_volume = {row.volume_id: row for row in guards}
+            if set(guards_by_volume) != set(all_volume_ids) or any(
+                row.state not in ACTIVE_VOLUME_STATES for row in guards
             ):
                 raise JobAdmissionError("operation_conflict")
-            guard = guards[0]
+            guard = guards_by_volume[volume.id]
+            if parsed_inputs:
+                # Freeze each input guard's fencing token into the snapshot
+                # so terminal release fences every guard like the output's.
+                enriched: list[dict] = []
+                raw_snapshot = getattr(job, "input_volumes", None)
+                snapshot_by_id: dict[uuid.UUID, dict] = {}
+                if isinstance(raw_snapshot, list):
+                    for entry in raw_snapshot:
+                        if isinstance(entry, dict) and isinstance(entry.get("volume_id"), str):
+                            try:
+                                snapshot_by_id[uuid.UUID(entry["volume_id"])] = entry
+                            except ValueError:
+                                continue
+                for entry in parsed_inputs:
+                    frozen = dict(snapshot_by_id.get(entry["volume_id"]) or {})
+                    frozen["volume_id"] = str(entry["volume_id"])
+                    frozen["mount_path"] = entry["mount_path"]
+                    frozen["guard_fencing_token"] = str(
+                        guards_by_volume[entry["volume_id"]].fencing_token
+                    )
+                    enriched.append(frozen)
+                job.input_volumes = enriched
 
             identity_payload = _identity_payload(runtime)
             toolchain_payload = _identity_payload(toolchain) if toolchain is not None else None
@@ -778,6 +1016,10 @@ class BatchJobAdmissionService:
             job.reserved_cpu = current_values["cpu"]
             job.reserved_memory_mib = current_values["memory_mib"]
             job.reserved_disk_mib = current_values["disk_mib"]
+            # Persisted in this same transaction, before the create
+            # checkpoint can ever be journaled by the runtime lane.
+            job.reserved_gpu = gpu_count
+            job.reserved_gpu_devices = list(gpu_devices)
             job.volume_operation_id = job.id
             job.volume_fencing_token = guard.fencing_token
             job.runtime_identity = identity_payload
@@ -806,6 +1048,20 @@ class BatchJobAdmissionService:
                 memory_mib=current_values["memory_mib"],
                 disk_mib=current_values["disk_mib"],
                 max_runtime_seconds=job.max_runtime_seconds,
+                gpu_count=gpu_count,
+                gpu_devices=tuple(gpu_devices),
+                input_volumes=[
+                    {
+                        "volume_id": row.id,
+                        "volume_name": row.name,
+                        "display_name": row.display_name or row.name,
+                        "mount_path": entry["mount_path"],
+                        "target": "/" + entry["mount_path"],
+                        "visibility": row.visibility,
+                        "fencing_token": guards_by_volume[row.id].fencing_token,
+                    }
+                    for entry, row in zip(parsed_inputs, input_volume_rows, strict=True)
+                ],
             )
             # The caller-visible reservation, guard and starting state commit once,
             # after all policy/accounting checks and before any runtime I/O.
@@ -821,6 +1077,7 @@ class BatchJobAdmissionService:
     ) -> bool:
         """Retain protections without changing the executor claim or heartbeat."""
         await self._clean_session()
+        applied = False
         async with self.db.begin():
             await acquire_admission_lock(self.db)
             job = await self._locked_job(job_id)
@@ -833,30 +1090,112 @@ class BatchJobAdmissionService:
             job.reason_code = reason_code
             job.state_changed_at = now
             job.updated_at = now
-            return True
+            applied = True
+        if applied:
+            # Post-commit system webhook, best-effort (see emit helper).
+            try:
+                import re as _re
+
+                from app.services.system_webhook_service import (
+                    EVENT_JOB_RECOVERY_REQUIRED,
+                    emit_system_webhook,
+                )
+
+                safe_reason = (
+                    reason_code
+                    if isinstance(reason_code, str)
+                    and _re.fullmatch(r"[a-z][a-z0-9_]{0,99}\Z", reason_code)
+                    else "recovery_required"
+                )
+                await emit_system_webhook(
+                    self.db,
+                    EVENT_JOB_RECOVERY_REQUIRED,
+                    {
+                        "job_id": str(job_id),
+                        "state": "recovery_required",
+                        "outcome_code": safe_reason,
+                    },
+                )
+            except Exception:
+                pass
+        return applied
 
     async def _release_volume_guard(self, job: BatchJob, *, succeeded: bool) -> None:
+        """Release every guard this job holds: output plus all RO inputs.
+
+        Called only with the terminal proof already verified (or the legacy
+        never-dispatched release), inside the fenced terminal transaction.
+        Guards release in sorted volume-id order, matching acquisition.
+        The output guard fences on the job column; each input fences on the
+        token frozen into its snapshot at admission, falling back to the
+        guard row's own token for legacy rows.
+        """
         operation_id = job.volume_operation_id or job.id
-        if job.volume_id is None or job.volume_fencing_token is None:
+        if job.volume_id is None:
             return
-        guard = await self.db.scalar(
-            select(VolumeOperation)
-            .where(
-                VolumeOperation.operation_id == operation_id,
-                VolumeOperation.volume_id == job.volume_id,
+        mounted: list[tuple[uuid.UUID, uuid.UUID | None]] = [
+            (job.volume_id, job.volume_fencing_token)
+        ]
+        raw_inputs = getattr(job, "input_volumes", None)
+        if isinstance(raw_inputs, list):
+            for entry in raw_inputs:
+                if not isinstance(entry, dict):
+                    continue
+                raw_id = entry.get("volume_id")
+                if not isinstance(raw_id, str):
+                    continue
+                try:
+                    volume_id = uuid.UUID(raw_id)
+                except ValueError:
+                    continue
+                raw_token = entry.get("guard_fencing_token")
+                token: uuid.UUID | None = None
+                if isinstance(raw_token, str):
+                    try:
+                        token = uuid.UUID(raw_token)
+                    except ValueError:
+                        token = None
+                mounted.append((volume_id, token))
+        for volume_id, stored_token in sorted(mounted, key=lambda item: str(item[0])):
+            guard = await self.db.scalar(
+                select(VolumeOperation)
+                .where(
+                    VolumeOperation.operation_id == operation_id,
+                    VolumeOperation.volume_id == volume_id,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-        if guard is not None and guard.state in ACTIVE_VOLUME_STATES:
+            if guard is None or guard.state not in ACTIVE_VOLUME_STATES:
+                continue
             await transition_volume_operation(
                 self.db,
                 operation_id=operation_id,
-                volume_id=job.volume_id,
-                fencing_token=job.volume_fencing_token,
+                volume_id=volume_id,
+                fencing_token=stored_token or guard.fencing_token,
                 state="succeeded" if succeeded else "failed",
                 executor_terminated=True,
             )
+
+    async def _record_output_evidence(self, job: BatchJob) -> None:
+        """Stat declared outputs while the job still holds the volume guard.
+
+        Called only on a proof-backed terminal transition, before the guard
+        is released, so the evidence describes the frozen volume. Rows that
+        stay in recovery or have rejected proof never reach this helper.
+        """
+        if getattr(job, "output_evidence", None) is not None:
+            return
+        declared = list(getattr(job, "declared_outputs", None) or [])
+        if not declared:
+            job.output_evidence = []
+            return
+        volume_name = None
+        if job.volume_id is not None:
+            volume_name = await self.db.scalar(
+                select(Volume.name).where(Volume.id == job.volume_id)
+            )
+        job.output_evidence = collect_output_evidence(volume_name, declared)
 
     async def _write_terminal_log(
         self,
@@ -1034,8 +1373,11 @@ class BatchJobAdmissionService:
             if job.state in _TERMINAL_JOB_STATES:
                 job.updated_at = utc_now()
                 await self._settle_billing(job, execution_evidence=execution_evidence)
+                await self._record_output_evidence(job)
                 await self._release_volume_guard(job, succeeded=job.outcome_code == "succeeded")
+                await self._release_gpu(job)
                 job.reservation_active = False
+                maybe_stamp_retry_intent(job, job.updated_at)
                 return job
             if job.state not in _RESERVED_JOB_STATES:
                 raise JobAdmissionError("job_not_active")
@@ -1055,7 +1397,9 @@ class BatchJobAdmissionService:
             job.state_changed_at = now
             job.reservation_active = False
             job.updated_at = now
+            await self._record_output_evidence(job)
             await self._release_volume_guard(job, succeeded=state == "succeeded")
+            await self._release_gpu(job)
             await self._write_terminal_log(
                 job,
                 log_state=log_state,
@@ -1065,6 +1409,7 @@ class BatchJobAdmissionService:
                 log_expires_at=log_expires_at,
                 now=now,
             )
+            maybe_stamp_retry_intent(job, now)
             return job
 
 

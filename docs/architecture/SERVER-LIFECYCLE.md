@@ -31,6 +31,12 @@ cross-owner; there is no admin cancellation or retry action.
 `server_queue_dispatch_service.py` scans bounded batches in priority/time/ID order
 and persists a rotating cursor so non-fitting early requests cannot hide later
 candidates indefinitely. Positions describe ordering, not a guaranteed start time.
+Owner queue entries also carry a fit simulation (`eta_seconds`,
+`blocking_reason`, `ahead_count`) replaying first-fit dispatch against the
+currently available pool (including GPU and volume-guard blockers): an estimate
+is shown only when the entry fits that wave, otherwise the estimate is unknown
+with its blocking reason. Optional aging promotion (`QUEUE_AGING_*`, default
+off) adds a capped wait-time bonus to effective priority at dispatch/read time.
 The frontend waiting tab polls active requests and links successful requests to
 the actual server name; account changes invalidate owner-scoped queue state.
 
@@ -47,6 +53,7 @@ executor termination evidence; elapsed time alone never authorizes takeover.
 | `starting` | Launch/replacement reserved; uncertainty may require reconciliation |
 | `running` | Runtime identity and readiness verified |
 | `stopping` | Termination reserved; resources remain protected until verified |
+| `paused` | Container frozen in place; billing frozen, reservations retained |
 | `stopped` | Termination verified or an existing stopped server retained |
 | `error` | Failed server state outside an active protected operation |
 
@@ -96,6 +103,36 @@ version and active operation under admission before applying a status change.
 They cannot convert an active `starting`/`stopping` reservation into a released state.
 Paused runtimes keep their compute/memory reservation because pausing does not
 release their host memory.
+
+### Pause/resume
+
+`server_pause_service.py` freezes and thaws the container through fenced
+`pause`/`unpause` journal operations, verifying runtime identity before and
+after the transition. The billing contract is asymmetric by design: a paused
+server accrues **no** hourly compute credits (the periodic billing task bills
+only `running` servers, and final stop reconciliation subtracts the
+accumulated `paused_seconds`), while every resource reservation — user quota,
+host pool accounting, exclusive GPU devices and volume mounts — is retained
+for the whole pause. Idle and max-runtime clocks freeze with the server:
+`last_activity` and `expires_at` shift forward by the paused interval on
+resume, and health checks, idle shutdown and auto-stop enforcement all skip
+paused servers. Schedules map `start` to resume-in-place, `stop` to
+stop-and-release, and `restart` to unpause-then-restart. An externally paused
+container is observed as the first-class `paused` status rather than being
+tolerated as unknown.
+
+### Composed snapshots
+
+A server snapshot (`server_snapshots`) bundles the server's verified launch
+provenance with one completed offline volume backup per mounted volume. The
+source server must be stopped or paused and its plan must allow snapshots;
+creation preflights every volume before reserving any backup, and the row
+remains `pending` until every backup reaches a terminal state. Restore
+reserves a new destination volume per backup, waits for each restore to
+complete, and recreates through the approved provenance flow with explicit
+restored-volume bindings and a fresh GPU allocation — the normal launch
+policy checks apply unchanged. Deleting a snapshot removes only the snapshot
+row; its volume backups follow the ordinary backup retention lifecycle.
 
 ## Runtime and toolchain identity
 
@@ -249,6 +286,14 @@ an uncertain journal row, mount guard or GPU reservation solely because a worker
 or HTTP deadline expired. See [operations guidance](../operations/OPERATIONS.md#11-recovery-operations-and-upgrades)
 for upgrade and investigation requirements.
 
+Server and job log downloads are owner-scoped bounded attachments
+(`GET /servers/{id}/logs/download` with `tail` 1..100000, and
+`GET /jobs/{id}/logs/download` for the retained job payload), never unbounded
+history. Server snapshots compose one offline backup per mount behind
+`ServerPlan.allow_snapshots` and restore through the recreation flow; pausing
+freezes billing/idle clocks while retaining reservations (see
+[BATCH-JOBS.md](BATCH-JOBS.md) for the shared admission model).
+
 ## Code ownership
 
 | Responsibility | Location under `backend/app/` |
@@ -268,8 +313,11 @@ for upgrade and investigation requirements.
 | Task ownership | `tasks.py`, `worker.py`, `services/operation_runner.py` |
 
 Offline private-volume recovery shares the volume operation guard with launch,
-file mutation, sharing and deletion. The separate helper captures only detached
-private volumes and restores into a new protected destination. Recovery
+file mutation, sharing and deletion. The separate helper captures only detached volumes — private, or
+workspace-shared under the backend shared-offline eligibility policy (owner or
+effective read-write member; restores always land as new private volumes owned
+by the requester, never re-shared) — and restores into a new protected
+destination. Recovery
 orchestration runs in `celery-worker` and is configured with the
 `VOLUME_BACKUP_*` settings; see the environment reference for values. See
 [recovery operations](../operations/BACKUP-RESTORE.md#private-user-volume-recovery).

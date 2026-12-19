@@ -58,6 +58,7 @@ interface CreatePlanData {
   visible_to_roles?: string[]
   allow_servers?: boolean
   allow_batch_jobs?: boolean
+  is_starter?: boolean
   priority?: number
 }
 
@@ -76,6 +77,7 @@ interface UpdatePlanData {
   visible_to_roles?: string[]
   allow_servers?: boolean
   allow_batch_jobs?: boolean
+  is_starter?: boolean
   priority?: number
   is_active?: boolean
 }
@@ -119,7 +121,10 @@ export function usePlanActions() {
   })
 
   const deletePlan = useMutation({
-    mutationFn: (planId: string) => api.delete<{ success: boolean }>(`/plans/${planId}/permanent`),
+    mutationFn: ({ planId, reason }: { planId: string; reason: string }) =>
+      api.delete<{ success: boolean }>(`/plans/${planId}/permanent`, undefined, {
+        body: { reason },
+      }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['plans'] })
       success('Plan deleted', 'Plan has been permanently deleted')

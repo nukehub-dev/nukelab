@@ -59,6 +59,12 @@ import { cn } from '../lib/utils'
 import type { Volume } from '../hooks/use-volumes'
 
 export const Route = createFileRoute('/volumes')({
+  // Deep links (e.g. from a job's declared outputs) open the file browser
+  // for one volume in one folder: /volumes?volume=<id>&path=<folder>
+  validateSearch: (search: Record<string, unknown>) => ({
+    volume: typeof search.volume === 'string' ? search.volume : undefined,
+    path: typeof search.path === 'string' ? search.path : undefined,
+  }),
   component: VolumesPage,
 })
 
@@ -159,7 +165,7 @@ function VolumeCard({
                   {volume.visibility}
                 </span>
               )}
-              {onBackups && isOwner && (
+              {onBackups && (
                 <Tooltip content="Backup history">
                   <button
                     type="button"
@@ -362,7 +368,23 @@ function VolumesPage() {
   })
   const [createError, setCreateError] = useState<string | null>(null)
   const [editError, setEditError] = useState<string | null>(null)
-  const [browsingVolume, setBrowsingVolume] = useState<{ id: string; name: string } | null>(null)
+  const [browsingVolume, setBrowsingVolume] = useState<{
+    id: string
+    name: string
+    path?: string
+  } | null>(null)
+  const search = Route.useSearch()
+  const deepLinkKey = search.volume ? `${search.volume}:${search.path ?? ''}` : null
+  const [dismissedDeepLink, setDismissedDeepLink] = useState<string | null>(null)
+  const deepLinkVolume =
+    deepLinkKey && dismissedDeepLink !== deepLinkKey
+      ? volumes.find((volume) => volume.id === search.volume)
+      : undefined
+  const effectiveBrowsingVolume =
+    browsingVolume ??
+    (deepLinkVolume
+      ? { id: deepLinkVolume.id, name: deepLinkVolume.display_name, path: search.path }
+      : null)
 
   // Calculate stats
   const stats = useMemo(() => {
@@ -716,7 +738,9 @@ function VolumesPage() {
                   index={index}
                   isOwner={volume.owner_id === currentUser?.id}
                   onBackups={
-                    canReadBackups && recoverySupported && volume.owner_id === recoveryOwner
+                    canReadBackups &&
+                    recoverySupported &&
+                    (volume.owner_id === recoveryOwner || (volume.workspace_count ?? 0) > 0)
                       ? () =>
                           setBackupView({
                             ownerId: recoveryOwner,
@@ -754,10 +778,14 @@ function VolumesPage() {
 
         {/* File Browser Dialog */}
         <FileBrowser
-          open={!!browsingVolume}
-          volumeId={browsingVolume?.id || ''}
-          volumeName={browsingVolume?.name || ''}
-          onClose={() => setBrowsingVolume(null)}
+          open={!!effectiveBrowsingVolume}
+          volumeId={effectiveBrowsingVolume?.id || ''}
+          volumeName={effectiveBrowsingVolume?.name || ''}
+          initialPath={effectiveBrowsingVolume?.path}
+          onClose={() => {
+            setBrowsingVolume(null)
+            if (deepLinkKey) setDismissedDeepLink(deepLinkKey)
+          }}
         />
       </ResourcePageLayout>
 

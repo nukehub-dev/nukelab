@@ -17,7 +17,11 @@ cmd_restore() {
         die "Backup file not found: $backup_file"
     fi
 
-    if ! _container_running nukelab-postgres; then
+    # Resolve the database through the active Compose project so isolated
+    # stacks (rehearsal projects, custom container names) work; the
+    # production default still resolves the production postgres service.
+    # shellcheck disable=SC2086
+    if ! $COMPOSE "${COMPOSE_ARGS[@]}" ps -q postgres 2> /dev/null | grep -q .; then
         die "Postgres container is not running. Start the backend first:\n  ./nukelabctl start backend"
     fi
 
@@ -53,7 +57,15 @@ cmd_restore() {
     _run_quiet_unless_verbose $COMPOSE "${COMPOSE_ARGS[@]}" exec -T postgres psql -U "$db_user" -v ON_ERROR_STOP=1 -d "$db_name" < "$backup_file"
 
     log "Stamping alembic version ${RESTORE_STAMP}..."
-    _run_quiet_unless_verbose $COMPOSE "${COMPOSE_ARGS[@]}" exec -T backend python -m alembic stamp "$RESTORE_STAMP"
+    # Stamp through a running backend when there is one; otherwise use a
+    # one-off backend container so a restore with the application stopped
+    # (the checkpoint-restore rollback path) does not need a live backend.
+    # shellcheck disable=SC2086
+    if $COMPOSE "${COMPOSE_ARGS[@]}" ps -q backend 2> /dev/null | grep -q .; then
+        _run_quiet_unless_verbose $COMPOSE "${COMPOSE_ARGS[@]}" exec -T backend python -m alembic stamp "$RESTORE_STAMP"
+    else
+        _run_quiet_unless_verbose $COMPOSE "${COMPOSE_ARGS[@]}" run --rm --no-deps -T backend python -m alembic stamp "$RESTORE_STAMP"
+    fi
 
     ok "Restore complete"
 }

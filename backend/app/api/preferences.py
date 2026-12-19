@@ -15,6 +15,12 @@ from app.api.auth import get_current_user
 from app.config import settings
 from app.db.session import get_db
 from app.models.user import User
+from app.services.onboarding_service import (
+    get_base_default_preferences,
+    merge_onboarding_state,
+    merge_user_preferences,
+    normalize_onboarding_state,
+)
 from app.services.user_service import UserService
 
 router = APIRouter()
@@ -49,6 +55,7 @@ class PreferencesUpdateRequest(BaseModel):
         None, description="Maximum server runtime in minutes per session (30-4320)"
     )
     stop_on_logout: bool | None = Field(None, description="Stop all servers on explicit logout")
+    onboarding: dict | None = Field(None, description="Durable first-run onboarding state")
 
 
 class PreferencesResponse(BaseModel):
@@ -71,48 +78,18 @@ class PreferencesResponse(BaseModel):
     max_server_runtime_enabled: bool
     max_server_runtime: int
     stop_on_logout: bool
+    onboarding: dict
 
 
 def get_default_preferences() -> dict:
-    """Get default preferences"""
-    return {
-        "theme": "default",
-        "accent_color": None,
-        "oled_mode": False,
-        "use_gravatar": True,
-        "language": "en",
-        "timezone": "UTC",
-        "default_environment": "dev",
-        "default_plan": "small",
-        "sidebar_collapsed": False,
-        "sidebar_pinned": True,
-        "density": "comfortable",
-        "pinned_workspace_ids": [],
-        "notifications": {
-            "email": {
-                "server_events": True,
-                "credit_low": True,
-                "security_alerts": True,
-            },
-            "web": {
-                "server_events": True,
-                "credit_low": True,
-                "security_alerts": True,
-                "system_updates": True,
-            },
-        },
-        "dashboard": {
-            "default_view": "grid",
-            "show_inactive_servers": False,
-            "auto_refresh_interval": 30,
-            "metrics_time_range": "1h",
-        },
-        "idle_shutdown_enabled": True,
-        "idle_shutdown_timeout": 15,
-        "max_server_runtime_enabled": True,
-        "max_server_runtime": 1440,
-        "stop_on_logout": False,
-    }
+    """DB-free default preferences.
+
+    ``default_plan``/``default_environment`` are empty here: resolving them
+    to catalog IDs requires the eligible catalog for a specific user (see
+    ``onboarding_service.merge_user_preferences``), which the user-scoped
+    endpoints use. The unauthenticated ``/defaults`` endpoint returns this.
+    """
+    return get_base_default_preferences()
 
 
 @router.get("/")
@@ -120,13 +97,7 @@ async def get_preferences(
     current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
 ):
     """Get current user's preferences"""
-    prefs = current_user.preferences or {}
-
-    # Merge with defaults
-    defaults = get_default_preferences()
-    merged = {**defaults, **prefs}
-
-    return merged
+    return await merge_user_preferences(db, current_user)
 
 
 @router.put("/")
@@ -183,6 +154,10 @@ async def update_preferences(
         update_data["max_server_runtime"] = max(30, min(request.max_server_runtime, 4320))
     if request.stop_on_logout is not None:
         update_data["stop_on_logout"] = request.stop_on_logout
+    if request.onboarding is not None:
+        update_data["onboarding"] = merge_onboarding_state(
+            current_prefs.get("onboarding"), request.onboarding
+        )
 
     # Merge with existing preferences
     new_prefs = {**current_prefs, **update_data}
@@ -200,11 +175,10 @@ async def update_preferences(
         user_update["avatar_url"] = ""
 
     # Update user
-    await service.update_user(str(current_user.id), user_update)
+    updated_user = await service.update_user(str(current_user.id), user_update)
 
-    # Return merged preferences with defaults
-    defaults = get_default_preferences()
-    return {**defaults, **new_prefs}
+    # Return merged preferences with resolved starter defaults
+    return await merge_user_preferences(db, updated_user)
 
 
 @router.delete("/")
@@ -214,9 +188,16 @@ async def reset_preferences(
     """Reset preferences to defaults"""
     service = UserService(db)
 
-    await service.update_user(str(current_user.id), {"preferences": get_default_preferences()})
+    from app.services.onboarding_service import resolve_starter_defaults
 
-    return get_default_preferences()
+    defaults = get_default_preferences()
+    reset_prefs = {**defaults, **await resolve_starter_defaults(db, current_user)}
+    reset_prefs["notifications"] = defaults["notifications"]
+    reset_prefs["onboarding"] = normalize_onboarding_state(None)
+
+    await service.update_user(str(current_user.id), {"preferences": reset_prefs})
+
+    return reset_prefs
 
 
 @router.get("/defaults")

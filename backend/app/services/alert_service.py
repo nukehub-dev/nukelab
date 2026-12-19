@@ -142,8 +142,57 @@ class AlertService:
                 if result["success"]:
                     alert.email_sent = True
 
+        # Bounded alert payload: ids, metric name/value and threshold only.
+        alert_payload = {
+            "alert_id": str(alert.id),
+            "rule_id": str(rule.id),
+            "rule_name": rule.name[:120] if rule.name else None,
+            "server_id": str(alert.server_id) if alert.server_id else None,
+            "metric_type": rule.metric_type,
+            "metric_value": alert.metric_value,
+            "threshold": rule.threshold,
+            "state": "fired",
+            "outcome_code": "alert_fired",
+        }
         if rule.webhook_url:
-            alert.webhook_sent = True
+            # Actually deliver (signed with the shared global webhook secret,
+            # as per-user webhooks are), after the same URL policy system
+            # endpoints use. Best-effort: failures never block the alert.
+            try:
+                from app.services.webhook_service import (
+                    WebhookService,
+                    WebhookUrlError,
+                    validate_webhook_url,
+                )
+
+                await validate_webhook_url(rule.webhook_url)
+                result = await WebhookService().dispatch(
+                    rule.webhook_url, "alert.fired", alert_payload, allow_redirects=False
+                )
+                alert.webhook_sent = bool(result.get("success"))
+            except WebhookUrlError:
+                alert.webhook_sent = False
+            except Exception as exc:
+                alert.webhook_sent = False
+                logger.warning(
+                    "Alert webhook delivery deferred",
+                    extra={"rule_id": str(rule.id), "error_class": type(exc).__name__},
+                )
+
+        # System endpoints subscribed to alerts (best-effort, post-commit
+        # semantics: this runs after the alert row committed in the caller).
+        try:
+            from app.services.system_webhook_service import (
+                EVENT_ALERT_FIRED,
+                emit_system_webhook,
+            )
+
+            await emit_system_webhook(self.db, EVENT_ALERT_FIRED, alert_payload)
+        except Exception as exc:
+            logger.warning(
+                "Alert system webhook deferred",
+                extra={"rule_id": str(rule.id), "error_class": type(exc).__name__},
+            )
 
         await self.db.commit()
 

@@ -122,7 +122,9 @@ async def test_paused_runtime_keeps_memory_and_compute_accounting(
     await db_session.commit()
     monkeypatch.setattr("app.api.servers.spawner.get_status", AsyncMock(return_value="paused"))
     await _observe_server_runtime(server, db_session)
-    assert server.status == "running" and server.stopped_at is None
+    # Pause is a first-class status (2.5.0): an externally paused container
+    # maps to `paused`, keeps its reservations, and is not treated as stopped.
+    assert server.status == "paused" and server.stopped_at is None
     pool = await ResourcePoolService(db_session).get_available_resources()
     assert pool["cpu"]["allocated"] >= 2
     assert pool["memory_mb"]["allocated"] >= 4096

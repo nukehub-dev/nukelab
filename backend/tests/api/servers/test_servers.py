@@ -1615,62 +1615,16 @@ class TestServerActivity:
         assert "not running" in response.json()["detail"].lower()
 
 
-class TestServerQueueStatus:
-    """GET /{server_id}/queue-status."""
+class TestServerQueueStatusRemoved:
+    """GET /{server_id}/queue-status was removed in favour of /server-queue."""
 
     @pytest.mark.asyncio
-    async def test_queue_status_empty(self, client, user_token, test_user):
+    async def test_queue_status_removed(self, client, user_token, test_user):
         response = await client.get(
             f"/api/servers/{uuid.uuid4()}/queue-status",
             headers={"Authorization": f"Bearer {user_token}"},
         )
-        assert response.status_code == 200
-        data = response.json()
-        assert data["queued"] is False
-        assert data["entries"] == []
-
-    @pytest.mark.asyncio
-    async def test_queue_status_with_entries(self, client, user_token, test_user, db_session):
-        from app.models.server_queue import ServerQueue
-
-        env = EnvironmentTemplate(name="q-env", slug="q-env", image="python:3.11")
-        db_session.add(env)
-        await db_session.flush()
-        plan = ServerPlan(
-            name="q-plan",
-            slug="q-plan",
-            cpu_limit=1.0,
-            memory_limit="512m",
-            disk_limit="10g",
-            is_active=True,
-        )
-        db_session.add(plan)
-        await db_session.flush()
-
-        sq = ServerQueue(
-            user_id=test_user.id,
-            server_name="queued-srv",
-            status="pending",
-            priority=1,
-            environment_id=env.id,
-            plan_id=plan.id,
-        )
-        db_session.add(sq)
-        await db_session.commit()
-
-        with mock.patch(
-            "app.services.resource_pool_service.ResourcePoolService.get_queue_position",
-            return_value=1,
-        ):
-            response = await client.get(
-                f"/api/servers/{uuid.uuid4()}/queue-status",
-                headers={"Authorization": f"Bearer {user_token}"},
-            )
-        assert response.status_code == 200
-        data = response.json()
-        assert data["queued"] is True
-        assert len(data["entries"]) == 1
-        assert data["entries"][0]["server_name"] == "queued-srv"
+        assert response.status_code == 404
 
 
 class TestServerAccessToken:

@@ -40,7 +40,6 @@ EVENT_KEY_MAP = {
     "server_ready": "server_ready",
     "server_failed": "server_failed",
     "server_idle_warning": "server_stop",
-    "server_backup_completed": "server_backup_completed",
     "credits_granted": "credit_granted",
     "credits_deducted": "credit_low",
     "credit_request_rejected": "credit_request",
@@ -59,15 +58,60 @@ EVENT_KEY_MAP = {
     "volume_near_limit": "volume_near_limit",
     "volume_deleted": "volume_deleted",
     "api_key_created": "api_key_created",
-    "queue_timeout": "queue_position",
+    "queue_timeout": "queue_expired",
     "alert_fired": "alert_fired",
     "maintenance": "maintenance",
     "schedule_run": "schedule_run",
-    "queue_position": "queue_position",
+    "batch_job_completed": "batch_job_completed",
+    "batch_job_cancelled": "batch_job_cancelled",
+    "volume_recovery_failed": "volume_recovery_failed",
+    "volume_recovery_completed": "volume_recovery_completed",
 }
 
-# Default channel settings when user has no preference for an event
+# Default channel settings when user has no preference for an event.
+# Single source of truth for per-event defaults: every catalogue event
+# defaults to in-app only until the user opts into other channels.
 DEFAULT_CHANNELS = {"email": False, "webhook": False, "in_app": True, "push": False}
+
+# All preference event keys, in settings-page order. The frontend
+# ``defaultEvents`` list in ``settings.notifications.tsx`` mirrors these keys.
+EVENT_KEYS = (
+    "server_start",
+    "server_stop",
+    "server_ready",
+    "server_failed",
+    "credit_low",
+    "credit_granted",
+    "credit_request",
+    "daily_allowance",
+    "queue_expired",
+    "schedule_run",
+    "alert_fired",
+    "maintenance",
+    "workspace_invite",
+    "workspace_member_added",
+    "workspace_member_removed",
+    "ownership_transferred",
+    "volume_created",
+    "volume_near_limit",
+    "volume_deleted",
+    "api_key_created",
+    "batch_job_completed",
+    "batch_job_cancelled",
+    "volume_recovery_completed",
+    "volume_recovery_failed",
+)
+
+
+def default_notification_preferences() -> dict:
+    """Default ``notifications`` preference in the events-list shape create() reads."""
+    return {
+        "events": [
+            {"event": event_key, "channels": dict(DEFAULT_CHANNELS)} for event_key in EVENT_KEYS
+        ],
+        "webhook_url": "",
+    }
+
 
 # Maximum visible characters in a push payload body. The full notification
 # message is available in-app; push payloads only need a short preview.
@@ -427,6 +471,49 @@ class NotificationService:
         await self.db.commit()
         return result.rowcount
 
+    async def _emit_server_lifecycle_webhook(
+        self,
+        kind: str,
+        server_id,
+        *,
+        state: str | None = None,
+        outcome_code: str | None = None,
+    ) -> None:
+        """Emit a bounded server.* system event after the owner notification.
+
+        Best-effort and independent of owner preferences: the lifecycle
+        transition has already committed at every call site, and a delivery
+        failure is only logged (by class) so it can never change that result.
+        Emitted only when the caller identified the server.
+        """
+        if server_id is None:
+            return
+        try:
+            from app.services.system_webhook_service import (
+                EVENT_SERVER_FAILED,
+                EVENT_SERVER_STARTED,
+                EVENT_SERVER_STOPPED,
+                emit_server_system_webhook,
+            )
+
+            event_type = {
+                "started": EVENT_SERVER_STARTED,
+                "stopped": EVENT_SERVER_STOPPED,
+                "failed": EVENT_SERVER_FAILED,
+            }[kind]
+            await emit_server_system_webhook(
+                self.db,
+                event_type,
+                server_id=server_id,
+                state=state,
+                outcome_code=outcome_code,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Server system webhook deferred",
+                extra={"server_id": str(server_id), "error_class": type(exc).__name__},
+            )
+
     async def server_started(
         self,
         user_id,
@@ -435,7 +522,7 @@ class NotificationService:
         server_id: str | None = None,
     ) -> Notification | None:
         """Notify user that their server has started."""
-        return await self.create(
+        notification = await self.create(
             user_id=user_id,
             title="Server Started",
             message=f"Your server '{server_name}' is now running.",
@@ -444,6 +531,8 @@ class NotificationService:
             action_url=action_url or (f"/servers/{server_id}" if server_id else None),
             event_key="server_start",
         )
+        await self._emit_server_lifecycle_webhook("started", server_id, state="running")
+        return notification
 
     async def server_ready(
         self,
@@ -453,7 +542,7 @@ class NotificationService:
         server_id: str | None = None,
     ) -> Notification | None:
         """Notify user that their server is ready to use."""
-        return await self.create(
+        notification = await self.create(
             user_id=user_id,
             title="Server Ready",
             message=f"Your server '{server_name}' is ready to use.",
@@ -462,6 +551,10 @@ class NotificationService:
             action_url=action_url or (f"/servers/{server_id}" if server_id else None),
             event_key="server_ready",
         )
+        await self._emit_server_lifecycle_webhook(
+            "started", server_id, state="running", outcome_code="ready"
+        )
+        return notification
 
     async def server_idle_warning(
         self,
@@ -494,7 +587,7 @@ class NotificationService:
         msg = f"Your server '{server_name}' has been stopped."
         if reason:
             msg = f"Your server '{server_name}' has been stopped: {reason}."
-        return await self.create(
+        notification = await self.create(
             user_id=user_id,
             title="Server Stopped",
             message=msg,
@@ -503,6 +596,12 @@ class NotificationService:
             action_url=action_url or (f"/servers/{server_id}" if server_id else None),
             event_key="server_stop",
         )
+        # The reason is free text at several call sites; the emitter keeps
+        # it only when it already is a safe reason code.
+        await self._emit_server_lifecycle_webhook(
+            "stopped", server_id, state="stopped", outcome_code=reason
+        )
+        return notification
 
     async def server_restarted(
         self,
@@ -512,7 +611,7 @@ class NotificationService:
         server_id: str | None = None,
     ) -> Notification | None:
         """Notify user that their server has been restarted."""
-        return await self.create(
+        notification = await self.create(
             user_id=user_id,
             title="Server Restarted",
             message=f"Your server '{server_name}' has been restarted.",
@@ -521,6 +620,10 @@ class NotificationService:
             action_url=action_url or (f"/servers/{server_id}" if server_id else None),
             event_key="server_start",
         )
+        await self._emit_server_lifecycle_webhook(
+            "started", server_id, state="running", outcome_code="restarted"
+        )
+        return notification
 
     async def server_deleted(
         self, user_id, server_name: str, server_id: str | None = None
@@ -746,7 +849,7 @@ class NotificationService:
             type="server",
             severity="warning",
             action_url=action_url or (f"/servers/{server_id}" if server_id else None),
-            event_key="queue_position",
+            event_key="queue_expired",
         )
 
     async def server_failed(
@@ -758,7 +861,7 @@ class NotificationService:
         server_id: str | None = None,
     ) -> Notification | None:
         """Notify user that their server failed to start."""
-        return await self.create(
+        notification = await self.create(
             user_id=user_id,
             title="Server Start Failed",
             message=f"Failed to start server '{server_name}': {error}",
@@ -767,6 +870,12 @@ class NotificationService:
             action_url=action_url or (f"/servers/{server_id}" if server_id else None),
             event_key="server_start",
         )
+        # Raw errors never enter the payload; the emitter keeps the error
+        # only when it already is a safe reason code.
+        await self._emit_server_lifecycle_webhook(
+            "failed", server_id, state="error", outcome_code=error
+        )
+        return notification
 
     async def workspace_invitation(
         self,
@@ -910,18 +1019,4 @@ class NotificationService:
             severity="warning",
             action_url=action_url,
             event_key="maintenance",
-        )
-
-    async def server_backup_completed(
-        self, user_id, server_name: str, backup_size: str, action_url: str | None = None
-    ) -> Notification | None:
-        """Notify user that a server backup has been completed."""
-        return await self.create(
-            user_id=user_id,
-            title="Backup Completed",
-            message=f"Backup for server '{server_name}' completed successfully ({backup_size}).",
-            type="server",
-            severity="success",
-            action_url=action_url,
-            event_key="server_backup_completed",
         )

@@ -26,8 +26,11 @@ executor outcomes. Owner APIs and task orchestration use these records for
 queueing, approved recreation and offline private-volume recovery. Runtime
 uncertainty preserves protection until explicit verified reconciliation.
 
-`batch_jobs` keeps single-run command intent and execution independent of
-`servers`; a job never creates a Server row. Its reservation participates in the
+`batch_jobs` keeps single-run command intent and execution (including retry
+children, sweep members, and scheduled/recurring firings) independent of
+`servers`; a job never creates a Server row. `batch_job_groups` links atomic
+parameter-sweep members; `batch_job_templates` stores reusable logical
+submission choices. Its reservation participates in the
 same quota/resource-pool accounting, and `job_writer` extends the existing
 exclusive volume guard. `batch_job_logs` stores only a bounded retained tail.
 
@@ -72,7 +75,10 @@ Key fields: `id`, `username`, `email`, `first_name`, `last_name`,
 `last_login`, `login_count`, `created_at`, `updated_at`.
 
 `profile`, `preferences` and `security` are flexible JSON fields. There is no
-per-user permission override and no group membership column.
+per-user permission override and no group membership column. TOTP fields:
+`totp_secret_encrypted`, `totp_enabled_at`, `totp_last_step`,
+`totp_last_used_at`; `preferences` also carries durable
+`onboarding={seen_at, dismissed_at, checklist, quick_start_accepted}`.
 
 ## Role
 
@@ -92,8 +98,9 @@ Key fields: `id`, `name`, `user_id`, `environment_id`, `plan_id`, `container_id`
 `allocated_memory`, `allocated_disk`, `allocated_gpu`, `internal_port`,
 `external_url`, `health_status`, `health_check_config`, `last_health_check`,
 `status_reason`, `stopped_by`, `stop_reason`, `total_cost`, `last_billed_at`,
-`expires_at`, `started_at`, `stopped_at`, `last_activity`, `created_at`,
-`updated_at`.
+`expires_at`, `started_at`, `stopped_at`, `last_activity`, `paused_at`,
+`paused_seconds` (accumulated pause time excluded from billing and idle/max
+clocks), `created_at`, `updated_at`.
 
 Public URLs use `/user/{username}/{server_name}`. Runtime and idle limits come
 from platform settings, not server columns.
@@ -104,8 +111,9 @@ Admin-created template for a runtime image and optional scientific toolchain.
 
 Key fields: `id`, `name`, `slug`, `description`, `image`, `tool_image`,
 `tool_mounts`, `dockerfile`, `packages`, `environment_variables`, `volumes`,
-`ports`, `icon`, `color`, `category`, `is_active`, `is_public`, `created_by`,
-`created_at`, `updated_at`.
+`ports`, `icon`, `color`, `category`, `is_active`, `is_public`, `is_starter`
+(resolved server-side for guided first launch), `created_by`, `created_at`,
+`updated_at`.
 
 The table is `environment_templates`; the API exposes it as an environment.
 
@@ -116,8 +124,8 @@ Resource tier independent of environment.
 Key fields: `id`, `name`, `slug`, `description`, `category`, `cpu_limit`,
 `memory_limit`, `disk_limit`, `gpu_limit`, `max_servers_per_user`,
 `cost_per_hour`, `cooldown_seconds`, `allow_scheduling`, `allow_snapshots`,
-`is_public`, `visible_to_roles`, `is_active`, `priority`, `created_at`,
-`updated_at`.
+`allow_servers`, `allow_batch_jobs`, `is_public`, `is_starter`,
+`visible_to_roles`, `is_active`, `priority`, `created_at`, `updated_at`.
 
 `is_public` or a matching `visible_to_roles` entry makes a plan available to a
 role. `PlanService` refuses changes that would leave no active plan or no active
@@ -268,11 +276,18 @@ proved.
 noninteractive command. Fields include `user_id`, `name`,
 `idempotency_key_hash`, `request_fingerprint`, `revision_id`, `plan_id`,
 `volume_id`, literal `argv`, `max_runtime_seconds`, `state`, `reason_code`,
+`scheduled_for`/`activated_at` (dormant scheduled submissions: no queue deadline
+or paid hold until admission activates the row),
 queue/create/start/deadline/stop timestamps, immutable revision/plan/volume
 snapshots, reservation fields (`reservation_active`, reserved CPU/memory/disk,
 `volume_operation_id`, `volume_fencing_token`), observed runtime identity,
 `executor_id`, `heartbeat_at`, `fencing_token`, terminal result fields,
-`cleanup_state`/`cleanup_attempts`, log metadata, and zero-cost billing fields.
+`cleanup_state`/`cleanup_attempts`, log metadata, billing fields,
+`declared_outputs`/`output_evidence`, frozen `input_volumes`, `reserved_gpu`/
+`reserved_gpu_devices`, retry lineage (`parent_id`, `root_id`,
+`attempt_number`, `retry_policy`, `next_attempt_at`, spawn intent), and
+`group_id` for sweep members. The pinned workload secret lives in
+`batch_job_secret_uses`.
 
 Indexes cover owner history `(user_id, created_at, id)`, unique owner idempotency
 `(user_id, idempotency_key_hash)`, queued dispatch `(created_at, id)`, queued
@@ -287,17 +302,64 @@ are capped by `BATCH_JOBS_LOG_TAIL_BYTES` and hidden by the API after
 rows and leaves the terminal result and log metadata intact. See
 [BATCH-JOBS.md](BATCH-JOBS.md) for the lifecycle and admission contract.
 
+`job_schedules` stores one owner's recurring submission: cron expression and
+IANA `timezone`, frozen `revision_id`/`plan_id`/`volume_id`/`argv`/
+`max_runtime_seconds`/`name`, and the shared timing fields (`last_run_at`,
+`next_run_at` as naive UTC, `run_count`, `missed_count`,
+`consecutive_failures`, `last_error`, `last_outcome`). `schedule_run_history`
+records each evaluated occurrence for both server and job schedules
+(`schedule_kind`, kind-specific schedule FK cascading on schedule deletion,
+`outcome` fired/skipped/failed, bounded reason/detail, occurrence and
+evaluation instants, missed count, and the created batch job id when a job
+firing produced one), capped at the newest 100 rows per schedule.
+
 ### VolumeBackup and VolumeRestore
 
-`volume_backups` stores source metadata, archive format/checksum, logical and
-reserved bytes, operation fence, helper identity, artifact path, expiry, status,
-`executor_id`, `heartbeat_at`, and completion time. `volume_restores` pins a
+`volume_backups` stores source metadata plus `source_visibility` and
+`source_workspace_id` (shared-offline backup context; restore always lands as
+a new private volume owned by the requester), archive format/checksum, logical
+and reserved bytes, operation fence, helper identity, artifact path, expiry,
+status, `executor_id`, `heartbeat_at`, and completion time. `volume_restores` pins a
 backup and stores the new destination identity, quota/storage reservation,
 fence, status, `executor_id`, `heartbeat_at`, and completion time. Restore rows
 prevent artifact deletion and retention until terminal. Both tables use the same
 partial recovery-scan index shape for `pending`/`in_progress`/
 `recovery_required`, keeping the bounded oldest-first scan from reading terminal
 history.
+
+### Account tokens, workload secrets, webhooks, snapshots, and recovery codes
+
+`account_tokens` stores SHA-256 hashes (indexed lookup) of single-use
+password-reset and email-verification tokens (`purpose`, `email`,
+`expires_at`, `used_at`); issuing supersedes outstanding tokens for the same
+user+purpose and plaintext tokens are never stored.
+
+`workload_secrets` (owner, bounded name, optional environment-template scope,
+status, `current_version`) owns `workload_secret_versions` (unique
+`(secret_id, version)`, AES-256-GCM ciphertext, `key_id`; associated data binds
+owner/secret/version). `batch_job_secret_uses` pins one secret version per job
+(unique `job_id`) through authorized/staged/delivered/cleaned/failed states.
+
+`batch_job_templates` stores logical revision/plan/volume/secret ids, `argv`,
+declared outputs, frozen input mounts, and retry policy under a per-owner
+unique name; submission revalidates every choice. `batch_job_groups` is the
+atomic sweep parent (owner, idempotency hash, frozen choice set, retry policy);
+members are ordinary `batch_jobs` rows linked by `group_id`.
+
+`system_webhook_endpoints` are admin-configured outbound endpoints: URL,
+Fernet-encrypted signing secret ciphertext (shown once at
+create/rotate), per-family notify flags (`jobs`/`servers`/`recovery`/`alerts`),
+active flag, and bounded last-delivery result fields.
+
+`server_snapshots` composes a stopped/paused server's launch provenance with
+one completed volume backup per mount; restore recreates through the approved
+recreation flow with freshly restored destination volumes. Deleting a snapshot
+row leaves backups to normal retention.
+
+`user_recovery_codes` stores SHA-256 hashes of single-use TOTP recovery codes
+(`used_at` stamped on consumption). `gpu_allocations` is generalized to exactly
+one owner (`server_id` XOR `job_id`, enforced by CHECK) so interactive servers
+and batch jobs share one exclusive device pool.
 
 ## Schema conventions
 
@@ -312,9 +374,14 @@ history.
 - Foreign keys enforce referential integrity; deletion is generally restricted,
   cascaded for owned child rows, or set to null for optional references.
 - Alembic revisions form exactly one head. Migration tests assert the single
-  head, and mixed or branched heads are unsupported for deployment. The batch
-  job additions extend the chain through `d42cf30ea917`, including plan
-  availability flags and separate batch preparation checkpoints.
+  head, and mixed or branched heads are unsupported for deployment. The current
+  head is `c21f9e8a7b42` (TOTP storage), via `b8c4a2f19d03` (account tokens) →
+  `c7e5a9b2d814` (scheduled jobs/history) → `c3f9a8d2e517` (declared outputs) →
+  `e7b4c9a2d301` (system webhooks) → `d4e8f1a2b603` (workload secrets) →
+  `9f4c2a7b8e31` (starter flags) → `23fd1dfbcab5` (retries/sweeps) →
+  `0a10151b165f` (GPU jobs) → `b45d8e2f7a91` (input volumes) → `7c9e2a4b6d81`
+  (pause/snapshots) → `a91d4c7e2f63` (shared-backup source) → `d41f8a2c6e90`
+  (templates) → `c21f9e8a7b42`.
 
 `credit_holds` stores one authorization per paid batch job: owner/job references,
 held amount, state (`held`/`settled`/`released`), captured charge, unpaid

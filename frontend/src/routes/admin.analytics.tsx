@@ -37,6 +37,7 @@ import {
   useWorkspaceAnalytics,
   useLoginEvents,
   useRequestMetrics,
+  useActivationReport,
 } from '../hooks/use-analytics'
 import { StatCard } from '../components/data/stat-card'
 import { MetricsAreaChart } from '../components/charts/area-chart'
@@ -133,6 +134,14 @@ function SkeletonChart() {
   )
 }
 
+function formatActivationDuration(seconds: number | null | undefined): string {
+  if (seconds == null) return '—'
+  if (seconds < 60) return `${Math.round(seconds)}s`
+  if (seconds < 3600) return `${Math.round(seconds / 60)}m`
+  if (seconds < 86400) return `${(seconds / 3600).toFixed(1)}h`
+  return `${(seconds / 86400).toFixed(1)}d`
+}
+
 function formatHours(hours: number): string {
   if (hours >= 1000) return `${(hours / 1000).toFixed(1)}K hrs`
   return `${Math.round(hours)} hrs`
@@ -208,6 +217,7 @@ function AnalyticsDashboard() {
   const { data: volumeAnalytics, isLoading: volumeLoading } = useVolumeAnalytics()
   const { data: workspaceAnalytics, isLoading: workspaceLoading } = useWorkspaceAnalytics()
   const { data: requestMetrics, isLoading: requestMetricsLoading } = useRequestMetrics(dateParams)
+  const { data: activation, isLoading: activationLoading } = useActivationReport()
 
   /* Derived data */
   const serverCreationData = useMemo(
@@ -488,6 +498,71 @@ function AnalyticsDashboard() {
             </>
           )}
         </div>
+      </section>
+
+      {/* ── Activation ── */}
+      <section>
+        <SectionHeader
+          icon={UserPlus}
+          title="Activation"
+          subtitle="First-run funnel: registered → started a server → opened it"
+          delay={0.08}
+        />
+        {activationLoading ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <SkeletonCard />
+            <SkeletonCard />
+            <SkeletonCard />
+            <SkeletonCard />
+          </div>
+        ) : (
+          <>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <StatCard
+                title="Registered Users"
+                value={activation?.total_users ?? 0}
+                subtitle="All accounts"
+                icon={Users}
+                iconColor="text-chart-1"
+                bgColor="bg-chart-1/10"
+                variant="compact"
+              />
+              <StatCard
+                title="Started First Server"
+                value={`${activation?.percent_with_first_server_started ?? 0}%`}
+                subtitle={`${activation?.users_with_first_server_started ?? 0} users`}
+                icon={Server}
+                iconColor="text-chart-2"
+                bgColor="bg-chart-2/10"
+                variant="compact"
+              />
+              <StatCard
+                title="Opened a Server"
+                value={`${activation?.percent_who_opened_a_server ?? 0}%`}
+                subtitle={`${activation?.users_who_opened_a_server ?? 0} users`}
+                icon={Activity}
+                iconColor="text-chart-3"
+                bgColor="bg-chart-3/10"
+                variant="compact"
+              />
+              <StatCard
+                title="Median Time to First Server"
+                value={formatActivationDuration(activation?.median_time_to_first_server_seconds)}
+                subtitle="Registration → first start (started users)"
+                icon={Clock}
+                iconColor="text-amber-400"
+                bgColor="bg-amber-500/10"
+                variant="compact"
+              />
+            </div>
+            {activation?.definitions && (
+              <p className="mt-3 text-xs text-muted-foreground">
+                Started: {activation.definitions.started}. Opened: {activation.definitions.opened}.
+                Cohorts group users by registration month.
+              </p>
+            )}
+          </>
+        )}
       </section>
 
       {/* ── Financial Flow ── */}

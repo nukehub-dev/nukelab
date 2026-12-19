@@ -14,15 +14,15 @@ on:
       previous_version:
         description: 'Previously released version to install first'
         type: string
-        default: '2.4.0'
+        default: '2.4.1'
       candidate_version:
         description: 'Candidate version baked into the locally built images'
         type: string
-        default: '2.4.1'
+        default: '2.5.0'
       inject:
         description: 'Comma-separated failure injections (optional)'
         type: string
-        default: 'transient-ingress,missing-home,interrupted,failed-startup'
+        default: 'transient-ingress,missing-home,interrupted,failed-startup,session-loss,migration-kill,writer-failure'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

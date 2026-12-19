@@ -118,6 +118,22 @@ class Settings(BaseSettings):
     oauth_name_claim: str = "name"
     oauth_picture_claim: str = "picture"
     oauth_pkce_enabled: bool = True
+    # Expected ID-token issuer / JWKS endpoint when discovery is unavailable.
+    # Discovered values from the OIDC discovery document take precedence.
+    oauth_issuer: str = ""
+    oauth_jwks_url: str = ""
+
+    password_reset_token_ttl_hours: int = 1
+    email_verification_token_ttl_hours: int = 24
+
+    # TOTP two-factor authentication. Voluntary by default. When true,
+    # password logins for users holding ADMIN_ACCESS who have not confirmed
+    # TOTP enrollment receive a setup-required pending challenge instead of
+    # a session; enrollment+confirmation through that pending token issues
+    # the session, so existing admins are never hard-locked out (they can
+    # always re-login with their password and enroll). Login-path only.
+    auth_require_2fa_for_admins: bool = False
+    auth_2fa_pending_token_minutes: int = Field(default=5, gt=0)
 
     # Database connection components
     database_user: str = "nukelab"
@@ -177,6 +193,15 @@ class Settings(BaseSettings):
     # runtime's own credentials, not this file.
     registry_credentials_file: str = ""
 
+    # Volume file browser transfers. Uploads stream to a temporary file in
+    # the destination folder and are renamed into place, so a failed upload
+    # never leaves a partial file visible. Folder downloads are built as a
+    # bounded tar.gz snapshot before the response streams. The request-size
+    # middleware allows the upload route (only) up to the upload cap.
+    volume_file_upload_max_bytes: int = Field(default=100 * 1024 * 1024, gt=0)
+    volume_folder_download_max_entries: int = Field(default=10000, gt=0)
+    volume_folder_download_max_bytes: int = Field(default=512 * 1024 * 1024, gt=0)
+
     volume_backup_storage_path: str = ""
     volume_backup_host_path: str = ""
     volume_backup_helper_image: str = "nukelab-volume-helper:latest"
@@ -212,6 +237,13 @@ class Settings(BaseSettings):
     queue_timeout_seconds: int = Field(default=3600, gt=0)
     queue_max_pending_per_owner: int = Field(default=5, gt=0)
     queue_max_pending_total: int = Field(default=500, gt=0)
+    # Optional aging promotion for long-waiting queue entries, computed at
+    # scan/read time from requested_at (no persisted priority change). Disabled
+    # by default so dispatch ordering stays exactly FIFO within stored priority.
+    queue_aging_enabled: bool = False
+    queue_aging_interval_minutes: int = Field(default=60, gt=0)
+    queue_aging_bonus_per_interval: int = Field(default=1, ge=0)
+    queue_aging_max_bonus: int = Field(default=5, ge=0)
 
     # Single-run batch jobs. Submission is disabled by default until an operator
     # enables a pilot cohort; zero-cost plans always work.
@@ -240,6 +272,12 @@ class Settings(BaseSettings):
     # prjquota/pquota and xfs_quota is usable; submission, capabilities and
     # admission then fail closed with `storage_limits_unenforced` otherwise.
     batch_jobs_require_storage_enforcement: bool = False
+    # Scoped workload secrets pilot (off by default). Requires explicit
+    # workload-secret encryption keys; never derived from other secrets.
+    batch_jobs_secrets_enabled: bool = False
+    # Comma-separated ``key_id:base64-32-byte-key`` pairs. The first entry is
+    # the current encryption key; remaining entries form the decrypt keyring.
+    workload_secret_encryption_keys: str = ""
 
     # Batch admission/runtime controls. The fleet cap counts active reservations
     # across owners; zero means unlimited. Interval and batch bounds keep
@@ -255,6 +293,21 @@ class Settings(BaseSettings):
     batch_jobs_recovery_batch_size: int = Field(default=50, ge=1, le=500)
     batch_jobs_pids_limit: int = Field(default=256, ge=1, le=8192)
     batch_jobs_tmpfs_bytes: int = Field(default=67108864, ge=1, le=1024**3)
+    # Retry chains and parameter sweeps. A retry policy may request at most
+    # batch_jobs_retry_max_attempts total attempts (the first attempt plus
+    # respawns); backoff delays are capped exponentials bounded by
+    # batch_jobs_retry_max_backoff_seconds. The worst-case authorized credits
+    # for one root chain (per-attempt hold times attempts) must fit under
+    # batch_jobs_retry_max_total_credits_per_root at submission. Sweeps are
+    # bounded by batch_jobs_sweep_max_children and still count every child
+    # against the per-owner queued/active caps.
+    batch_jobs_retry_max_attempts: int = Field(default=5, ge=1, le=5)
+    batch_jobs_retry_default_backoff_seconds: int = Field(default=60, ge=0, le=86400)
+    batch_jobs_retry_max_backoff_seconds: int = Field(default=3600, ge=0, le=86400)
+    batch_jobs_retry_max_total_credits_per_root: int = Field(default=100000, gt=0)
+    batch_jobs_retry_spawn_interval_seconds: int = Field(default=30, gt=0)
+    batch_jobs_retry_spawn_batch_size: int = Field(default=50, ge=1, le=500)
+    batch_jobs_sweep_max_children: int = Field(default=20, ge=1, le=100)
 
     # Worker/executor liveness. A heartbeat older than the stale threshold is
     # only an observation; it never proves termination or authorizes takeover.
@@ -447,6 +500,25 @@ class Settings(BaseSettings):
         if value not in allowed:
             raise ValueError(f"DB_SCHEMA_GUARD must be one of {sorted(allowed)}, got {value!r}")
         return value
+
+    @field_validator("workload_secret_encryption_keys")
+    @classmethod
+    def _validate_workload_secret_keys(cls, value: str) -> str:
+        # Imported lazily: the crypto module reads settings, so a module-level
+        # import here would be circular. Empty means "not configured"; the
+        # secrets feature then reports unavailable instead of failing boot.
+        from app.core.workload_secret_encryption import parse_keyring
+
+        if not (value or "").strip():
+            return ""
+        try:
+            parse_keyring(value)
+        except ValueError:
+            raise ValueError(
+                "WORKLOAD_SECRET_ENCRYPTION_KEYS must contain comma-separated "
+                "key_id:base64 pairs with 32-byte keys"
+            ) from None
+        return value or ""
 
     @field_validator("batch_jobs_allowed_user_ids")
     @classmethod

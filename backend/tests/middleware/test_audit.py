@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
-from app.middleware.audit import AuditMiddleware
+from app.middleware.audit import AuditMiddleware, _is_explicitly_audited, _parse_target
 from app.models.activity_log import ActivityLog
 
 
@@ -263,3 +263,93 @@ class TestAuditMiddleware:
                 assert call_args.details["actor_username"] == test_user.username
                 assert call_args.details["actor_role"] == "admin"
                 assert call_args.details["actor_email"] == "admin@example.com"
+
+    @pytest.mark.asyncio
+    async def test_action_naming_patch(self, middleware, mock_request, mock_response):
+        """PATCH must use the real update action name, never bare 'patch'."""
+        mock_request.headers = {}
+        mock_request.url.path = "/api/users/123e4567-e89b-12d3-a456-426614174000"
+        mock_request.method = "PATCH"
+
+        with patch.object(middleware, "_get_user_from_token", return_value=None):
+            with patch("app.middleware.audit.AsyncSessionLocal") as mock_session:
+                mock_db = AsyncMock()
+                mock_session.return_value.__aenter__.return_value = mock_db
+                mock_db.add = Mock()
+                mock_db.commit = AsyncMock()
+
+                await middleware._log_activity(mock_request, mock_response, {})
+
+                call_args = mock_db.add.call_args[0][0]
+                assert call_args.action == "update_users"
+
+    @pytest.mark.asyncio
+    async def test_capture_before_state_for_patch(self, middleware):
+        """PATCH captures before state like PUT/DELETE."""
+        from unittest.mock import MagicMock
+
+        request = MagicMock()
+        request.url.path = "/api/users/123e4567-e89b-12d3-a456-426614174000"
+        request.method = "PATCH"
+
+        with patch.object(middleware, "_fetch_record", return_value={"username": "old_name"}):
+            state = await middleware._capture_before_state(request)
+            assert state == {"username": "old_name"}
+
+    def test_parse_target_last_uuid_for_nested_routes(self):
+        server_id = "123e4567-e89b-12d3-a456-426614174000"
+        target_type, target_id, action_segment = _parse_target(f"/api/servers/{server_id}/start")
+        assert target_type == "servers"
+        assert str(target_id) == server_id
+        assert action_segment == "start"
+
+    def test_parse_target_admin_paths(self):
+        job_id = "123e4567-e89b-12d3-a456-426614174000"
+        target_type, target_id, action_segment = _parse_target(f"/api/admin/jobs/{job_id}/cancel")
+        assert target_type == "jobs"
+        assert str(target_id) == job_id
+        assert action_segment == "cancel"
+
+    def test_parse_target_without_uuid(self):
+        target_type, target_id, action_segment = _parse_target("/api/users/bulk-action")
+        assert target_type == "users"
+        assert target_id is None
+        assert action_segment == "bulk-action"
+
+    def test_explicit_audit_registry(self):
+        plan_id = "123e4567-e89b-12d3-a456-426614174000"
+        user_id = "123e4567-e89b-12d3-a456-426614174001"
+        assert _is_explicitly_audited("POST", "/api/plans/")
+        assert _is_explicitly_audited("PUT", f"/api/plans/{plan_id}")
+        assert _is_explicitly_audited("DELETE", f"/api/plans/{plan_id}")
+        assert _is_explicitly_audited("DELETE", f"/api/plans/{plan_id}/permanent")
+        assert _is_explicitly_audited("POST", f"/api/plans/{plan_id}/activate")
+        assert _is_explicitly_audited("POST", f"/api/plans/{plan_id}/users/{user_id}")
+        assert _is_explicitly_audited("DELETE", f"/api/plans/{plan_id}/users/{user_id}")
+        assert _is_explicitly_audited("POST", "/api/users/")
+        assert _is_explicitly_audited("PUT", f"/api/users/{user_id}")
+        assert _is_explicitly_audited("DELETE", f"/api/users/{user_id}")
+        assert _is_explicitly_audited("POST", f"/api/users/{user_id}/disable")
+        assert _is_explicitly_audited("POST", f"/api/users/{user_id}/impersonate")
+        assert _is_explicitly_audited("POST", f"/api/admin/jobs/{plan_id}/cancel")
+        assert _is_explicitly_audited("POST", f"/api/admin/jobs/{plan_id}/reconcile")
+        assert _is_explicitly_audited("POST", f"/api/admin/operations/launch/{plan_id}/reconcile")
+        assert _is_explicitly_audited("POST", f"/api/environments/{plan_id}/verify-artifacts")
+        assert _is_explicitly_audited("POST", f"/api/admin/environment-revisions/{plan_id}/revoke")
+        # Generic routes stay middleware-audited.
+        assert not _is_explicitly_audited("POST", "/api/servers")
+        assert not _is_explicitly_audited("GET", "/api/plans/")
+        assert not _is_explicitly_audited("POST", f"/api/users/{user_id}/change-password")
+
+    @pytest.mark.asyncio
+    async def test_dispatch_skips_explicitly_audited_routes(self, middleware):
+        """Explicit pockets are not double-logged by the generic middleware."""
+        request = Mock()
+        request.method = "POST"
+        request.url.path = "/api/plans/"
+        call_next = AsyncMock(return_value=Mock(status_code=201))
+        with patch.object(middleware, "_log_activity", new_callable=AsyncMock) as log_activity:
+            response = await middleware.dispatch(request, call_next)
+        assert response.status_code == 201
+        call_next.assert_awaited_once()
+        log_activity.assert_not_awaited()

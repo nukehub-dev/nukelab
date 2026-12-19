@@ -235,6 +235,147 @@ def send_notification_channels(
 
 
 @celery_app.task(bind=True)
+def deliver_system_webhook(self, endpoint_id: str, event_type: str, payload: dict):
+    """Deliver one signed system webhook to one admin endpoint.
+
+    Runs in celery-worker (which receives the same JWT secret, so the
+    Fernet-encrypted per-endpoint secret decrypts here). The URL policy is
+    re-validated at send time, signing uses the endpoint's own secret, and
+    ``WebhookService.dispatch`` provides the 3-attempt exponential-backoff
+    retry pattern. The bounded outcome is recorded on the endpoint row;
+    failures are returned, never raised into the originating commit.
+    """
+
+    async def _deliver():
+        import uuid as _uuid
+
+        from app.services.system_webhook_service import (
+            EVENT_TEST,
+            SystemWebhookService,
+            decrypt_secret,
+        )
+        from app.services.webhook_service import (
+            WebhookService,
+            WebhookUrlError,
+            validate_webhook_url,
+        )
+
+        try:
+            endpoint_uuid = _uuid.UUID(str(endpoint_id))
+        except ValueError:
+            return "invalid endpoint id"
+        async with AsyncSessionLocal() as db:
+            service = SystemWebhookService(db)
+            endpoint = await service.get_endpoint(endpoint_uuid)
+            if endpoint is None:
+                return "endpoint not found"
+            if not endpoint.is_active:
+                return "endpoint inactive"
+            if event_type != EVENT_TEST and not endpoint.matches(event_type):
+                return "endpoint not subscribed"
+            try:
+                await validate_webhook_url(endpoint.url)
+            except WebhookUrlError as exc:
+                await service.record_delivery(endpoint_uuid, success=False, error=exc.code)
+                return f"blocked: {exc.code}"
+            secret = decrypt_secret(endpoint)
+            if not secret:
+                await service.record_delivery(
+                    endpoint_uuid, success=False, error="secret_unavailable"
+                )
+                return "failed: secret_unavailable"
+            result = await WebhookService().dispatch(
+                endpoint.url, event_type, payload or {}, secret=secret, allow_redirects=False
+            )
+            await service.record_delivery(
+                endpoint_uuid,
+                success=bool(result.get("success")),
+                error=None
+                if result.get("success")
+                else str(result.get("error") or "delivery_failed"),
+            )
+            return "delivered" if result.get("success") else f"failed: {result.get('error')}"
+
+    try:
+        return _run_async(_deliver())
+    except Exception as e:
+        logger.exception("Error delivering system webhook: %s", e)
+        return f"Error: {e}"
+
+
+@celery_app.task(bind=True)
+def send_account_email(self, to_email: str, kind: str, link: str):
+    """Send a password-reset or email-verification email from the worker.
+
+    Account tokens are committed by the API before this is enqueued, and the
+    celery-worker container receives the same SMTP settings as the API, so
+    delivery follows the existing worker-sent notification pattern. SMTP or
+    broker-visible failures are reported in the return value, never raised
+    into the originating request.
+    """
+    subjects = {
+        "password_reset": "[NukeLab] Reset your password",
+        "email_verification": "[NukeLab] Verify your email address",
+    }
+
+    async def _send():
+        from app.services.email_service import EmailService
+
+        service = EmailService()
+        if not service.enabled:
+            return "SMTP not configured"
+        html_body = service.render_template(kind, {"link": link})
+        result = await service.send_email(
+            to_email=to_email,
+            subject=subjects.get(kind, "[NukeLab] Account email"),
+            html_body=html_body,
+            text_body=f"Open this link: {link}",
+        )
+        return "sent" if result.get("success") else f"failed: {result.get('error')}"
+
+    try:
+        return _run_async(_send())
+    except Exception as e:
+        logger.exception("Error sending account email: %s", e)
+        return f"Error: {e}"
+
+
+@celery_app.task(bind=True)
+def send_welcome_email(self, to_email: str, username: str, credits: int):
+    """Send the welcome email for a newly provisioned account.
+
+    Enqueued best-effort after OAuth auto-provisioning or admin user
+    creation commits; failures are reported in the return value, never
+    raised into the originating request.
+    """
+
+    async def _send():
+        from app.services.email_service import EmailService
+
+        service = EmailService()
+        if not service.enabled:
+            return "SMTP not configured"
+        html_body = service.render_template("welcome", {"username": username, "credits": credits})
+        result = await service.send_email(
+            to_email=to_email,
+            subject="[NukeLab] Welcome to NukeLab",
+            html_body=html_body,
+            text_body=(
+                f"Hello {username},\n\nYour NukeLab account has been created successfully. "
+                f"You have {credits} NUKE credits to get started.\n"
+                "Get started by creating your first server!"
+            ),
+        )
+        return "sent" if result.get("success") else f"failed: {result.get('error')}"
+
+    try:
+        return _run_async(_send())
+    except Exception as e:
+        logger.exception("Error sending welcome email: %s", e)
+        return f"Error: {e}"
+
+
+@celery_app.task(bind=True)
 def evaluate_maintenance_windows(self):
     """Evaluate scheduled maintenance windows: send notifications, enable/disable maintenance mode."""
 
@@ -473,7 +614,13 @@ def evaluate_alert_rules(self):
 
 @celery_app.task(bind=True)
 def process_nuke_billing(self):
-    """Bill running servers; depletion stops use verified durable termination."""
+    """Bill running servers; depletion stops use verified durable termination.
+
+    Paused servers are deliberately excluded (both by this query and the
+    per-server status recheck below): pausing freezes hourly compute billing
+    while the server retains its resource reservations. Final stop
+    reconciliation subtracts the accumulated paused interval as well.
+    """
 
     async def bill():
         from sqlalchemy import select
@@ -724,6 +871,40 @@ def reconcile_batch_jobs(self):
 
 
 @celery_app.task(bind=True)
+def spawn_due_batch_job_retries(self):
+    """Re-drive stamped retry intents whose backoff instant has arrived.
+
+    The finalizer spawns immediately after its terminal commit when the
+    backoff is already due; this scan is the crash recovery for intents
+    stamped by rows committed before a worker died (or whose spawn failed).
+    Child creation is idempotent by server-derived key, so re-driving an
+    already-spawned intent clears it against the existing child.
+    """
+
+    async def spawn():
+        from app.services.batch_job_retry_service import BatchJobRetryService
+
+        async with operation_resources() as resources:
+            return await BatchJobRetryService(resources.db).spawn_due_retries(
+                limit=settings.batch_jobs_retry_spawn_batch_size
+            )
+
+    try:
+        report = run_operation(spawn, timeout_seconds=120.0)
+    except Exception as exc:
+        logger.warning(
+            "Batch job retry spawn scan deferred",
+            extra={"error_class": type(exc).__name__},
+        )
+        return "Batch job retry spawn scan deferred"
+    return (
+        f"Scanned {report.scanned} retry intents: {report.spawned} spawned, "
+        f"{report.replayed} replayed, {report.exhausted} exhausted, "
+        f"{report.deferred} deferred, {report.errors} errors"
+    )
+
+
+@celery_app.task(bind=True)
 def purge_batch_job_logs(self):
     """Physically delete one bounded batch of expired log payloads."""
 
@@ -763,12 +944,14 @@ def evaluate_schedules(self):
             service = ScheduleService(resources.db)
             schedules = await service.get_due_schedules()
             candidates = [(inspect(schedule).identity[0], schedule) for schedule in schedules]
-            executed = failed = 0
+            executed = failed = skipped = 0
             for schedule_id, schedule in candidates:
                 try:
                     result = await service.execute_schedule(schedule)
                     if result.get("success"):
                         executed += 1
+                    elif result.get("skipped"):
+                        skipped += 1
                     else:
                         failed += 1
                         logger.error("Schedule %s failed: %s", schedule_id, result.get("error"))
@@ -776,7 +959,51 @@ def evaluate_schedules(self):
                     await resources.db.rollback()
                     failed += 1
                     logger.exception("Error executing schedule %s", schedule_id)
-            return f"Executed {executed} schedules, {failed} failed"
+
+            # Recurring job schedules fire through the same beat tick. Their
+            # evaluation is isolated: a failure here never masks the server
+            # schedule results above.
+            job_fired = job_failed = job_skipped = 0
+            try:
+                from app.services.job_schedule_service import JobScheduleService
+
+                job_service = JobScheduleService(resources.db)
+                due_jobs = await job_service.get_due_schedules()
+                job_candidates = [
+                    (inspect(schedule).identity[0], schedule) for schedule in due_jobs
+                ]
+                for job_schedule_id, job_schedule in job_candidates:
+                    try:
+                        result = await job_service.execute_schedule(job_schedule)
+                        if result.get("success"):
+                            job_fired += 1
+                        elif result.get("skipped"):
+                            job_skipped += 1
+                        else:
+                            job_failed += 1
+                            logger.error(
+                                "Job schedule %s failed: %s",
+                                job_schedule_id,
+                                result.get("error"),
+                            )
+                    except Exception:
+                        await resources.db.rollback()
+                        job_failed += 1
+                        logger.exception("Error executing job schedule %s", job_schedule_id)
+            except Exception:
+                # The operation-owned session is discarded when this tick
+                # ends; per-schedule failures above already rolled back.
+                logger.warning("Job schedule evaluation deferred", exc_info=True)
+
+            summary = f"Executed {executed} schedules, {failed} failed"
+            if skipped:
+                summary += f", {skipped} skipped"
+            if job_fired or job_failed or job_skipped:
+                summary += (
+                    f"; job schedules: {job_fired} fired, {job_failed} failed, "
+                    f"{job_skipped} skipped"
+                )
+            return summary
 
     try:
         return run_operation(evaluate, timeout_seconds=settings.server_launch_timeout_seconds)
@@ -1302,7 +1529,15 @@ def update_prometheus_business_metrics(self):
         set_nuke_balance_total(int(nuke_total))
 
         # Reset all known status gauges, then set current values
-        known_statuses = {"pending", "starting", "running", "stopping", "stopped", "error"}
+        known_statuses = {
+            "pending",
+            "starting",
+            "running",
+            "stopping",
+            "stopped",
+            "paused",
+            "error",
+        }
         for status in known_statuses:
             set_servers_total(status, server_counts.get(status, 0))
 
@@ -1516,6 +1751,25 @@ def process_volume_recovery(self, kind: str, operation_id: str):
             if operation is None:
                 raise ValueError("Invalid recovery operation")
             result = await operation(identifier)
+            if kind == "backup" and result.status in (
+                "completed",
+                "failed",
+                "recovery_required",
+            ):
+                # Composed server snapshots waiting on this backup advance
+                # from their backups' terminal states (best-effort; reads
+                # also refresh, so a missed hook never strands a snapshot).
+                try:
+                    from app.services.server_snapshot_service import (
+                        finalize_snapshots_for_backup,
+                    )
+
+                    await finalize_snapshots_for_backup(
+                        resources.db, identifier, backup_service=service
+                    )
+                except Exception:
+                    await resources.db.rollback()
+                    logger.exception("Snapshot finalization deferred for backup %s", identifier)
             if (
                 result.status in ("completed", "failed", "recovery_required")
                 and result.status != before_status

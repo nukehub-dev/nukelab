@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2023-2026 NukeHub Developers
 // SPDX-License-Identifier: BSD-2-Clause
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { createFileRoute } from '@tanstack/react-router'
-import { AlertTriangle, Info, Plus, RefreshCw, Terminal } from 'lucide-react'
+import { AlertTriangle, Ban, Info, Plus, RefreshCw, Terminal } from 'lucide-react'
 import { ResourcePageLayout } from '../components/layout/resource-page-layout'
 import { Button } from '../components/ui/button'
 import {
@@ -17,12 +17,33 @@ import {
   JobsTable,
 } from '../components/jobs/job-list'
 import { NewJobDialog } from '../components/jobs/new-job-dialog'
-import { parseJobListSearch, jobErrorMessage, JOB_LIST_FILTERS } from '../lib/batch-job'
-import { useJobCapabilities, useJobs } from '../hooks/use-jobs'
+import { JobGroupsPanel } from '../components/jobs/job-groups-panel'
+import { JobTemplatesPanel } from '../components/jobs/job-templates-panel'
+import { JobSchedulesPanel } from '../components/jobs/job-schedules-panel'
+import { WorkloadSecretsPanel } from '../components/jobs/workload-secrets-panel'
+import {
+  canCloneJob,
+  jobCloneBlockReason,
+  jobInitialValuesFromDetail,
+  jobInitialValuesFromTemplate,
+  parseJobListSearch,
+  jobErrorMessage,
+  JOB_LIST_FILTERS,
+} from '../lib/batch-job'
+import { api } from '../lib/api'
+import { useBulkCancelJobs, useJobCapabilities, useJobs } from '../hooks/use-jobs'
 import { PERMISSIONS, useAuthStore } from '../stores/auth-store'
 import { usePageGuard } from '../hooks/use-page-guard'
+import { useConfirmDialog } from '../components/ui/confirm-dialog'
+import { useToastStore } from '../stores/toast-store'
 import { cn } from '../lib/utils'
-import type { JobListFilter } from '../types/batch-job'
+import type {
+  CreateJobRequest,
+  JobDetail,
+  JobListFilter,
+  JobSummary,
+  JobTemplate,
+} from '../types/batch-job'
 
 export const Route = createFileRoute('/jobs/')({
   component: JobsPage,
@@ -42,11 +63,105 @@ function JobsPage() {
   const filter = search.state ?? 'all'
   const [newJobOpen, setNewJobOpen] = useState(false)
   const [newJobSession, setNewJobSession] = useState(0)
+  const [cloneInitialValues, setCloneInitialValues] = useState<CreateJobRequest | null>(null)
+  const [dialogSource, setDialogSource] = useState<'job' | 'template'>('job')
+  const [selectedJobIds, setSelectedJobIds] = useState<string[]>([])
+  const bulkCancel = useBulkCancelJobs()
+  const { confirm, dialog } = useConfirmDialog()
   const ownerId = useAuthStore((state) => state.user?.id)
   const previousOwner = useRef(ownerId)
   const openNewJob = () => {
+    setCloneInitialValues(null)
+    setDialogSource('job')
     setNewJobSession((session) => session + 1)
     setNewJobOpen(true)
+  }
+
+  const openTemplate = (template: JobTemplate) => {
+    setCloneInitialValues(jobInitialValuesFromTemplate(template))
+    setDialogSource('template')
+    setNewJobSession((session) => session + 1)
+    setNewJobOpen(true)
+  }
+
+  const openClone = async (item: JobSummary) => {
+    const blockReason = jobCloneBlockReason(item)
+    if (!canCloneJob(item) || blockReason) {
+      useToastStore.getState().addToast({
+        type: 'warning',
+        title: 'Submit again is blocked',
+        message: blockReason ?? 'This job cannot be submitted again.',
+      })
+      return
+    }
+    try {
+      const detail = await api.get<JobDetail>(`/jobs/${item.id}`)
+      if (useAuthStore.getState().user?.id !== ownerId) return
+      setCloneInitialValues(jobInitialValuesFromDetail(detail))
+      setDialogSource('job')
+      setNewJobSession((session) => session + 1)
+      setNewJobOpen(true)
+    } catch {
+      if (useAuthStore.getState().user?.id !== ownerId) return
+      useToastStore.getState().addToast({
+        type: 'error',
+        title: 'Could not load job',
+        message: 'The job details could not be loaded for resubmission.',
+      })
+    }
+  }
+
+  const toggleSelection = (item: JobSummary, selected: boolean) => {
+    if (!item.can_cancel) return
+    setSelectedJobIds((current) => {
+      const next = new Set(current)
+      if (selected) next.add(item.id)
+      else next.delete(item.id)
+      return [...next]
+    })
+  }
+
+  const requestBulkCancel = async () => {
+    const cancellable = selectedJobIds.filter((id) =>
+      items.find((item) => item.id === id && item.can_cancel)
+    )
+    if (cancellable.length === 0 || bulkCancel.isPending) return
+    const confirmed = await confirm({
+      title: `Cancel ${cancellable.length} job${cancellable.length === 1 ? '' : 's'}?`,
+      description:
+        'Queued jobs are cancelled immediately. Starting or running jobs record a stop request and keep resources until termination is verified.',
+      confirmLabel: 'Cancel jobs',
+      cancelLabel: 'Keep jobs',
+      variant: 'warning',
+    })
+    if (!confirmed) return
+    if (useAuthStore.getState().user?.id !== ownerId) return
+    bulkCancel.mutate(cancellable, {
+      onSuccess: (result) => {
+        if (useAuthStore.getState().user?.id !== ownerId) return
+        setSelectedJobIds([])
+        useToastStore.getState().addToast({
+          type: result.failure_count > 0 ? 'warning' : 'success',
+          title:
+            result.failure_count > 0
+              ? `${result.success_count} cancelled, ${result.failure_count} failed`
+              : `${result.success_count} job${result.success_count === 1 ? '' : 's'} cancelled`,
+          message:
+            result.failed
+              .map((f) => f.error)
+              .filter(Boolean)
+              .join('; ') || 'Selected jobs were updated.',
+        })
+      },
+      onError: () => {
+        if (useAuthStore.getState().user?.id !== ownerId) return
+        useToastStore.getState().addToast({
+          type: 'error',
+          title: 'Bulk cancel failed',
+          message: 'No selection was changed. Refresh and try again.',
+        })
+      },
+    })
   }
 
   useEffect(() => {
@@ -54,6 +169,9 @@ function JobsPage() {
     previousOwner.current = ownerId
     // Close and discard a draft when the authorized account changes.
     setNewJobOpen(false)
+    setCloneInitialValues(null)
+    setDialogSource('job')
+    setSelectedJobIds([])
     setNewJobSession((session) => session + 1)
   }, [ownerId])
 
@@ -63,7 +181,7 @@ function JobsPage() {
   const canSubmit = jobsEnabled && capabilities.data?.can_submit === true && canWrite
   const jobs = useJobs(filter, jobsEnabled)
 
-  const items = useMemo(() => {
+  const items = (() => {
     const seen = new Set<string>()
     const result = []
     for (const page of jobs.data?.pages ?? []) {
@@ -74,7 +192,7 @@ function JobsPage() {
       }
     }
     return result
-  }, [jobs.data])
+  })()
 
   if (!allowed) return null
 
@@ -186,10 +304,61 @@ function JobsPage() {
             />
           )}
 
+          {selectedJobIds.filter((id) => items.find((i) => i.id === id && i.can_cancel)).length >
+            0 && (
+            <div
+              role="status"
+              data-testid="jobs-bulk-cancel-bar"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/5 p-3"
+            >
+              <span className="text-sm font-medium">
+                {
+                  selectedJobIds.filter((id) => items.find((i) => i.id === id && i.can_cancel))
+                    .length
+                }{' '}
+                cancellable job(s) selected
+              </span>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  data-testid="jobs-bulk-cancel"
+                  loading={bulkCancel.isPending}
+                  disabled={!canWrite || bulkCancel.isPending}
+                  onClick={() => void requestBulkCancel()}
+                >
+                  <Ban className="h-3.5 w-3.5" aria-hidden="true" />
+                  Cancel selected
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setSelectedJobIds([])}
+                >
+                  Clear
+                </Button>
+              </div>
+            </div>
+          )}
+
           {items.length > 0 && (
             <>
-              <JobsTable items={items} />
-              <JobsCards items={items} />
+              <JobsTable
+                items={items}
+                selectedIds={selectedJobIds}
+                onToggleSelection={canWrite ? toggleSelection : undefined}
+                onClone={canSubmit ? openClone : undefined}
+                canClone={canSubmit}
+              />
+              <JobsCards
+                items={items}
+                selectedIds={selectedJobIds}
+                onToggleSelection={canWrite ? toggleSelection : undefined}
+                onClone={canSubmit ? openClone : undefined}
+                canClone={canSubmit}
+              />
               <JobsLoadMore
                 hasNextPage={jobs.hasNextPage}
                 loading={jobs.isFetchingNextPage}
@@ -198,12 +367,27 @@ function JobsPage() {
             </>
           )}
 
+          <WorkloadSecretsPanel capabilities={capabilities.data} canWrite={canWrite} />
+          <JobGroupsPanel enabled={jobsEnabled} canWrite={canWrite} />
+
+          <JobTemplatesPanel
+            enabled={jobsEnabled}
+            canSubmit={canSubmit}
+            canWrite={canWrite}
+            onUse={openTemplate}
+          />
+
+          <JobSchedulesPanel capabilities={capabilities.data} canSubmit={canSubmit} />
+
           <NewJobDialog
             key={`${ownerId ?? 'signed-out'}:${newJobSession}`}
             open={newJobOpen}
             onOpenChange={setNewJobOpen}
             capabilities={capabilities.data}
+            initialValues={cloneInitialValues}
+            submissionSource={dialogSource}
           />
+          {dialog}
         </div>
       )}
     </ResourcePageLayout>

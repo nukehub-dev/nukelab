@@ -30,7 +30,7 @@ All files under `scripts/`, plus the top-level `nukelabctl` dispatcher.
 - `check-env` and `sync-env` compare local env files against `.env.example`.
   `check-env` is read-only; `sync-env` appends missing keys without overwriting
   existing values and never removes stale keys without operator consent.
-- Security scanning helpers live in `scripts/security/`; container image scans and SBOMs include the volume helper when it is built locally. `generate-release-sbom.sh` is the release path: it scans only a digest-qualified published image with a pinned Syft image, normalizes CycloneDX deterministically, and fails on empty/invalid/oversized output. `check-signed-commits.sh` supports `--strict` alone (branch history) or `--strict --range <base>..<head>` (exact bounded range; empty ranges pass). `nukelabctl security --signed-commits-range=<base>..<head>` supplies the range; CI computes it per event and keeps the check advisory until signing is enforced.
+- Security scanning helpers live in `scripts/security/`; container image scans and SBOMs include the volume helper when it is built locally. `generate-release-sbom.sh` is the release path: it scans only a digest-qualified published image with a pinned Syft image, normalizes CycloneDX deterministically, and fails on empty/invalid/oversized output. `check-signed-commits.sh` supports `--strict` alone (branch history) or `--strict --range <base>..<head>` (exact bounded range; empty ranges pass). `nukelabctl security --signed-commits-range=<base>..<head>` supplies the range; CI computes it per event (PR base..head, push before..after, skipping gracefully on an empty/all-zero before SHA) and keeps the check advisory (`continue-on-error`) until PENT-NKL-007 signing adoption and GitHub branch protection are in place, so legacy unsigned history stays excluded by ranging.
 - `scripts/security/check-base-image-drift.sh` is the scheduled base-image review helper. It parses the same tracked Dockerfiles and skip conventions as `check-base-image-pinning.sh`, resolves each `image:tag` with `docker buildx imagetools inspect --raw` (manifest only, no layers), deduplicates repeated tags, and compares the pinned digest against both the tag's index digest and the selected platform manifest digest. It writes deterministic `file:line image pinned current` rows and exits 0 (no drift), 1 (drift), or 2 (resolution/configuration failure). It never echoes registry stderr or credentials. The scheduled `Base Image Digest Review` workflow opens or updates one stable-title issue on drift, closes that issue when the same review is clean, and is not a pull-request gate.
 - Doctor recovery/registry preflight helpers live in `scripts/doctor/preflight.sh` and are sourced by `scripts/manage.d/doctor.sh`. They are read-only: SELECT-only `psql` queries, local image inspection, and container path checks; they never pull images, start/stop containers, migrate, print executor IDs, or print credential contents. A stopped or unreachable database is reported as unavailable (a warning at most), not as a doctor failure.
 - `doctor --post-upgrade` is the read-only deployment verifier implemented in `scripts/doctor/post_upgrade.sh`. It never writes, migrates, restarts, pulls, or prints credentials, payloads, mounts, owner identifiers, or raw errors. Required checks are bounded by `DOCTOR_POST_UPGRADE_TIMEOUT_SECONDS` and cover required service containers, API health and release version, running service image identity (including digest-pinned references), Alembic head compatibility, Celery worker heartbeat and Beat presence, unresolved recovery rows, and optional batch-job tables. Worker readiness requires a fresh running single-process heartbeat whose `container_id` and exact `container_started_at` match the current `${prefix}-celery-worker`; the identity is re-inspected after the query, and historical rows never satisfy readiness. `DOCTOR_API_PROBE=local` verifies only the data/app services (postgres, redis, backend, Celery worker/Beat, PgBouncer when enabled) and skips Traefik, the frontend container and frontend image identity; it reads the release version from the running backend process because maintenance blocks the public status route. `--allow-maintenance` accepts the expected 503 maintenance state only for the local probe; public verification always requires a healthy 200 through ingress. `DOCTOR_API_BASE_URL` and `DOCTOR_CONTAINER_PREFIX` select an isolated stack. Initial ingress connection failures are retried with `DOCTOR_INGRESS_RETRIES` / `DOCTOR_INGRESS_RETRY_DELAY_SECONDS`. Missing optional batch tables are reported as not installed, not failure. Exit `0` means all required checks pass; `1` means one failed; warnings do not fail. Default `doctor` stays a stopped-stack-tolerant host preflight.
@@ -47,7 +47,7 @@ All files under `scripts/`, plus the top-level `nukelabctl` dispatcher.
 - `set -E` ERR trap is active; append `|| true` when invoking tools that legitimately return non-zero (e.g., `shfmt -l`, `git describe`).
 - `_acquire_lock` uses `flock` on a persistent fd (noclobber pidfile fallback); modules must not replace the dispatcher's EXIT/INT/TERM traps — lock cleanup chains through `_release_lock` from the existing traps.
 - Do not hardcode the version string or names of named volumes/services; use `_nukelab_version` and `_backend_services`. Discover compose-managed volumes via the `com.docker.compose.project` label rather than hardcoded name prefixes.
-- Git tags (`vX.Y.Z`) are the release source of truth. `scripts/bump-version.sh X.Y.Z` syncs `VERSION`, the frontend package and lockfile, and `CHANGELOG.md`. The backend version comes from the CI `APP_VERSION` build arg and falls back to `0.0.0-dev`. Keep the script's printed next steps aligned with the [root release instructions](../AGENTS.md#releases), including the roadmap closeout after tagged verification.
+- Git tags (`vX.Y.Z`) are the release source of truth. `scripts/bump-version.sh X.Y.Z` syncs `VERSION`, the frontend package and lockfile, and `CHANGELOG.md`. The backend version comes from the CI `APP_VERSION` build arg and falls back to `0.0.0-dev`. Keep the script's printed next steps aligned with the [root release instructions](../AGENTS.md#releases), including the roadmap closeout after tagged verification. Its printed tag command is signed (`git tag -s vX.Y.Z`; format comes from maintainer git config — the v2.4.x tags are SSH-signed).
 - `_backend_services` returns a space-separated string meant to word-split; do not quote it at the call site (`# shellcheck disable=SC2086`).
 - `is_backend_container_running` resolves the `backend` service through the active Compose project first, with an engine fallback on `${NUKELAB_CONTAINER_PREFIX:-nukelab}-backend`. Keep it project-aware so isolated stacks and custom container names work.
 - Environment build order matters: `manage.d/build.sh` builds `services/build-auth-sidecar.sh` before any `env base` build (base embeds the sidecar binary), then `conda-base`, then `workspace`/`dev`. `build-all.sh` mirrors that order. Keep the sidecar first when touching build orchestration.
@@ -59,8 +59,48 @@ All files under `scripts/`, plus the top-level `nukelabctl` dispatcher.
   backup fails, the migration aborts. If the migration then fails, the exact
   `./nukelabctl restore <file>` command is printed. Use `--no-backup` to skip
   the snapshot when you have already arranged your own protection. `restore`
-  stamps `head` by default; `--stamp <revision>` stamps the pre-migration
-  revision recorded in a rollback snapshot filename.
+  stamps `head` by default; `--stamp <revision>` (a dispatcher value option,
+  so the revision is never mistaken for the backup target) stamps the
+  pre-migration revision recorded in a rollback snapshot filename. It
+  resolves PostgreSQL through the active Compose project and stamps via a
+  one-off backend container when no backend is running.
+- `backup` (in `scripts/manage.d/backup.sh`) verifies the plain-SQL dump
+  (pg_dump header marker plus a `<dump>.sha256` sidecar that passes
+  `sha256sum -c`), records the success epoch in `backups/.last-backup-success`
+  and, when `NUKELAB_BACKUP_STATUS_DIR` is set, the Prometheus textfile gauge
+  `nukelab_backup_last_success` there. `--retention-days N` prunes routine and
+  pre-migration backups older than N days after a verified dump: the newest
+  backup is never deleted, in-retention pre-migration snapshots are kept,
+  sidecars are removed with their dump, and only file names are logged.
+  Scheduled backups are host units in `scripts/systemd/` (systemd
+  service/timer plus a cron.d variant, operator-installed); they are never
+  Celery tasks.
+- `upgrade` (in `scripts/manage.d/upgrade.sh`) is the shipped controller for
+  the pinned-upgrade runbook: phases preflight → stage → drain → barrier →
+  checkpoint → migrate → readiness → open, plus image-only `--rollback`, a
+  mutation-free `--dry-run`, `--status`, and agreement-checked `--resume`.
+  It runs detached (SSH-independent), holds a cross-phase flock, and keeps a
+  durable record (`state.env`, `job.log`, checkpoint + sha256; never secret
+  values) under `/var/backups/nukelab/upgrades/` by default
+  (`NUKELAB_UPGRADE_RECORD_DIR` overrides). Readiness (and image-only
+  rollback) waits a bounded interval (`NUKELAB_UPGRADE_WORKER_WAIT_SECONDS`,
+  default 120) for the just-started worker's first heartbeat for its exact
+  container incarnation before invoking the single-shot local doctor. It
+  composes the existing
+  primitives (`update`, both doctors, `db-migrate --no-backup`) and the
+  canonical maintenance helpers in `scripts/lib.sh`
+  (`_nukelab_maintenance_persist`/`_clear`: `SettingService.save_maintenance`
+  via the private backend path, DB-verified, bounded recreate on clear);
+  it must not fork doctor logic. Resume refuses on any disagreement in
+  revision, checkpoint hash, or data-container IDs.
+  `NUKELAB_UPGRADE_SKIP_STAGE_UPDATE=true` skips only the stage pull/build
+  (for disposable rehearsals that pre-stage pinned local images) while the
+  local candidate verification still runs; production upgrades leave it
+  unset. Detached launches pass that seam, `NUKELAB_UPGRADE_SKIP_ENV_EDIT`,
+  `NUKELAB_UPGRADE_RECORD_ROOT`, and `NUKELAB_CONTAINER_PREFIX` through the
+  sanitized environment. The manual runbook in
+  `docs/operations/PRODUCTION-DEPLOYMENT.md` remains the fallback/reference
+  procedure and the source of the stop conditions.
 
 ## Verification
 

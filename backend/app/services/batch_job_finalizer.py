@@ -35,6 +35,14 @@ from app.core.time_utils import utc_now
 from app.models.batch_job import ACTIVE_JOB_STATES, TERMINAL_JOB_STATES, BatchJob
 from app.models.volume import Volume
 from app.models.worker_heartbeat import WorkerHeartbeat
+from app.models.workload_secret import (
+    USE_AUTHORIZED,
+    USE_CLEANED,
+    USE_DELIVERED,
+    USE_FAILED,
+    USE_STAGED,
+    BatchJobSecretUse,
+)
 from app.services.admission_service import acquire_admission_lock
 from app.services.batch_job_admission_service import (
     BatchJobAdmissionService,
@@ -42,6 +50,7 @@ from app.services.batch_job_admission_service import (
 )
 from app.services.batch_job_evidence import ExecutionDisposition, JobExecutionEvidence
 from app.services.batch_job_notifications import BatchJobNotifier
+from app.services.batch_job_retry_service import maybe_stamp_retry_intent
 from app.services.credit_hold_service import CreditHoldError
 from app.services.worker_heartbeat import current_executor_id
 
@@ -299,6 +308,8 @@ class BatchJobFinalizer:
                 observed_runtime_identity=observed_runtime_identity,
             )
         if outcome.error is not None:
+            if outcome.error == "settlement_evidence_untrusted":
+                await self._notify_recovery_required(job_id)
             return outcome
 
         job = outcome.job
@@ -312,7 +323,32 @@ class BatchJobFinalizer:
                 owner_id=job.user_id,
                 job_name=job.name,
                 state=job_state,
+                outcome_code=job.outcome_code,
             )
+        if (
+            job_state in _TERMINAL_STATES
+            and not already_terminal
+            and getattr(job, "retry_spawn_pending", False)
+        ):
+            # Post-commit spawn is best-effort: the spawned child commits in
+            # its own submission transaction, and any failure here leaves the
+            # stamped intent for the periodic scan to re-drive idempotently.
+            try:
+                from app.services.batch_job_retry_service import BatchJobRetryService
+
+                await BatchJobRetryService(self.db).spawn_retry(job.id)
+            except Exception as exc:
+                try:
+                    await self.db.rollback()
+                except Exception:
+                    pass
+                logger.warning(
+                    "Batch job retry spawn deferred to scan",
+                    extra={
+                        "job_id": str(job_id),
+                        "error_class": type(exc).__name__,
+                    },
+                )
         cleanup = None
         if job_state in _TERMINAL_STATES:
             try:
@@ -448,10 +484,15 @@ class BatchJobFinalizer:
                 return _ReleaseOutcome(error=exc.code)
             if job.state in _TERMINAL_STATES:
                 job.updated_at = now
+                await self.admission._record_output_evidence(job)
                 await self.admission._release_volume_guard(
                     job, succeeded=job.outcome_code == "succeeded"
                 )
+                # Proof matched above; devices release with the guard here,
+                # never on the settlement-untrusted/recovery path.
+                await self.admission._release_gpu(job)
                 job.reservation_active = False
+                maybe_stamp_retry_intent(job, now)
                 return _ReleaseOutcome(job=job, already_terminal=True)
 
             job.state = state
@@ -468,7 +509,9 @@ class BatchJobFinalizer:
             job.state_changed_at = now
             job.reservation_active = False
             job.updated_at = now
+            await self.admission._record_output_evidence(job)
             await self.admission._release_volume_guard(job, succeeded=state == "succeeded")
+            await self.admission._release_gpu(job)
             await self.admission._write_terminal_log(
                 job,
                 log_state=log_state,
@@ -478,6 +521,9 @@ class BatchJobFinalizer:
                 log_expires_at=log_expires_at,
                 now=now,
             )
+            # Stamp the respawn intent inside this same transaction: a crash
+            # after commit but before spawning is recovered by the scan.
+            maybe_stamp_retry_intent(job, now)
             return _ReleaseOutcome(job=job, applied=True)
 
     async def _proof_matches(self, job: BatchJob, proof: JobReleaseProof, *, now: datetime) -> bool:
@@ -552,6 +598,7 @@ class BatchJobFinalizer:
         owner_id: uuid.UUID,
         job_name: str | None,
         state: str,
+        outcome_code: str | None = None,
     ) -> None:
         try:
             await self.notifier.notify_terminal(
@@ -569,6 +616,70 @@ class BatchJobFinalizer:
                     "error_class": type(exc).__name__,
                 },
             )
+        # Post-commit system webhook: independent of owner preferences and
+        # best-effort, so it runs even when the owner notification was
+        # suppressed, and never alters the committed terminal result.
+        try:
+            from app.services.system_webhook_service import (
+                EVENT_JOB_CANCELLED,
+                EVENT_JOB_COMPLETED,
+                emit_system_webhook,
+            )
+
+            await emit_system_webhook(
+                self.db,
+                EVENT_JOB_CANCELLED if state == "cancelled" else EVENT_JOB_COMPLETED,
+                {
+                    "job_id": str(job_id),
+                    "state": state,
+                    "outcome_code": outcome_code or state,
+                },
+            )
+        except Exception as exc:
+            logger.warning(
+                "Batch job system webhook deferred",
+                extra={"job_id": str(job_id), "error_class": type(exc).__name__},
+            )
+
+    async def _notify_recovery_required(self, job_id: uuid.UUID) -> None:
+        """Emit job.recovery_required after a settlement-evidence handoff.
+
+        The verified release committed ``recovery_required`` (retaining the
+        hold/guard/reservation) before returning the bounded error; re-read
+        the row and emit only when it really is in that state. Best-effort:
+        a failure never changes the retained protections.
+        """
+        try:
+            job = await self.db.scalar(
+                select(BatchJob)
+                .where(BatchJob.id == job_id)
+                .execution_options(populate_existing=True)
+            )
+            if job is None or job.state != "recovery_required":
+                return
+            from app.services.system_webhook_service import (
+                EVENT_JOB_RECOVERY_REQUIRED,
+                emit_system_webhook,
+            )
+
+            await emit_system_webhook(
+                self.db,
+                EVENT_JOB_RECOVERY_REQUIRED,
+                {
+                    "job_id": str(job_id),
+                    "state": "recovery_required",
+                    "outcome_code": job.reason_code or "recovery_required",
+                },
+            )
+        except Exception as exc:
+            logger.warning(
+                "Batch job recovery webhook deferred",
+                extra={"job_id": str(job_id), "error_class": type(exc).__name__},
+            )
+            try:
+                await self.db.rollback()
+            except Exception:
+                pass
 
     async def _is_terminal(self, job_id: uuid.UUID) -> bool:
         await self._clean_session()
@@ -657,6 +768,23 @@ class BatchJobFinalizer:
             job.last_cleanup_at = now
             if outcome.complete:
                 job.cleanup_state = CLEANUP_COMPLETE
+                # The secret lived only inside the removed container, so a
+                # complete cleanup is the proof it is gone. Never-staged pins
+                # end failed (nothing was delivered); staged/delivered pins
+                # end cleaned. Cleanup failure leaves the row untouched.
+                secret_use = await self.db.scalar(
+                    select(BatchJobSecretUse)
+                    .where(BatchJobSecretUse.job_id == job_id)
+                    .execution_options(populate_existing=True)
+                )
+                if secret_use is not None:
+                    if secret_use.state in (USE_STAGED, USE_DELIVERED):
+                        secret_use.state = USE_CLEANED
+                    elif secret_use.state == USE_AUTHORIZED:
+                        secret_use.state = USE_FAILED
+                    if secret_use.state in (USE_CLEANED, USE_FAILED):
+                        secret_use.cleaned_at = now
+                        secret_use.updated_at = now
             job.updated_at = now
             if not outcome.complete:
                 logger.warning(

@@ -237,7 +237,7 @@ function EnvironmentStep({ index, environments }: { index: number; environments:
       id="setup-environment"
       index={index}
       title="Public environment"
-      description="Users need at least one environment that is active and public."
+      description="Users need at least one environment that is active and public. Environments are created by an administrator here — no images are seeded — and marking one as the starter environment preselects it for new users."
       icon={Boxes}
       complete={ready}
       action={
@@ -335,7 +335,7 @@ function PlansStep({
       id="setup-plans"
       index={index}
       title="Plan available to users"
-      description="Users need at least one active plan that is public or shared with the user role."
+      description="Users need at least one active plan that is public or shared with the user role. Marking one plan as the starter preselects it for new users."
       icon={CreditCard}
       complete={ready}
       action={

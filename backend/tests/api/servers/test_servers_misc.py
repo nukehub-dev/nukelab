@@ -3,7 +3,6 @@
 
 """Tests for miscellaneous server API endpoints."""
 
-import uuid as uuid_mod
 from datetime import UTC, datetime, timedelta
 from unittest import mock
 
@@ -11,18 +10,14 @@ import pytest
 
 from app.api.servers import spawner
 from app.container.driver import ContainerDriverError
-from app.models.environment_template import EnvironmentTemplate
 from app.models.server import Server
-from app.models.server_plan import ServerPlan
-from app.models.server_queue import ServerQueue
 
 
-class TestServerQueueStatus:
-    """Tests for GET /api/servers/{id}/queue-status."""
+class TestServerQueueStatusRemoved:
+    """GET /api/servers/{id}/queue-status was removed in favour of /server-queue."""
 
     @pytest.mark.asyncio
-    async def test_queue_status_empty(self, client, user_token, test_user, db_session):
-        """Should return not queued when no entries."""
+    async def test_queue_status_endpoint_removed(self, client, user_token, test_user, db_session):
         server = Server(name="q-srv", user_id=test_user.id, status="running")
         db_session.add(server)
         await db_session.commit()
@@ -31,59 +26,7 @@ class TestServerQueueStatus:
             f"/api/servers/{server.id}/queue-status",
             headers={"Authorization": f"Bearer {user_token}"},
         )
-        assert response.status_code == 200
-        data = response.json()
-        assert data["queued"] is False
-        assert data["entries"] == []
-
-    @pytest.mark.asyncio
-    async def test_queue_status_with_entries(self, client, user_token, test_user, db_session):
-        """Should return queue entries with positions."""
-        server = Server(name="q-srv", user_id=test_user.id, status="running")
-        db_session.add(server)
-
-        env = EnvironmentTemplate(
-            id=uuid_mod.uuid4(),
-            name=f"env-{uuid_mod.uuid4().hex[:8]}",
-            slug=f"env-{uuid_mod.uuid4().hex[:8]}",
-            image="img",
-        )
-        plan = ServerPlan(
-            id=uuid_mod.uuid4(),
-            name=f"plan-{uuid_mod.uuid4().hex[:8]}",
-            slug=f"plan-{uuid_mod.uuid4().hex[:8]}",
-            cpu_limit=1.0,
-            memory_limit="1g",
-            disk_limit="10g",
-            is_active=True,
-        )
-        db_session.add_all([env, plan])
-        await db_session.commit()
-
-        entry = ServerQueue(
-            user_id=test_user.id,
-            environment_id=env.id,
-            plan_id=plan.id,
-            server_name="queued-srv",
-            status="pending",
-            priority=1,
-        )
-        db_session.add(entry)
-        await db_session.commit()
-
-        with mock.patch("app.services.resource_pool_service.ResourcePoolService") as mock_pool_cls:
-            mock_pool = mock_pool_cls.return_value
-            mock_pool.get_queue_position = mock.AsyncMock(return_value=1)
-            response = await client.get(
-                f"/api/servers/{server.id}/queue-status",
-                headers={"Authorization": f"Bearer {user_token}"},
-            )
-
-        assert response.status_code == 200
-        data = response.json()
-        assert data["queued"] is True
-        assert len(data["entries"]) == 1
-        assert data["entries"][0]["server_name"] == "queued-srv"
+        assert response.status_code == 404
 
 
 class TestServerLogs:

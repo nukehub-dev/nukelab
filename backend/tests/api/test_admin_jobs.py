@@ -470,6 +470,10 @@ async def test_admin_jobs_sanitizes_labels_reasons_and_display_names(
         "cleanup_attempts",
         "can_reconcile",
         "can_cancel",
+        "attempt_number",
+        "parent_id",
+        "root_id",
+        "group_id",
     }
     assert item["owner_username"] == owner.username.replace(" ", "").replace("\x01", "").replace(
         "\t", ""
@@ -960,6 +964,7 @@ async def test_admin_jobs_exposes_only_proof_backed_mutations(client, admin_toke
         "/admin/jobs/{job_id}",
         "/admin/jobs/{job_id}/cancel",
         "/admin/jobs/{job_id}/reconcile",
+        "/admin/jobs/bulk-cancel",
     }
     assert job_routes["/admin/jobs/{job_id}/reconcile"].methods == {"POST"}
     assert job_routes["/admin/jobs/{job_id}/cancel"].methods == {"POST"}

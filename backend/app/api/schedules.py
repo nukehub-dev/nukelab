@@ -59,6 +59,26 @@ async def list_schedules(
     return {"schedules": schedules}
 
 
+@router.get("/servers/{server_id}/schedules/{schedule_id}/runs")
+async def list_schedule_runs(
+    server_id: str,
+    schedule_id: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    _=Depends(require_permissions(Permission.SERVERS_READ_OWN)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Bounded run history (fired/skipped/failed) for one server schedule."""
+    await get_server_with_permission_check(server_id, current_user, db, request)
+
+    service = ScheduleService(db)
+    try:
+        runs = await service.list_run_history(schedule_id=schedule_id, user_id=str(current_user.id))
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Schedule not found") from None
+    return {"runs": runs}
+
+
 @router.post("/servers/{server_id}/schedules")
 async def create_schedule(
     server_id: str,

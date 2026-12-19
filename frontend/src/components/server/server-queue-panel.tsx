@@ -34,7 +34,13 @@ import {
   useServerQueueEntry,
 } from '../../hooks/use-server-queue'
 import { ApiError } from '../../lib/api'
-import { canCancelQueuedRequest, isQueueActive } from '../../lib/server-queue'
+import {
+  canCancelQueuedRequest,
+  isQueueActive,
+  queueAheadLabel,
+  queueBlockingLabel,
+  queueEtaLabel,
+} from '../../lib/server-queue'
 import { cn, formatBytes, formatDate } from '../../lib/utils'
 import { springs } from '../../lib/animations'
 import { PERMISSIONS, useAuthStore } from '../../stores/auth-store'
@@ -369,6 +375,29 @@ export function QueueRequestCard({
                 Priority position {entry.position}
               </span>
             )}
+            {entry.status === 'pending' && (
+              <span
+                data-testid={`queue-eta-${entry.id}`}
+                className="inline-flex items-center gap-1 font-medium text-foreground"
+              >
+                <Timer className="h-3 w-3" />
+                {queueEtaLabel(entry)}
+              </span>
+            )}
+            {entry.status === 'pending' && (
+              <span className="inline-flex items-center gap-1">
+                <ListOrdered className="h-3 w-3" />
+                {queueAheadLabel(entry.ahead_count)}
+              </span>
+            )}
+            {entry.status === 'pending' && entry.blocking_reason !== 'none' && (
+              <span
+                data-testid={`queue-blocking-${entry.id}`}
+                className="inline-flex items-center gap-1 rounded-full border border-amber-500/20 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-400"
+              >
+                Blocked: {queueBlockingLabel(entry.blocking_reason)}
+              </span>
+            )}
             {entry.status === 'started' && entry.started_at && (
               <span className="inline-flex items-center gap-1">
                 <Play className="h-3 w-3" />
@@ -599,6 +628,19 @@ export function QueueRequestDetail({
           label="Priority"
           value={showPriority ? `Priority position ${entry.position}` : 'Not currently queued'}
         />
+        <DetailField icon={Timer} label="Start estimate" value={queueEtaLabel(entry)} />
+        <DetailField
+          icon={ListOrdered}
+          label="Requests ahead"
+          value={entry.status === 'pending' ? queueAheadLabel(entry.ahead_count) : 'Not queued'}
+        />
+        {entry.status === 'pending' && entry.blocking_reason !== 'none' && (
+          <DetailField
+            icon={AlertTriangle}
+            label="Blocking reason"
+            value={queueBlockingLabel(entry.blocking_reason)}
+          />
+        )}
         <DetailField
           icon={Play}
           label="Launch time"
@@ -917,7 +959,8 @@ export function ServerQueuePanel({ requestId, plans, environments, onSelect }: Q
             </span>
             <p className="inline-flex items-start gap-1.5 text-muted-foreground">
               <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              Waiting is not billed. Priority position does not guarantee a start time.
+              Waiting is not billed. Estimates come from current capacity and queue order, so they
+              are not a guarantee of a start time.
             </p>
           </div>
         )}

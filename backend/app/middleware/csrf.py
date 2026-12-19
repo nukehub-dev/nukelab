@@ -23,6 +23,14 @@ _EXEMPT_PATHS = {
     "/api/health",
     "/api/docs",
     "/api/openapi.json",
+    # Pending-token 2FA calls carry their credential in the body and often
+    # run pre-session (or beside a stale session cookie). Non-pending calls
+    # to enroll/confirm still require a Bearer header — the resolver never
+    # accepts the session cookie alone — so exemption cannot turn the
+    # session cookie into a CSRF vector.
+    "/api/auth/2fa/enroll",
+    "/api/auth/2fa/confirm",
+    "/api/auth/2fa/verify",
 }
 
 _EXEMPT_PREFIXES = {

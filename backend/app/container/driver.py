@@ -178,6 +178,9 @@ class ContainerDriver(ABC):
         env: dict[str, str],
         workdir: str = "/work",
         timeout_seconds: int | None = None,
+        gpu_limit: int = 0,
+        gpu_devices: list[str] | None = None,
+        input_mounts: list[dict] | None = None,
     ) -> str:
         """Create an unstarted hardened headless job container and return its id.
 
@@ -185,7 +188,15 @@ class ContainerDriver(ABC):
         it runs a literal argument vector with no network, ports, health probe
         or restart policy, and it requires a read-only rootfs with mandatory
         resource bounds. Drivers that cannot provide every control must fail
-        closed instead of degrading the profile.
+        closed instead of degrading the profile. ``gpu_limit``/``gpu_devices``
+        mirror the interactive exclusive-pool contract (CDI names on Podman,
+        plain indices/UUIDs or a count on Docker); the ``limits`` mapping may
+        carry the same ``gpu_limit``/``gpu_devices`` keys, and conflicting
+        values fail closed.
+        closed instead of degrading the profile. ``mounts`` carries the one
+        read/write ``/work`` volume plus any toolchain mount;
+        ``input_mounts`` carries the read-only ``/inputs/<slug>`` volumes and
+        is validated with the same fail-closed mount rules.
         """
         raise ContainerDriverError("Batch job containers are unsupported")
 
@@ -208,6 +219,19 @@ class ContainerDriver(ABC):
     @abstractmethod
     async def stop_container(self, container_id: str, timeout: int = 30):
         """Stop a container. Raises ContainerDriverError on runtime failure."""
+
+    @abstractmethod
+    async def pause_container(self, container_id: str):
+        """Freeze a running container's processes in place (cgroup freezer).
+
+        The container keeps its identity, mounts and resource reservations;
+        a paused container reports Running=True with Paused=True. Raises
+        ContainerDriverError on failure.
+        """
+
+    @abstractmethod
+    async def unpause_container(self, container_id: str):
+        """Resume a paused container's frozen processes. Raises ContainerDriverError."""
 
     @abstractmethod
     async def delete_container(self, container_id: str, force: bool = True):
@@ -312,6 +336,17 @@ class ContainerDriver(ABC):
     @abstractmethod
     async def put_archive(self, container_id: str, path: str, data: bytes):
         """Write a tar archive of files into a container at path."""
+
+    async def put_batch_secret(self, container_id: str, data: bytes) -> None:
+        """Deliver one workload secret tar into a created batch container.
+
+        The default delegates to ``put_archive`` at the fixed pilot location
+        (``/tmp/.nukelab-secret``); drivers that cannot write into a
+        created-but-unstarted container must fail closed. ``data`` is an
+        opaque tar archive built by the caller; plaintext never travels via
+        argv, env or labels.
+        """
+        await self.put_archive(container_id, "/tmp/.nukelab-secret", data)
 
     @abstractmethod
     async def ensure_volume(self, name: str, labels: dict | None = None):

@@ -153,14 +153,16 @@ Notes:
   and require local readiness before opening ingress.
 - Before tagging, run the opt-in `Upgrade Rehearsal` workflow (or
   `scripts/ci/upgrade-rehearsal.sh all` on an isolated host) against the
-  previous release and the candidate images. It exercises the shipped
-  forward/fallback path with the production Compose CLI version and uploads
-  evidence; a required failure blocks the release.
+  previous release and the candidate images. In strict mode its forward
+  phase drives the shipped `./nukelabctl upgrade` controller, and fallback
+  is image-only only when the Alembic heads match (otherwise it restores the
+  controller checkpoint), with the production Compose CLI version; it
+  uploads evidence and a required failure blocks the release.
 - Cut a release with `scripts/bump-version.sh X.Y.Z` — it syncs `VERSION`,
   `frontend/package.json`, `frontend/package-lock.json`, and `CHANGELOG.md`
   (the backend version is dynamic via `APP_VERSION`;
-  `backend/app/version.py` stays `0.0.0-dev`), then prints the commit/tag/push
-  commands (it never runs them).
+  `backend/app/version.py` stays `0.0.0-dev`), then prints the commit/signed-tag/push
+  commands (`git tag -s ...`, matching the SSH-signed v2.4.x tags; it never runs them).
 - Pushing a `v*.*.*` tag triggers two workflows: `CI/CD` builds and pushes the
   release images (backend, frontend, auth-sidecar, volume-helper, base,
   conda-base, workspace, dev), and `Release` creates a **draft** GitHub Release. The release body is
@@ -207,28 +209,58 @@ High-level layout; see the Child NAD Index below for domain-specific details.
 - **Queue, schedule and health tasks also spawn servers from `celery-worker`.**
   Pass runtime/security settings there too, not just to `backend`:
   `CONTAINER_HARDENING_ENABLED`, `CONTAINER_RUNTIME`, `SERVER_AUTH_*`,
-  `APP_URL`/`PUBLIC_URL`, `DEV_MODE`/`APP_ENV`, GPU and resource-pool settings.
+  `APP_URL`/`PUBLIC_URL`, `DEV_MODE`/`APP_ENV`, GPU, resource-pool and
+  `QUEUE_AGING_*` settings.
   A missing value changes behavior only on background-admitted launches.
 - **Batch jobs execute from `celery-worker`, with `celery-beat` scheduling
   dispatch, monitoring and recovery.** Keep the `BATCH_JOBS_*` runtime, limit,
   interval and cohort values consistent across `backend`, `celery-worker` and
   `celery-beat`; a missing worker or Beat value changes admission, scheduling,
   or leaves jobs uninspected.
+- **`evaluate_schedules` also fires recurring job schedules.** The beat task
+  submits frozen job payloads from `celery-worker` and records each
+  fired/skipped/failed outcome in `schedule_run_history`; keep the
+  `BATCH_JOBS_*` worker/Beat values consistent (below) so recurring firings
+  admit, bill, and cap exactly like interactive submissions.
 - **`BATCH_JOBS_SUBMISSION_ENABLED=false` blocks new submissions only.**
   Existing queued and admitted jobs continue dispatch, monitoring, cleanup and
   cancellation, and owner/admin history stays readable. Drain a pilot by
   disabling submission and letting active rows finish.
+- **Workload secrets pilot is flag+key gated.** `BATCH_JOBS_SECRETS_ENABLED`
+  and `WORKLOAD_SECRET_ENCRYPTION_KEYS` must reach both `backend` (capabilities,
+  submit pinning, secrets API) and `celery-worker` (delivery/decryption);
+  configured on only one side, secrets report unavailable or jobs fail
+  `secret_unavailable` before start. Keys are dedicated AES keys, never
+  derived from `JWT_SECRET`.
 - **Batch jobs support zero-cost and gated paid plans.** Zero-cost plans always
   work. A nonzero plan requires `BATCH_JOBS_ALLOW_PAID_PLANS=true` and
   `CREDITS_ENABLED=true`; submission holds `ceil(rate × max_runtime / 3600)`
   credits (minimum 1), terminal proof settles actual runtime, and the unused
-  authorization is refunded. `recovery_required` retains the hold until
+  authorization is refunded. For future-scheduled jobs, submission freezes the
+  amount with `billing_state=none`; the hold is created at activation under the
+  same lock order, and cancelling a dormant paid job releases nothing.
+  `recovery_required` retains the hold until
   proof-backed reconciliation. Plans must also be marked `allow_batch_jobs`;
   job-only plans stay out of server deployment.
-- **A batch reservation holds the exclusive `job_writer` volume guard.**
-  File deletion, metadata/sharing changes, backup/restore, server mount intent
-  and volume deletion must respect it; release only after terminal runtime
-  termination is proved. Recovery and cleanup never release on a timer.
+- **Batch retries are separate child jobs spawned from `celery-worker`.** A
+  retryable terminal result stamps a spawn intent in the finalization
+  transaction; the worker (post-commit hook plus the
+  `spawn_due_batch_job_retries` beat, every
+  `BATCH_JOBS_RETRY_SPAWN_INTERVAL_SECONDS`) creates the next attempt through
+  the normal submit path with a server-derived idempotency key and its own
+  credit hold. Keep the `BATCH_JOBS_RETRY_*` and `BATCH_JOBS_SWEEP_*` values
+  consistent across `backend`, `celery-worker` and `celery-beat` (the spawn
+  interval must also reach Beat); a missing worker value silently changes
+  caps/backoff or leaves due retries unspawned until the scan with the right
+  config runs. Cancelled, expired, `recovery_required` and policy failures
+  never respawn.
+- **A batch reservation holds exclusive `job_writer` volume guards on every
+  mounted volume** (the read/write `/work` output plus each read-only
+  `/inputs/<name>` input). File deletion, uploads, folder-download snapshots,
+  metadata/sharing changes, backup/restore, server mount intent and volume
+  deletion must respect them; release only after terminal runtime termination
+  is proved, and release all of them together. Recovery and cleanup never
+  release on a timer.
 - **`/work` ownership prep must run before the non-root job.** The bounded root
   helper fixes the single job volume; bypassing it leaves the fixed UID 65532
   job unable to write its working directory.
@@ -302,8 +334,11 @@ fixtures.
 
 ### CI/CD supply-chain checks
 
-The two entries in `.gitleaksignore` identify synthetic JWT fixtures in the
-isolated upgrade rehearsal's history. The scan still applies to other findings.
+The entries in `.gitleaksignore` identify synthetic JWT fixtures in the
+isolated upgrade rehearsal's history and one historic example access token
+in the deleted `docs/phase1-completion.md` (expired dev token; its
+fingerprint otherwise fails every full-history Secret Scan). The scan still
+applies to other findings.
 
 The security command supports optional supply-chain checks:
 
@@ -313,12 +348,19 @@ The security command supports optional supply-chain checks:
   `Security Gate`; branch protection must require `Security Gate` for merge
   blocking.
 - `./nukelabctl security --signed-commits` — fail if the current branch contains
-  unsigned commits. CI uses a range-scoped check and keeps it advisory until
-  maintainers can sign.
+  unsigned commits. CI uses a range-scoped check (PR base..head, push
+  before..after) and keeps it advisory until maintainers can sign, so legacy
+  unsigned history is excluded by ranging.
 - `./nukelabctl security --sbom` — generate ad-hoc CycloneDX SBOMs under
   `backend/reports/security/sbom/`. Tagged release CI uses the deterministic
   `scripts/security/generate-release-sbom.sh`, then publishes and verifies
-  build-provenance and SBOM attestations for every release image.
+  build-provenance and SBOM attestations for every release image. Tagged
+  release CI also keyless-signs every image by digest with Cosign
+  (SHA-pinned `sigstore/cosign-installer`, GitHub OIDC, no secrets) in
+  `ci.yml` / the build-environment composite action, and the release
+  verification job fail-closed verifies those signatures
+  (`--certificate-identity-regexp` bound to `ci.yml` plus the GitHub
+  Actions issuer) alongside the `gh` attestations.
 
 The local command keeps these checks off by default because they require
 process or registry changes.

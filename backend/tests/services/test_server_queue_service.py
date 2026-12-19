@@ -559,6 +559,240 @@ async def test_positions_priority_timestamp_uuid_and_terminal(db_session, queue_
     assert await pool.get_queue_position(str(uuid.uuid4())) is None
 
 
+async def pending_entry(db, rows, name, **overrides):
+    """A pending row with fully specified requested resources for ETA simulation."""
+    owner, plan, environment = rows
+    values = {
+        "user_id": owner.id,
+        "environment_id": environment.id,
+        "plan_id": plan.id,
+        "status": "pending",
+        "server_name": name,
+        "requested_cpu": 1.0,
+        "requested_memory": "1g",
+        "requested_disk": "2g",
+        "requested_gpu": 0,
+        "request_payload": {"volume_mounts": []},
+        "plan_snapshot": {"cpu": 1.0, "memory": "1g", "disk": "2g", "gpu_count": 0},
+        "priority": 0,
+        "requested_at": utc_now(),
+        "reason_code": "capacity_wait",
+    }
+    values.update(overrides)
+    entry = ServerQueue(**values)
+    db.add(entry)
+    await db.flush()
+    return entry
+
+
+@pytest.mark.asyncio
+async def test_eta_fits_now(db_session, queue_rows):
+    entry = await pending_entry(db_session, queue_rows, "fits-now")
+    await db_session.commit()
+    dto = await ServerQueueService(db_session).describe(entry)
+    assert dto.eta_seconds == 0
+    assert dto.blocking_reason == "none"
+    assert dto.ahead_count == 0
+    assert dto.position == 1
+
+
+@pytest.mark.asyncio
+async def test_eta_blocked_by_capacity_ahead(db_session, queue_rows, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "resource_pool_cpu", 3.0)
+    ahead = await pending_entry(
+        db_session, queue_rows, "capacity-ahead", requested_cpu=2.0, priority=10
+    )
+    target = await pending_entry(
+        db_session, queue_rows, "capacity-target", requested_cpu=2.0, priority=0
+    )
+    await db_session.commit()
+    service = ServerQueueService(db_session)
+    ahead_dto = await service.describe(ahead)
+    assert (ahead_dto.eta_seconds, ahead_dto.blocking_reason, ahead_dto.ahead_count) == (
+        0,
+        "none",
+        0,
+    )
+    dto = await service.describe(target)
+    assert dto.eta_seconds is None
+    assert dto.blocking_reason == "capacity"
+    assert dto.ahead_count == 1
+
+
+@pytest.mark.asyncio
+async def test_eta_blocked_by_gpu_ahead(db_session, queue_rows, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "gpu_enabled", True)
+    monkeypatch.setattr(settings, "gpu_devices", "nvidia.com/gpu=queue-eta-device")
+    ahead = await pending_entry(db_session, queue_rows, "gpu-ahead", requested_gpu=1, priority=10)
+    target = await pending_entry(db_session, queue_rows, "gpu-target", requested_gpu=1)
+    await db_session.commit()
+    service = ServerQueueService(db_session)
+    ahead_dto = await service.describe(ahead)
+    assert (ahead_dto.eta_seconds, ahead_dto.blocking_reason, ahead_dto.ahead_count) == (
+        0,
+        "none",
+        0,
+    )
+    dto = await service.describe(target)
+    assert dto.eta_seconds is None
+    assert dto.blocking_reason == "gpu"
+    assert dto.ahead_count == 1
+
+
+@pytest.mark.asyncio
+async def test_eta_volume_busy_ahead_is_skipped_and_busy_target_blocked(db_session, queue_rows):
+    ahead = await pending_entry(
+        db_session,
+        queue_rows,
+        "volume-busy-ahead",
+        priority=10,
+        reason_code="volume_busy",
+    )
+    target = await pending_entry(db_session, queue_rows, "volume-free-target")
+    await db_session.commit()
+    service = ServerQueueService(db_session)
+    ahead_dto = await service.describe(ahead)
+    assert ahead_dto.eta_seconds is None
+    assert ahead_dto.blocking_reason == "volume_busy"
+    assert ahead_dto.ahead_count == 0
+    # First-fit skips the busy entry: the target still fits in this wave.
+    dto = await service.describe(target)
+    assert (dto.eta_seconds, dto.blocking_reason, dto.ahead_count) == (0, "none", 0)
+
+    busy_target = await pending_entry(
+        db_session, queue_rows, "volume-busy-target", reason_code="volume_busy", priority=20
+    )
+    await db_session.commit()
+    dto = await service.describe(busy_target)
+    assert dto.eta_seconds is None
+    assert dto.blocking_reason == "volume_busy"
+
+
+@pytest.mark.asyncio
+async def test_eta_volume_busy_from_active_volume_guard(db_session, queue_rows):
+    from app.models.volume import Volume
+    from app.models.volume_operation import VolumeOperation
+
+    owner, _, _ = queue_rows
+    volume = Volume(
+        name=f"eta-volume-{uuid.uuid4().hex[:8]}",
+        display_name="ETA volume",
+        owner_id=owner.id,
+        status="active",
+    )
+    db_session.add(volume)
+    await db_session.flush()
+    db_session.add(
+        VolumeOperation(
+            operation_id=uuid.uuid4(),
+            volume_id=volume.id,
+            owner_id=owner.id,
+            kind="writer",
+            state="running",
+            fencing_token=uuid.uuid4(),
+        )
+    )
+    entry = await pending_entry(
+        db_session,
+        queue_rows,
+        "guard-busy-target",
+        request_payload={
+            "volume_mounts": [
+                {
+                    "volume_id": str(volume.id),
+                    "mount_path": "/home/user/data",
+                    "mode": "read_write",
+                    "max_size_bytes": 1024,
+                    "is_primary": True,
+                }
+            ]
+        },
+    )
+    await db_session.commit()
+    dto = await ServerQueueService(db_session).describe(entry)
+    assert dto.eta_seconds is None
+    assert dto.blocking_reason == "volume_busy"
+    assert dto.ahead_count == 0
+
+
+@pytest.mark.asyncio
+async def test_eta_unknown_when_inputs_unavailable(db_session, queue_rows):
+    entry = await pending_entry(
+        db_session,
+        queue_rows,
+        "eta-unknown",
+        requested_cpu=None,
+        requested_memory=None,
+        requested_disk=None,
+        plan_snapshot=None,
+    )
+    await db_session.commit()
+    dto = await ServerQueueService(db_session).describe(entry)
+    assert dto.eta_seconds is None
+    assert dto.blocking_reason == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_eta_terminal_entries_have_no_estimate(db_session, queue_rows):
+    entry = await pending_entry(db_session, queue_rows, "eta-terminal")
+    entry.status = "started"
+    await db_session.commit()
+    dto = await ServerQueueService(db_session).describe(entry)
+    assert dto.eta_seconds is None
+    assert dto.blocking_reason == "none"
+    assert dto.ahead_count is None
+    assert dto.position is None
+
+
+@pytest.mark.asyncio
+async def test_list_owned_shares_one_simulation(db_session, queue_rows, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "resource_pool_cpu", 3.0)
+    await pending_entry(db_session, queue_rows, "list-ahead", requested_cpu=2.0, priority=10)
+    target = await pending_entry(
+        db_session, queue_rows, "list-target", requested_cpu=2.0, priority=0
+    )
+    await db_session.commit()
+    page = await ServerQueueService(db_session).list_owned(target.user_id)
+    by_id = {item.id: item for item in page.items}
+    assert by_id[target.id].eta_seconds is None
+    assert by_id[target.id].blocking_reason == "capacity"
+    assert by_id[target.id].ahead_count == 1
+
+
+@pytest.mark.asyncio
+async def test_queue_position_aging_disabled_then_enabled(db_session, queue_rows, monkeypatch):
+    from app.config import settings
+
+    now = utc_now()
+    fresh = await pending_entry(db_session, queue_rows, "aging-fresh", priority=1, requested_at=now)
+    old = await pending_entry(
+        db_session,
+        queue_rows,
+        "aging-old",
+        priority=0,
+        requested_at=now - timedelta(hours=3),
+    )
+    await db_session.commit()
+    pool = ResourcePoolService(db_session)
+    monkeypatch.setattr(settings, "queue_aging_enabled", False)
+    assert await pool.get_queue_position(str(fresh.id)) == 1
+    assert await pool.get_queue_position(str(old.id)) == 2
+
+    monkeypatch.setattr(settings, "queue_aging_enabled", True)
+    monkeypatch.setattr(settings, "queue_aging_interval_minutes", 60)
+    monkeypatch.setattr(settings, "queue_aging_bonus_per_interval", 1)
+    monkeypatch.setattr(settings, "queue_aging_max_bonus", 5)
+    # Three hours waited: +3 lifts the old entry above the fresh priority-1 one.
+    assert await pool.get_queue_position(str(old.id)) == 1
+    assert await pool.get_queue_position(str(fresh.id)) == 2
+
+
 @pytest.mark.asyncio
 async def test_expiry_never_cancels_starting(db_session, queue_rows):
     pending = await enqueue(db_session, queue_rows)
@@ -571,6 +805,38 @@ async def test_expiry_never_cancels_starting(db_session, queue_rows):
     await db_session.refresh(starting)
     assert pending.reason_code == "queue_expired"
     assert starting.status == "starting"
+
+
+@pytest.mark.asyncio
+async def test_expiry_emits_queue_expired_notification(db_session, queue_rows):
+    from app.models.notification import Notification
+
+    pending = await enqueue(db_session, queue_rows, name="will-expire")
+    owner_id = pending.user_id
+    pending.expires_at = utc_now() - timedelta(seconds=1)
+    await db_session.flush()
+    assert await ServerQueueService(db_session).expire_pending() == 1
+
+    notifications = (
+        await db_session.scalars(select(Notification).where(Notification.user_id == owner_id))
+    ).all()
+    assert len(notifications) == 1
+    notification = notifications[0]
+    assert notification.extra_data["event_key"] == "queue_expired"
+    assert "will-expire" in notification.message
+    assert notification.severity == "warning"
+    # A second pass finds nothing new to expire or notify.
+    assert await ServerQueueService(db_session).expire_pending() == 0
+    assert (
+        len(
+            (
+                await db_session.scalars(
+                    select(Notification).where(Notification.user_id == owner_id)
+                )
+            ).all()
+        )
+        == 1
+    )
 
 
 @pytest.mark.asyncio

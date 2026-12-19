@@ -339,6 +339,19 @@ function UsersPage() {
       },
     },
     {
+      accessorKey: 'totp_enabled',
+      header: '2FA',
+      cell: ({ row }) =>
+        row.original.totp_enabled ? (
+          <span className="inline-flex items-center gap-1 text-xs text-emerald-600 dark:text-emerald-400">
+            <Shield className="w-3.5 h-3.5" />
+            On
+          </span>
+        ) : (
+          <span className="text-xs text-muted-foreground">Off</span>
+        ),
+    },
+    {
       accessorKey: 'nuke_balance',
       header: 'Credits',
       cell: ({ row }) => {
@@ -550,6 +563,10 @@ function UsersPage() {
         </span>
         <div className="flex items-center gap-3">
           {user.is_verified && <BadgeCheck className="w-4 h-4 text-emerald-500" />}
+          <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+            <Shield className="w-3.5 h-3.5" />
+            2FA {user.totp_enabled ? 'On' : 'Off'}
+          </span>
           <span
             className={cn('text-muted-foreground', user.nuke_balance <= 100 && 'text-amber-400')}
           >

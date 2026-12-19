@@ -29,6 +29,7 @@ from app.models.notification import Notification
 logger = get_logger(__name__)
 
 EVENT_KEY = "batch_job_completed"
+CANCELLED_EVENT_KEY = "batch_job_cancelled"
 TERMINAL_EVENT = "completed"
 DEDUPE_NAMESPACE = "nukelab:batch-job-notification"
 NOTIFICATION_TYPE = "job"
@@ -79,6 +80,10 @@ def _title(state: str) -> str:
     }.get(state, "Batch job finished")
 
 
+def _event_key(state: str) -> str:
+    return CANCELLED_EVENT_KEY if state == "cancelled" else EVENT_KEY
+
+
 def _message(job_id: uuid.UUID, name: str | None, state: str) -> str:
     if name:
         subject = f"Your batch job '{name}' ({job_id})"
@@ -101,7 +106,14 @@ class BatchJobNotifier:
         job_name: object = None,
         state: str,
     ) -> bool:
-        """Create at most one in-app notification for this terminal event.
+        """Create at most one notification for this terminal event.
+
+        Delivery goes through ``NotificationService.create`` with the real
+        event key (``batch_job_completed``, or ``batch_job_cancelled`` for a
+        cancelled job) so the owner's channel preferences are honoured. A
+        preference that disables in-app therefore suppresses the row instead
+        of falling back to an unconditional in-app notification; enabled
+        email/webhook/push channels are still enqueued by ``create``.
 
         Returns ``True`` only when a notification row was written. Every
         failure is swallowed and logged without exception content.
@@ -138,20 +150,8 @@ class BatchJobNotifier:
                 name=name,
                 state=state,
                 dedupe_key=dedupe_key,
-                event_key=EVENT_KEY,
+                event_key=_event_key(state),
             )
-            if notification is None:
-                # A preference entry for this new event key could suppress
-                # in-app delivery. Fall back to the default in-app-only channel
-                # (event_key=None) without forcing email, webhook, or push.
-                notification = await self._create(
-                    owner_id=owner_id,
-                    job_id=job_id,
-                    name=name,
-                    state=state,
-                    dedupe_key=dedupe_key,
-                    event_key=None,
-                )
             if notification is None:
                 await self._safe_rollback()
                 return False
@@ -183,7 +183,7 @@ class BatchJobNotifier:
         name: str | None,
         state: str,
         dedupe_key: str,
-        event_key: str | None,
+        event_key: str,
     ) -> Notification | None:
         # Imported lazily because notification_service imports Celery tasks.
         from app.services.notification_service import NotificationService
@@ -193,10 +193,6 @@ class BatchJobNotifier:
             "job_id": str(job_id),
             "terminal_state": state,
         }
-        if event_key is None:
-            # Keep the stored audit key meaningful while the preference lookup
-            # uses the default in-app-only event.
-            extra_data["event_key"] = EVENT_KEY
         return await NotificationService(self.db).create(
             user_id=owner_id,
             title=_title(state),
@@ -217,6 +213,7 @@ class BatchJobNotifier:
 
 __all__ = [
     "BatchJobNotifier",
+    "CANCELLED_EVENT_KEY",
     "EVENT_KEY",
     "TERMINAL_EVENT",
     "notification_dedupe_key",

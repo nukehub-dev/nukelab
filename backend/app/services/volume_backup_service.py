@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2023-2026 NukeHub Developers
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Durable owner-private recovery with proof-gated exclusion and storage accounting."""
+"""Durable offline volume recovery with proof-gated exclusion and storage accounting."""
 
 import logging
 import re
@@ -18,6 +18,7 @@ from app.core.security import has_permission
 from app.core.time_utils import utc_now
 from app.models.server import Server
 from app.models.server_volume import ServerVolume
+from app.models.shared_workspace import SharedWorkspace, WorkspaceMember
 from app.models.user import User
 from app.models.volume import Volume
 from app.models.volume_backup import VolumeBackup
@@ -61,7 +62,9 @@ MESSAGES = {
     "storage_unavailable": "Backup storage is not configured or available.",
     "helper_unavailable": "The recovery helper is unavailable.",
     "permission_revoked": "Volume write permission is required.",
-    "private_volume_required": "Backups support private volumes outside workspaces only.",
+    "private_volume_required": (
+        "Only private volumes, or workspace-shared volumes you can write to, can be backed up."
+    ),
     "volume_busy": "This volume is attached or has an active operation.",
     "quota_exceeded": "The recovery request exceeds available quota or reserved storage.",
     "quota_enforcement_failed": "The restored volume size limit could not be enforced.",
@@ -70,7 +73,7 @@ MESSAGES = {
     "unsupported_backup": "This backup has no supported, verified recovery artifact.",
     "backup_expired": "This backup has expired.",
     "backup_in_progress": "This backup has active recovery work.",
-    "volume_not_found": "The private volume is unavailable.",
+    "volume_not_found": "The volume is unavailable for backup.",
     "operation_conflict": "The recovery request conflicts with an existing request.",
     "archive_timeout": "Recovery exceeded its execution limit.",
     "archive_size_limit": "The archive exceeds its size limit.",
@@ -111,6 +114,15 @@ class RecoveryPolicy:
         return 3 * (logical_bound + self.max_members * 4096 + 8 * 1024**2)
 
 
+@dataclass(frozen=True)
+class BackupSourceContext:
+    """Source visibility/workspace at capture time, recorded for audit."""
+
+    source_visibility: str | None
+    source_workspace_id: uuid.UUID | None
+    shared: bool
+
+
 class VolumeBackupService:
     def __init__(
         self,
@@ -147,20 +159,16 @@ class VolumeBackupService:
             if code not in ("storage_unavailable", "helper_unavailable"):
                 code = "storage_unavailable"
             return RecoveryCapability(enabled=False, reason_code=code, message=MESSAGES[code])
-        return RecoveryCapability(
-            enabled=True, message="Private offline volume recovery is available."
-        )
+        return RecoveryCapability(enabled=True, message="Offline volume recovery is available.")
 
     async def _enabled(self):
         capability = await self.capability()
         if not capability.enabled:
             raise BackupError(capability.reason_code, 503)
 
-    async def _owned_volume(self, owner_id, volume_id, *, lock=False):
+    async def _volume_for_backup(self, volume_id, *, lock=False):
         statement = (
-            select(Volume)
-            .where(Volume.id == volume_id, Volume.owner_id == owner_id)
-            .execution_options(populate_existing=True)
+            select(Volume).where(Volume.id == volume_id).execution_options(populate_existing=True)
         )
         if lock:
             statement = statement.with_for_update()
@@ -169,29 +177,72 @@ class VolumeBackupService:
             raise BackupError("volume_not_found", 404)
         return volume
 
-    async def _private_offline(self, owner_id, volume):
-        if (
-            volume.visibility != "private"
-            or await self.db.scalar(
-                select(WorkspaceVolume.volume_id)
-                .where(WorkspaceVolume.volume_id == volume.id)
-                .limit(1)
+    async def _workspace_rows(self, volume_id):
+        return list(
+            await self.db.scalars(
+                select(WorkspaceVolume)
+                .where(WorkspaceVolume.volume_id == volume_id)
+                .order_by(WorkspaceVolume.workspace_id)
             )
-            is not None
-        ):
+        )
+
+    async def _context_workspace_id(self, requester_id, rows):
+        # Audit context only (authorization is the policy check below): the
+        # first workspace, in sorted order, that involves the requester as
+        # its owner or a member; otherwise the first sharing workspace.
+        for row in rows:
+            workspace_owner = await self.db.scalar(
+                select(SharedWorkspace.owner_id).where(SharedWorkspace.id == row.workspace_id)
+            )
+            if workspace_owner is not None and str(workspace_owner) == str(requester_id):
+                return row.workspace_id
+            member = await self.db.scalar(
+                select(WorkspaceMember.user_id).where(
+                    WorkspaceMember.workspace_id == row.workspace_id,
+                    WorkspaceMember.user_id == requester_id,
+                )
+            )
+            if member is not None:
+                return row.workspace_id
+        return rows[0].workspace_id if rows else None
+
+    async def _backup_policy(self, requester_id, volume) -> BackupSourceContext:
+        """Authorize an offline capture and describe its source context.
+
+        Eligible sources are (a) a private volume with no workspace rows
+        owned by the requester, or (b) a workspace-shared volume the
+        requester can effectively write under the Model-A ceiling. Both
+        paths require effective read-write access: a read-only member (or
+        an owner capped read-only by a workspace role) must never mint a
+        private copy through backup + restore. Public volumes are never
+        eligible, and a caller with no access at all gets the same
+        ``volume_not_found`` as a missing volume. The volume must be
+        active and detached from running servers; exclusive volume guards
+        (for example a batch ``job_writer``) are enforced by the caller.
+        """
+        access = VolumeAccessService(self.db)
+        volume_id, actor = str(volume.id), str(requester_id)
+        if not await access.can_access_volume(volume_id, actor, "read_write"):
+            if str(volume.owner_id) == actor or await access.can_access_volume(
+                volume_id, actor, "read_only"
+            ):
+                raise BackupError("permission_revoked", 403)
+            raise BackupError("volume_not_found", 404)
+        rows = await self._workspace_rows(volume.id)
+        if volume.visibility == "public" or (not rows and volume.visibility != "private"):
             raise BackupError("private_volume_required", 409)
         if volume.status != "active":
             raise BackupError("volume_busy", 409)
-        if not await VolumeAccessService(self.db).can_access_volume(
-            str(volume.id), str(owner_id), "read_write"
-        ):
-            raise BackupError("permission_revoked", 403)
         mounted = select(ServerVolume.server_id).where(ServerVolume.volume_id == volume.id)
         if (
             await self.db.scalar(
                 select(Server.id)
                 .where(
                     or_(Server.volume_id == volume.id, Server.id.in_(mounted)),
+                    # "paused" is intentionally absent: a paused server's
+                    # processes are frozen, so an offline capture is safe
+                    # (the recovery runtime also skips paused containers,
+                    # and resume is refused while a backup guard is active).
                     Server.status.in_(["running", "healthy", "starting", "stopping"]),
                 )
                 .limit(1)
@@ -199,12 +250,19 @@ class VolumeBackupService:
             is not None
         ):
             raise BackupError("volume_busy", 409)
+        return BackupSourceContext(
+            source_visibility=volume.visibility,
+            source_workspace_id=(
+                await self._context_workspace_id(requester_id, rows) if rows else None
+            ),
+            shared=bool(rows),
+        )
 
     async def eligibility(self, owner_id, volume_id):
-        volume = await self._owned_volume(owner_id, volume_id)
+        volume = await self._volume_for_backup(volume_id)
         try:
             await self._actor(owner_id)
-            await self._private_offline(owner_id, volume)
+            context = await self._backup_policy(owner_id, volume)
             if (
                 await self.db.scalar(
                     select(VolumeOperation.operation_id)
@@ -222,15 +280,24 @@ class VolumeBackupService:
                 raise BackupError(capability.reason_code, 503)
             await self.runtime.assert_detached(volume.name)
         except Exception as error:
+            # A caller with no access sees the same 404 as a missing volume,
+            # never an eligibility verdict about someone else's volume.
+            if getattr(error, "code", None) == "volume_not_found":
+                raise
             code = self._error_code(error)
             return BackupEligibility(
                 eligible=False,
                 reason_code=code,
                 message=MESSAGES.get(code, "The volume is not currently eligible for backup."),
             )
-        return BackupEligibility(
-            eligible=True, message="This private volume is offline and eligible for backup."
-        )
+        if context.shared:
+            message = (
+                "This shared volume is offline and eligible for backup. "
+                "Restores create a new private volume owned by you."
+            )
+        else:
+            message = "This private volume is offline and eligible for backup."
+        return BackupEligibility(eligible=True, message=message)
 
     @staticmethod
     def _valid_backup(row):
@@ -254,6 +321,8 @@ class VolumeBackupService:
             id=row.id,
             source_volume_id=row.source_volume_id,
             source_display_name=row.source_display_name or "Private volume",
+            source_visibility=row.source_visibility,
+            source_workspace_id=row.source_workspace_id,
             status=status,
             reason_code=reason,
             message=MESSAGES.get(reason, MESSAGES[status]),
@@ -414,8 +483,11 @@ class VolumeBackupService:
                     raise BackupError("operation_conflict", 409)
                 return self.describe_backup(existing)
             await self._actor(owner_id)
-            volume = await self._owned_volume(owner_id, volume_id, lock=True)
-            await self._private_offline(owner_id, volume)
+            # Authorization is rechecked here, under the admission lock and
+            # the volume row lock, so membership revoked since an
+            # eligibility check cannot reserve a backup.
+            volume = await self._volume_for_backup(volume_id, lock=True)
+            context = await self._backup_policy(owner_id, volume)
             count = await self.db.scalar(
                 select(func.count())
                 .select_from(VolumeBackup)
@@ -446,9 +518,16 @@ class VolumeBackupService:
                 volume_name=volume.name,
                 source_volume_id=volume_id,
                 source_display_name=volume.display_name,
+                source_visibility=context.source_visibility,
+                source_workspace_id=context.source_workspace_id,
                 source_metadata={
                     "was_home_volume": bool((volume.labels or {}).get("was_home_volume")),
                     "source_volume_id": str(volume_id),
+                    "source_visibility": context.source_visibility,
+                    "source_workspace_id": (
+                        str(context.source_workspace_id) if context.source_workspace_id else None
+                    ),
+                    "shared": context.shared,
                 },
                 user_id=owner_id,
                 status="in_progress",
@@ -648,8 +727,11 @@ class VolumeBackupService:
                     return self.describe_backup(row)
                 token = row.fencing_token
                 await self._actor(row.user_id)
-                volume = await self._owned_volume(row.user_id, row.source_volume_id, lock=True)
-                await self._private_offline(row.user_id, volume)
+                # Re-run the full source policy at execution time: the
+                # creator's workspace access may have been revoked, or the
+                # source may have become public/attached, since reservation.
+                volume = await self._volume_for_backup(row.source_volume_id, lock=True)
+                await self._backup_policy(row.user_id, volume)
                 token, name, maximum = row.fencing_token, row.volume_name, row.max_logical_bytes
                 row.status = "in_progress"
                 await transition_volume_operation(

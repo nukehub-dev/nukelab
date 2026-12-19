@@ -4,7 +4,7 @@
 import hashlib
 import uuid
 
-from sqlalchemy import JSON, Boolean, Column, DateTime, Integer, String
+from sqlalchemy import JSON, BigInteger, Boolean, Column, DateTime, Integer, String, Text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 
@@ -23,8 +23,9 @@ class User(Base):
     password_hash = Column(String(255), nullable=True)
     role = Column(String(50), default="user", nullable=False)
 
-    # OAuth tracking
-    oauth_provider = Column(String(50), nullable=True)
+    # OAuth tracking. oauth_provider stores the real issuer/provider
+    # identifier (issuer URL when known), not a placeholder label.
+    oauth_provider = Column(String(255), nullable=True)
     oauth_id = Column(String(255), nullable=True)
 
     # NUKE Currency & Quotas
@@ -53,8 +54,20 @@ class User(Base):
     preferences = Column(JSON, default=dict)
 
     # Security tracking
-    # Stores: login_count, failed_attempts, locked_until, mfa_enabled
+    # Stores: login_count, failed_attempts, locked_until.
+    # (mfa state lives in the dedicated totp_* columns below, not here.)
     security = Column(JSON, default=dict)
+
+    # TOTP two-factor authentication. The base32 secret is stored only as
+    # Fernet ciphertext (core/token_encryption, derived from JWT_SECRET like
+    # OAuth refresh tokens — acceptable for this platform-internal secret
+    # because verification needs the plaintext). totp_enabled_at is set
+    # only after a live code confirms enrollment; totp_last_step makes an
+    # accepted code single-use across its whole validity window.
+    totp_secret_encrypted = Column(Text, nullable=True)
+    totp_enabled_at = Column(DateTime, nullable=True)
+    totp_last_step = Column(BigInteger, nullable=True)
+    totp_last_used_at = Column(DateTime, nullable=True)
 
     # Status
     is_active = Column(Boolean, default=True)
@@ -108,6 +121,14 @@ class User(Base):
         cascade="all, delete-orphan",
         foreign_keys="UserPlanAccess.user_id",
     )
+    recovery_codes = relationship(
+        "UserRecoveryCode", back_populates="user", cascade="all, delete-orphan"
+    )
+
+    @property
+    def totp_enabled(self) -> bool:
+        """True once enrollment has been confirmed with a live code."""
+        return bool(self.totp_enabled_at and self.totp_secret_encrypted)
 
     def __repr__(self):
         return f"<User {self.username}>"
@@ -206,6 +227,8 @@ class User(Base):
                 else None
             ),
             "has_active_credit_request_block": self.has_active_credit_request_block,
+            "totp_enabled": self.totp_enabled,
+            "totp_enabled_at": self.totp_enabled_at.isoformat() if self.totp_enabled_at else None,
             "last_login": self.last_login.isoformat() if self.last_login else None,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }

@@ -26,7 +26,11 @@ source "$REPO_ROOT/scripts/lib.sh"
 
 FIXTURE_DIR="$REPO_ROOT/frontend/e2e/fixtures"
 FIXTURE_DOCKERFILE="$FIXTURE_DIR/runtime.Dockerfile"
+TOOLCHAIN_DOCKERFILE="$FIXTURE_DIR/toolchain.Dockerfile"
 BASE_IMAGE="${E2E_BASE_IMAGE:-nukelab-environment-base:latest}"
+CONDA_BASE_IMAGE="${E2E_CONDA_BASE_IMAGE:-nukelab-environment-conda-base:latest}"
+DEV_IMAGE="${E2E_DEV_IMAGE:-nukelab-environment-dev:latest}"
+TOOLCHAIN_IMAGE="${E2E_TOOLCHAIN_IMAGE:-nukelab-e2e-toolchain:latest}"
 RUNTIME_IMAGE="${E2E_RUNTIME_IMAGE:-nukelab-e2e-runtime:a}"
 RUNTIME_IMAGE_B="${E2E_RUNTIME_IMAGE_B:-nukelab-e2e-runtime:b}"
 HEALTH_URL="${E2E_HEALTH_URL:-http://127.0.0.1:8080/api/health}"
@@ -50,16 +54,25 @@ ${BOLD}Usage:${RESET} scripts/ci/e2e-stack.sh <command> [options]
 Manage the disposable NukeLab stack used by browser e2e runs.
 
 ${BOLD}Commands:${RESET}
-  build [--workspace]  Build app, helper, base and fixture A/B images.
-                       --workspace also builds conda-base and workspace.
+  build [--workspace] [--dev] [--toolchain]
+                       Build app, helper, base and fixture A/B images.
+                       --workspace/--dev/--toolchain select the environment
+                       chain instead (base + conda-base, plus workspace,
+                       dev, and/or the toolchain fixture).
   start                Start the production stack without rebuilding.
   wait                 Poll health, frontend and admin login readiness.
   stop                 Stop the stack, including spawned server containers.
-  fixtures             Build only the A/B e2e runtime fixture images.
+  fixtures [--toolchain]
+                       Build only the A/B e2e runtime fixture images, or
+                       only the toolchain fixture with --toolchain.
 
 ${BOLD}Environment:${RESET}
   CONTAINER_ENGINE             docker | podman (auto-detected when unset)
   E2E_BASE_IMAGE               Base image for fixtures (default: ${BASE_IMAGE})
+  E2E_CONDA_BASE_IMAGE         Conda-base image for the toolchain fixture
+                               and generator smoke (default: ${CONDA_BASE_IMAGE})
+  E2E_DEV_IMAGE                Dev image built by --dev (default: ${DEV_IMAGE})
+  E2E_TOOLCHAIN_IMAGE          Toolchain fixture tag (default: ${TOOLCHAIN_IMAGE})
   E2E_RUNTIME_IMAGE            Fixture A tag (default: ${RUNTIME_IMAGE})
   E2E_RUNTIME_IMAGE_B          Fixture B tag (default: ${RUNTIME_IMAGE_B})
   E2E_APP_READY_URL           Frontend readiness URL (default: ${APP_READY_URL})
@@ -70,6 +83,8 @@ ${BOLD}Environment:${RESET}
 ${BOLD}Examples:${RESET}
   ./scripts/ci/e2e-stack.sh build
   ./scripts/ci/e2e-stack.sh build --workspace
+  ./scripts/ci/e2e-stack.sh build --workspace --dev --toolchain
+  ./scripts/ci/e2e-stack.sh fixtures --toolchain
   ./scripts/ci/e2e-stack.sh start
   ./scripts/ci/e2e-stack.sh wait
   ./scripts/ci/e2e-stack.sh stop
@@ -143,16 +158,24 @@ _build_helper() {
         .
 }
 
-_build_fixtures() {
-    [ -f "$FIXTURE_DOCKERFILE" ] || die "Missing e2e fixture Dockerfile: ${FIXTURE_DOCKERFILE}"
-    _require_engine
-
-    # The fixture Dockerfile uses repo-root-relative COPY paths. Stage only the
+_stage_fixture_context() {
+    # The fixture Dockerfiles use repo-root-relative COPY paths. Stage only the
     # fixture tree in a temporary repo-shaped context so the repository-root
     # .dockerignore cannot exclude those sources.
     FIXTURE_CONTEXT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/nukelab-e2e-fixtures.XXXXXX")"
     mkdir -p "$FIXTURE_CONTEXT_DIR/frontend/e2e"
     cp -R "$FIXTURE_DIR" "$FIXTURE_CONTEXT_DIR/frontend/e2e/fixtures"
+}
+
+_finish_fixture_context() {
+    rm -rf "$FIXTURE_CONTEXT_DIR"
+    FIXTURE_CONTEXT_DIR=""
+}
+
+_build_fixtures() {
+    [ -f "$FIXTURE_DOCKERFILE" ] || die "Missing e2e fixture Dockerfile: ${FIXTURE_DOCKERFILE}"
+    _require_engine
+    _stage_fixture_context
 
     local variant image
     for variant in A B; do
@@ -170,12 +193,30 @@ _build_fixtures() {
             "$FIXTURE_CONTEXT_DIR"
     done
 
-    rm -rf "$FIXTURE_CONTEXT_DIR"
-    FIXTURE_CONTEXT_DIR=""
+    _finish_fixture_context
+}
+
+_build_toolchain_fixture() {
+    [ -f "$TOOLCHAIN_DOCKERFILE" ] || die "Missing e2e toolchain fixture Dockerfile: ${TOOLCHAIN_DOCKERFILE}"
+    _require_engine
+    _stage_fixture_context
+
+    # The toolchain fixture extends conda-base so its build runs the canonical
+    # manifest generator; conda-base must already be built locally.
+    log "Building e2e toolchain fixture: ${TOOLCHAIN_IMAGE} (from ${CONDA_BASE_IMAGE})"
+    $CONTAINER_ENGINE build \
+        --file "$FIXTURE_CONTEXT_DIR/frontend/e2e/fixtures/toolchain.Dockerfile" \
+        --build-arg "BASE_IMAGE=${CONDA_BASE_IMAGE}" \
+        --tag "$TOOLCHAIN_IMAGE" \
+        "$FIXTURE_CONTEXT_DIR"
+
+    _finish_fixture_context
 }
 
 build_stack() {
     local with_workspace="$1"
+    local with_dev="$2"
+    local with_toolchain="$3"
     _require_env_file
     _require_engine
 
@@ -183,11 +224,22 @@ build_stack() {
     ./nukelabctl build backend
     ./nukelabctl build frontend
 
-    if [ "$with_workspace" = "true" ]; then
-        # The workspace suite does not use the volume helper or A/B fixtures.
-        # Keep this job independent of recovery-helper build failures.
-        log "Building base, conda-base and workspace environment images..."
-        ./nukelabctl build env base conda-base workspace
+    if [ "$with_workspace" = "true" ] || [ "$with_dev" = "true" ] || [ "$with_toolchain" = "true" ]; then
+        # The workspace/dev/toolchain suites do not use the volume helper or
+        # A/B fixtures. Keep this job independent of recovery-helper build
+        # failures.
+        local -a env_images=(base conda-base)
+        if [ "$with_workspace" = "true" ]; then
+            env_images+=(workspace)
+        fi
+        if [ "$with_dev" = "true" ]; then
+            env_images+=(dev)
+        fi
+        log "Building environment images: ${env_images[*]}..."
+        ./nukelabctl build env "${env_images[@]}"
+        if [ "$with_toolchain" = "true" ]; then
+            _build_toolchain_fixture
+        fi
     else
         _build_helper
         log "Building base environment image..."
@@ -298,10 +350,20 @@ esac
 case "$command" in
     build)
         with_workspace="false"
+        with_dev="false"
+        with_toolchain="false"
         while [ $# -gt 0 ]; do
             case "$1" in
                 --workspace)
                     with_workspace="true"
+                    shift
+                    ;;
+                --dev)
+                    with_dev="true"
+                    shift
+                    ;;
+                --toolchain)
+                    with_toolchain="true"
                     shift
                     ;;
                 *)
@@ -309,7 +371,7 @@ case "$command" in
                     ;;
             esac
         done
-        build_stack "$with_workspace"
+        build_stack "$with_workspace" "$with_dev" "$with_toolchain"
         ;;
     start)
         [ $# -eq 0 ] || die "Unknown argument for start: $1"
@@ -324,7 +386,22 @@ case "$command" in
         stop_stack
         ;;
     fixtures)
-        [ $# -eq 0 ] || die "Unknown argument for fixtures: $1"
-        _build_fixtures
+        with_toolchain="false"
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --toolchain)
+                    with_toolchain="true"
+                    shift
+                    ;;
+                *)
+                    die "Unknown argument for fixtures: $1"
+                    ;;
+            esac
+        done
+        if [ "$with_toolchain" = "true" ]; then
+            _build_toolchain_fixture
+        else
+            _build_fixtures
+        fi
         ;;
 esac

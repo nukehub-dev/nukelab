@@ -66,12 +66,14 @@ jobs:
             echo "### Attestations"
             echo ""
             echo "On a successful tagged CI/CD run, build provenance and CycloneDX SBOM attestations"
-            echo "are published for every image above. The release workflow then verifies all application"
-            echo "images and the environment base image with \`gh attestation verify\`. No SLSA level is claimed."
+            echo "and Cosign keyless signatures (GitHub OIDC) are published for every image above. The"
+            echo "release workflow then verifies every image above (all applications and all environment"
+            echo "images) with \`gh attestation verify\` and \`cosign verify\`. No SLSA level is claimed."
             echo ""
             echo '```bash'
             echo "gh attestation verify oci://ghcr.io/${{ github.repository_owner }}/nukelab-backend@sha256:<digest> --repo ${{ github.repository }}"
             echo "gh attestation verify oci://ghcr.io/${{ github.repository_owner }}/nukelab-backend@sha256:<digest> --repo ${{ github.repository }} --predicate-type https://cyclonedx.org/bom"
+            echo "cosign verify --certificate-identity-regexp 'https://github.com/${{ github.repository }}/.github/workflows/ci.yml@.*' --certificate-oidc-issuer https://token.actions.githubusercontent.com ghcr.io/${{ github.repository_owner }}/nukelab-backend@sha256:<digest>"
             echo '```'
           } >> release-notes.md
           cat release-notes.md
@@ -133,7 +135,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Verify build provenance and SBOM attestations
+      - name: Install Cosign
+        if: steps.tag.outputs.release == 'true'
+        # SHA-pinned because this action runs in the release verification path.
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: 'v3.1.5'
+
+      - name: Verify build provenance, SBOM attestations, and Cosign signatures
         if: steps.tag.outputs.release == 'true'
         env:
           OWNER: ${{ github.repository_owner }}
@@ -169,15 +178,24 @@ jobs:
               --source-ref "$SOURCE_REF" \
               --source-digest "$SOURCE_DIGEST" \
               --deny-self-hosted-runners
+
+            # Fail-closed: set -e makes a missing/invalid signature fail the
+            # release verification. The identity is bound to this repo's
+            # CI/CD workflow on GitHub-hosted runners only.
+            cosign verify \
+              --certificate-identity-regexp "https://github\.com/${REPO}/\.github/workflows/ci\.yml@.*" \
+              --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+              "ghcr.io/${OWNER}/${image}@${digest}"
           }
 
           for image in \
             nukelab-backend \
             nukelab-frontend \
             nukelab-auth-sidecar \
-            nukelab-volume-helper; do
+            nukelab-volume-helper \
+            nukelab-environment-base \
+            nukelab-environment-conda-base \
+            nukelab-environment-workspace \
+            nukelab-environment-dev; do
             verify_image "$image"
           done
-
-          # One environment image is enough for the 2.3.0 release gate.
-          verify_image nukelab-environment-base

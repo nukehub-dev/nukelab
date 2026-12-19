@@ -118,6 +118,17 @@ class VolumeFinalizationHooks:
             async with self._session_factory() as db:
                 service = VolumeBackupService(db, policy=self._policy)
                 result = await service._finish_backup(backup_id, fencing_token, metadata=metadata)
+            if result.status == "completed":
+                # Advance any composed server snapshot waiting on this backup.
+                try:
+                    from app.services.server_snapshot_service import (
+                        finalize_snapshots_for_backup,
+                    )
+
+                    async with self._session_factory() as db:
+                        await finalize_snapshots_for_backup(db, backup_id)
+                except Exception:
+                    pass
             return result.status == "completed"
         except Exception:
             return False

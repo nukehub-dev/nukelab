@@ -42,6 +42,10 @@ export interface AdminJobEntry {
   cleanup_attempts: number
   can_reconcile: boolean
   can_cancel: boolean
+  attempt_number: number
+  parent_id: string | null
+  root_id: string | null
+  group_id: string | null
 }
 
 /** Age-filtered state counts that stay stable under the active/history chip. */
@@ -108,6 +112,24 @@ export type AdminJobCancelOutcome =
  * immediately; a starting/running job records a stop request and keeps its
  * reservation, volume guard, and credit hold until runtime proof.
  */
+export interface AdminJobBulkCancelItem {
+  job_id: string
+  status: 'ok' | 'failed'
+  error: string | null
+  outcome: string | null
+  applied: boolean
+  already_terminal: boolean
+}
+
+export interface AdminJobBulkCancelResponse {
+  results: AdminJobBulkCancelItem[]
+  succeeded: string[]
+  failed: Array<{ job_id: string; error: string }>
+  total: number
+  success_count: number
+  failure_count: number
+}
+
 export interface AdminJobCancelResult {
   job: AdminJobEntry
   applied: boolean

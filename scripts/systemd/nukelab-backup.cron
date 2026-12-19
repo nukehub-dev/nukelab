@@ -1,0 +1,15 @@
+# NukeLab scheduled database backup (cron.d variant).
+#
+# Backups run from a host schedule, not from a Celery task: ./nukelabctl
+# backup dumps through the running Postgres container on this host. See
+# docs/operations/BACKUP-RESTORE.md section 4.
+#
+# Install (one-time, as root):
+#   1. Edit /opt/nukelab below if this checkout lives elsewhere.
+#   2. cp scripts/systemd/nukelab-backup.cron /etc/cron.d/nukelab-backup
+#   3. chmod 644 /etc/cron.d/nukelab-backup
+#
+# Optional Prometheus textfile: prefix the command with
+# NUKELAB_BACKUP_STATUS_DIR=<node-exporter textfile collector directory>
+# so the nukelab_backup_last_success gauge drives NukeLabBackupStale.
+0 2 * * * root cd /opt/nukelab && ./nukelabctl backup --retention-days 30 >> /var/log/nukelab-backup.log 2>&1

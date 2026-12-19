@@ -551,6 +551,7 @@ export function DeployServerDialog({
                       <span className="text-xs text-muted-foreground whitespace-nowrap">Size:</span>
                       <Input
                         type="number"
+                        aria-label="Volume size in GB"
                         min={1}
                         max={500}
                         value={mount.max_size_gb}
@@ -621,9 +622,9 @@ export function DeployServerDialog({
             <div className="flex items-start gap-2">
               <Info className="mt-0.5 h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
               <div className="min-w-0">
-                <h3 id="deploy-review-heading" className="text-sm font-semibold">
+                <h2 id="deploy-review-heading" className="text-sm font-semibold">
                   Review before launch
-                </h3>
+                </h2>
                 <p className="mt-0.5 text-xs text-muted-foreground">
                   Final eligibility and capacity are confirmed when you submit.
                 </p>

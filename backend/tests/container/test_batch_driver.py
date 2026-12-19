@@ -41,6 +41,10 @@ def toolchain_mount(*, target="/opt/nuke", source="toolchain-cache", read_only=T
     return {"Type": kind, "Source": source, "Target": target, "ReadOnly": read_only}
 
 
+def input_mount(*, target="/inputs/dataset", source="input-volume", read_only=True):
+    return {"Type": "volume", "Source": source, "Target": target, "ReadOnly": read_only}
+
+
 def job_labels(**updates):
     labels = {
         "nukelab.workload": "job",
@@ -273,6 +277,57 @@ async def test_approved_toolchain_mount_is_read_only(mount):
 
 
 @pytest.mark.asyncio
+async def test_input_mounts_are_read_only_volumes_beside_work():
+    runtime, _ = driver()
+    arguments = invocation(
+        input_mounts=[input_mount(), input_mount(target="/inputs/labels", source="labels-volume")]
+    )
+
+    await runtime.create_batch_container(**arguments)
+
+    config = runtime.client.containers.create.await_args.args[0]
+    assert config["HostConfig"]["Mounts"] == [
+        {
+            "Type": "volume",
+            "Source": WORK_VOLUME,
+            "Target": "/work",
+            "ReadOnly": False,
+            "VolumeOptions": {"NoCopy": True},
+        },
+        {
+            "Type": "volume",
+            "Source": "input-volume",
+            "Target": "/inputs/dataset",
+            "ReadOnly": True,
+            "VolumeOptions": {"NoCopy": True},
+        },
+        {
+            "Type": "volume",
+            "Source": "labels-volume",
+            "Target": "/inputs/labels",
+            "ReadOnly": True,
+            "VolumeOptions": {"NoCopy": True},
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_input_toolchain_and_work_mounts_coexist():
+    runtime, _ = driver()
+    arguments = invocation(
+        mounts=[work_mount(), toolchain_mount()],
+        input_mounts=[input_mount()],
+    )
+
+    await runtime.create_batch_container(**arguments)
+
+    config = runtime.client.containers.create.await_args.args[0]
+    targets = [mount["Target"] for mount in config["HostConfig"]["Mounts"]]
+    assert targets == ["/work", "/opt/nuke", "/inputs/dataset"]
+    assert config["HostConfig"]["Mounts"][2]["ReadOnly"] is True
+
+
+@pytest.mark.asyncio
 async def test_batch_profile_ignores_the_interactive_hardening_toggle(monkeypatch):
     monkeypatch.setattr(settings, "container_hardening_enabled", False)
     runtime, _ = driver()
@@ -400,6 +455,41 @@ INVALID_REQUESTS = [
         lambda value: value["mounts"].append(toolchain_mount(target="/home")),
         id="mount-fixed-tmpfs",
     ),
+    pytest.param(
+        lambda value: value["mounts"].append(input_mount(read_only=False)),
+        id="mount-writable-input",
+    ),
+    pytest.param(
+        lambda value: value.update(input_mounts=[input_mount(read_only=False)]),
+        id="input-mounts-writable",
+    ),
+    pytest.param(
+        lambda value: value.update(
+            input_mounts=[input_mount(), input_mount(target="/inputs/labels")]
+        ),
+        id="input-mount-duplicate-source",
+    ),
+    pytest.param(
+        lambda value: value.update(input_mounts=[input_mount(source=WORK_VOLUME)]),
+        id="input-mount-work-source",
+    ),
+    pytest.param(
+        lambda value: value.update(
+            input_mounts=[
+                input_mount(target=f"/inputs/input-{index}", source=f"input-{index}")
+                for index in range(5)
+            ]
+        ),
+        id="input-mounts-too-many",
+    ),
+    pytest.param(
+        lambda value: value.update(input_mounts=[input_mount(target="/inputs/a/b")]),
+        id="input-mount-nested-target",
+    ),
+    pytest.param(
+        lambda value: value["mounts"].append(toolchain_mount(target="/inputs")),
+        id="mount-toolchain-inputs-root",
+    ),
     pytest.param(lambda value: value["limits"].update(cpu=0.05), id="limit-cpu-low"),
     pytest.param(lambda value: value["limits"].update(cpu=True), id="limit-cpu-bool"),
     pytest.param(
@@ -464,6 +554,130 @@ async def test_runtime_create_error_is_mapped_and_never_started():
 async def test_default_interface_fails_closed():
     with pytest.raises(ContainerDriverError, match="unsupported"):
         await ContainerDriver.create_batch_container(Mock(), **invocation())
+
+
+@pytest.mark.asyncio
+async def test_batch_gpu_cdi_devices_on_podman(monkeypatch):
+    monkeypatch.setattr(settings, "gpu_enabled", True)
+    runtime, _ = driver()
+    runtime._is_podman = True
+
+    await runtime.create_batch_container(
+        **invocation(gpu_limit=1, gpu_devices=["nvidia.com/gpu=0"])
+    )
+
+    config = runtime.client.containers.create.await_args.args[0]
+    assert config["HostConfig"]["DeviceRequests"] == [
+        {"Driver": "cdi", "DeviceIDs": ["nvidia.com/gpu=0"], "Capabilities": [["gpu"]]}
+    ]
+    # Hardening is unchanged by device injection.
+    assert config["User"] == "65532:65532"
+    assert config["HostConfig"]["ReadonlyRootfs"] is True
+    assert config["HostConfig"]["CapDrop"] == ["ALL"]
+    assert config["HostConfig"]["SecurityOpt"] == ["no-new-privileges:true"]
+    assert config["HostConfig"]["NetworkMode"] == "none"
+
+
+@pytest.mark.asyncio
+async def test_batch_gpu_nvidia_device_ids_are_stripped_on_docker(monkeypatch):
+    monkeypatch.setattr(settings, "gpu_enabled", True)
+    runtime, _ = driver()
+    runtime._is_podman = False
+
+    await runtime.create_batch_container(
+        **invocation(gpu_limit=2, gpu_devices=["nvidia.com/gpu=1", "nvidia.com/gpu=0"])
+    )
+
+    config = runtime.client.containers.create.await_args.args[0]
+    assert config["HostConfig"]["DeviceRequests"] == [
+        {
+            "Driver": "nvidia",
+            "Capabilities": [["gpu", "compute", "utility"]],
+            "DeviceIDs": ["1", "0"],
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_batch_gpu_count_without_devices_on_docker(monkeypatch):
+    monkeypatch.setattr(settings, "gpu_enabled", True)
+    runtime, _ = driver()
+    runtime._is_podman = False
+
+    await runtime.create_batch_container(**invocation(gpu_limit=2))
+
+    config = runtime.client.containers.create.await_args.args[0]
+    assert config["HostConfig"]["DeviceRequests"] == [
+        {"Driver": "nvidia", "Capabilities": [["gpu", "compute", "utility"]], "Count": 2}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_batch_gpu_via_limits_keys_on_podman(monkeypatch):
+    monkeypatch.setattr(settings, "gpu_enabled", True)
+    runtime, _ = driver()
+    runtime._is_podman = True
+    arguments = invocation()
+    arguments["limits"] = {
+        **arguments["limits"],
+        "gpu_limit": 1,
+        "gpu_devices": ["nvidia.com/gpu=0"],
+    }
+
+    await runtime.create_batch_container(**arguments)
+
+    config = runtime.client.containers.create.await_args.args[0]
+    assert config["HostConfig"]["DeviceRequests"] == [
+        {"Driver": "cdi", "DeviceIDs": ["nvidia.com/gpu=0"], "Capabilities": [["gpu"]]}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_batch_gpu_disabled_fails_closed(monkeypatch):
+    monkeypatch.setattr(settings, "gpu_enabled", False)
+    runtime, _ = driver()
+
+    with pytest.raises(ContainerDriverError, match="Invalid batch job request"):
+        await runtime.create_batch_container(**invocation(gpu_limit=1))
+
+    runtime.client.containers.create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_batch_gpu_conflicting_param_and_limits_fail_closed(monkeypatch):
+    monkeypatch.setattr(settings, "gpu_enabled", True)
+    runtime, _ = driver()
+    arguments = invocation(gpu_limit=2)
+    arguments["limits"] = {**arguments["limits"], "gpu_limit": 1}
+
+    with pytest.raises(ContainerDriverError, match="Invalid batch job request"):
+        await runtime.create_batch_container(**arguments)
+
+    runtime.client.containers.create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"gpu_limit": True},
+        {"gpu_limit": -1},
+        {"gpu_limit": 17},
+        {"gpu_limit": "1"},
+        {"gpu_devices": "nvidia.com/gpu=0", "gpu_limit": 1},
+        {"gpu_devices": ["bad device"], "gpu_limit": 1},
+        {"gpu_devices": ["nvidia.com/gpu=0"]},
+        {"gpu_devices": ["nvidia.com/gpu=0", "nvidia.com/gpu=1"], "gpu_limit": 1},
+    ],
+)
+async def test_batch_gpu_invalid_requests_never_reach_the_runtime(monkeypatch, overrides):
+    monkeypatch.setattr(settings, "gpu_enabled", True)
+    runtime, _ = driver()
+
+    with pytest.raises(ContainerDriverError, match="Invalid batch job request"):
+        await runtime.create_batch_container(**invocation(**overrides))
+
+    runtime.client.containers.create.assert_not_awaited()
 
 
 @pytest.mark.asyncio

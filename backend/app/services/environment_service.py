@@ -134,6 +134,7 @@ class EnvironmentService:
         color: str | None = None,
         category: str | None = None,
         is_public: bool = True,
+        is_starter: bool = False,
         created_by: str | None = None,
         tool_image: str | None = None,
         tool_mounts: list[str] | None = None,
@@ -164,6 +165,7 @@ class EnvironmentService:
             color=color or "#3B82F6",
             category=category or "base",
             is_public=is_public,
+            is_starter=is_starter,
             created_by=uuid.UUID(created_by) if created_by else None,
         )
 

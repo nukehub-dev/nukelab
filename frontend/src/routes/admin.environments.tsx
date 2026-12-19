@@ -43,6 +43,7 @@ import { Input } from '../components/ui/input'
 import { Label } from '../components/ui/label'
 import { Button } from '../components/ui/button'
 import { Select, SelectItem } from '../components/ui/select'
+import { Checkbox } from '../components/ui/checkbox'
 import { Textarea } from '../components/ui/textarea'
 import { motion } from 'framer-motion'
 import { Tooltip } from '../components/ui/tooltip'
@@ -142,6 +143,7 @@ function EnvironmentsPage() {
     icon: '',
     color: '',
     is_public: true,
+    is_starter: false,
   })
 
   const environments = useMemo(() => data?.data || [], [data?.data])
@@ -160,6 +162,7 @@ function EnvironmentsPage() {
       icon: '',
       color: '',
       is_public: true,
+      is_starter: false,
     })
     setDialogOpen(true)
   }
@@ -177,6 +180,7 @@ function EnvironmentsPage() {
       icon: env.icon || '',
       color: env.color || '',
       is_public: env.is_public,
+      is_starter: env.is_starter ?? false,
     })
     setDialogOpen(true)
   }
@@ -200,6 +204,7 @@ function EnvironmentsPage() {
           icon: formData.icon || undefined,
           color: formData.color || undefined,
           is_public: formData.is_public,
+          is_starter: formData.is_starter,
         },
       })
     } else {
@@ -213,6 +218,7 @@ function EnvironmentsPage() {
         icon: formData.icon || undefined,
         color: formData.color || undefined,
         is_public: formData.is_public,
+        is_starter: formData.is_starter,
       })
     }
     setDialogOpen(false)
@@ -764,6 +770,13 @@ function EnvironmentsPage() {
                     <SelectItem value="false">Private</SelectItem>
                   </Select>
                 </div>
+                <label className="flex items-center gap-3 cursor-pointer group">
+                  <Checkbox
+                    checked={formData.is_starter}
+                    onChange={(checked) => setFormData({ ...formData, is_starter: checked })}
+                  />
+                  <span className="text-sm">Starter environment — preselected for new users</span>
+                </label>
               </div>
             </form>
             <DialogFooter>

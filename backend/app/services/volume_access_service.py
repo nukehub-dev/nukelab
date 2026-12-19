@@ -60,6 +60,29 @@ class VolumeAccessService:
             return effective == "read_write"
         return False
 
+    async def job_input_access(self, volume: Volume, user_id: str) -> str | None:
+        """Return how ``user_id`` may mount ``volume`` read-only on a batch job.
+
+        ``"owner_private"`` for an owned private volume, ``"workspace"`` when
+        Model A gives the user at least read access through a workspace the
+        volume is shared in (a read-only member is enough; write is never
+        required), and ``None`` otherwise. Public visibility alone never
+        qualifies: only owned-private and workspace-shared volumes mount.
+        Ownership is capped by the same Model-A ceiling as every other read,
+        so an owner whose workspace role caps them below read gets ``None``
+        unless the private-volume branch applies first.
+        """
+        if str(volume.owner_id) == user_id and volume.visibility == "private":
+            # A private volume is in no workspace, so no ceiling applies.
+            if await self._get_workspace_access(str(volume.id), user_id) is None:
+                return "owner_private"
+        workspace_access = await self._get_workspace_access(str(volume.id), user_id)
+        if workspace_access in ("read_only", "read_write") and await self.can_access_volume(
+            str(volume.id), user_id, "read_only"
+        ):
+            return "workspace"
+        return None
+
     async def can_manage_volume(self, volume_id: str, user_id: str) -> bool:
         """Check if user can manage (delete, update) a volume"""
         volume = await self._get_volume(volume_id)

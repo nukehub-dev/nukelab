@@ -126,6 +126,9 @@ _BATCH_MIN_TMPFS_BYTES = 16 * 1024**2
 _BATCH_MAX_TMPFS_BYTES = 1024**3
 _BATCH_MAX_TIMEOUT_SECONDS = 24 * 3600
 _BATCH_PREP_MAX_TIMEOUT_SECONDS = 300
+_BATCH_MAX_GPU_LIMIT = 16
+_BATCH_MAX_GPU_DEVICE_CHARS = 100
+_BATCH_GPU_DEVICE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/=-]*\Z")
 
 
 def _batch_error(reason: str) -> ContainerDriverError:
@@ -206,13 +209,27 @@ def _validate_batch_argv(argv: object) -> list[str]:
     return list(argv)
 
 
+_BATCH_INPUT_TARGET_RE = re.compile(r"/inputs/[a-z0-9][a-z0-9_-]*\Z")
+_BATCH_MAX_INPUT_MOUNTS = 4
+
+
 def _validate_batch_mounts(mounts: object) -> list[dict]:
-    """Allow exactly one writable /work mount and at most one toolchain mount."""
-    if not isinstance(mounts, list) or not 1 <= len(mounts) <= 2:
+    """Allow one writable /work, up to four read-only /inputs mounts, one toolchain.
+
+    Input mounts are exactly ``/inputs/<slug>`` and must be read-only; the
+    single remaining read-only mount is the approved toolchain mount and may
+    not target ``/work``, ``/inputs`` or any system path. Sources must be
+    unique so the same volume can never appear writable and read-only (or
+    twice read-only) in one job. Workload-secret delivery is unaffected: it
+    is a ``put_archive`` into ``/tmp`` after create, never a mount.
+    """
+    if not isinstance(mounts, list) or not 1 <= len(mounts) <= 1 + _BATCH_MAX_INPUT_MOUNTS + 1:
         raise _batch_error("mounts")
     validated = []
     targets: set[str] = set()
+    sources: set[str] = set()
     work_count = 0
+    input_count = 0
     toolchain_count = 0
     for mount in mounts:
         if not isinstance(mount, dict) or set(mount) != _BATCH_MOUNT_KEYS:
@@ -225,7 +242,7 @@ def _validate_batch_mounts(mounts: object) -> list[dict]:
             raise _batch_error("mount type")
         if not _valid_batch_absolute_path(target) or target in targets:
             raise _batch_error("mount target")
-        if not isinstance(source, str) or "\x00" in source:
+        if not isinstance(source, str) or "\x00" in source or source in sources:
             raise _batch_error("mount source")
         if mount_type == "volume":
             if len(source) > _BATCH_MAX_VOLUME_NAME_CHARS or not _BATCH_VOLUME_NAME_RE.fullmatch(
@@ -239,6 +256,10 @@ def _validate_batch_mounts(mounts: object) -> list[dict]:
             if read_only is not False:
                 raise _batch_error("work mount")
             work_count += 1
+        elif _BATCH_INPUT_TARGET_RE.fullmatch(target):
+            if read_only is not True:
+                raise _batch_error("input mount")
+            input_count += 1
         else:
             if read_only is not True:
                 raise _batch_error("toolchain mount")
@@ -247,6 +268,7 @@ def _validate_batch_mounts(mounts: object) -> list[dict]:
             toolchain_count += 1
 
         targets.add(target)
+        sources.add(source)
         validated.append(
             {
                 "Type": mount_type,
@@ -256,13 +278,15 @@ def _validate_batch_mounts(mounts: object) -> list[dict]:
             }
         )
 
-    if work_count != 1 or toolchain_count > 1:
+    if work_count != 1 or input_count > _BATCH_MAX_INPUT_MOUNTS or toolchain_count > 1:
         raise _batch_error("mounts")
     return validated
 
 
 def _batch_target_is_forbidden(target: str) -> bool:
     if target == "/work" or target.startswith("/work/"):
+        return True
+    if target == "/inputs" or target.startswith("/inputs/"):
         return True
     if target in _BATCH_FIXED_TMPFS_TARGETS:
         return True
@@ -352,8 +376,39 @@ def _validate_batch_prep_timeout(timeout_seconds: object) -> int:
     return timeout_seconds
 
 
+def _validate_batch_gpu(gpu_limit: object, gpu_devices: object) -> tuple[int, list[str]]:
+    """Validate the optional exclusive-GPU request shared by limits and params."""
+    if (
+        isinstance(gpu_limit, bool)
+        or type(gpu_limit) is not int
+        or not 0 <= gpu_limit <= _BATCH_MAX_GPU_LIMIT
+    ):
+        raise _batch_error("gpu")
+    if gpu_devices is None:
+        devices: list[str] = []
+    elif (
+        not isinstance(gpu_devices, list)
+        or len(gpu_devices) > _BATCH_MAX_GPU_LIMIT
+        or any(
+            not isinstance(device, str)
+            or not device
+            or len(device) > _BATCH_MAX_GPU_DEVICE_CHARS
+            or not _BATCH_GPU_DEVICE_RE.fullmatch(device)
+            for device in gpu_devices
+        )
+    ):
+        raise _batch_error("gpu")
+    else:
+        devices = list(gpu_devices)
+    if devices and gpu_limit == 0:
+        # Devices without a count would silently request a different pool
+        # shape than the journaled reservation; fail closed instead.
+        raise _batch_error("gpu")
+    return gpu_limit, devices
+
+
 def _validate_batch_limits(limits: object) -> dict:
-    allowed = {"cpu", "memory_bytes", "pids_limit", "tmpfs_bytes"}
+    allowed = {"cpu", "memory_bytes", "pids_limit", "tmpfs_bytes", "gpu_limit", "gpu_devices"}
     if (
         not isinstance(limits, dict)
         or not {"cpu", "memory_bytes", "pids_limit"} <= set(limits)
@@ -376,11 +431,16 @@ def _validate_batch_limits(limits: object) -> dict:
         _BATCH_MIN_TMPFS_BYTES <= tmpfs_bytes <= _BATCH_MAX_TMPFS_BYTES
     ):
         raise _batch_error("limits")
+    gpu_limit, gpu_devices = _validate_batch_gpu(
+        limits.get("gpu_limit", 0), limits.get("gpu_devices")
+    )
     return {
         "cpu": float(cpu),
         "memory_bytes": memory_bytes,
         "pids_limit": pids_limit,
         "tmpfs_bytes": tmpfs_bytes,
+        "gpu_limit": gpu_limit,
+        "gpu_devices": gpu_devices,
     }
 
 
@@ -965,23 +1025,52 @@ class DockerDriver(ContainerDriver):
         env: dict[str, str],
         workdir: str = "/work",
         timeout_seconds: int | None = None,
+        gpu_limit: int = 0,
+        gpu_devices: list[str] | None = None,
+        input_mounts: list[dict] | None = None,
     ) -> str:
         """Create an unstarted hardened headless job container and return its id.
 
         Validation is fail-closed and happens before any runtime call. The
         caller has already proved local image identity; this method never
         pulls or substitutes an artifact, and it never starts the container.
+        The GPU request may arrive via the explicit parameters or the
+        ``gpu_limit``/``gpu_devices`` limit keys (the runtime threads the
+        admission journal through limits); conflicting values fail closed.
+        ``input_mounts`` are merged into ``mounts`` and held to the same
+        validation: read-only volume mounts at ``/inputs/<slug>`` only.
         """
         job_id = _validate_batch_name(name)
         image = _validate_batch_image(image)
         argv = _validate_batch_argv(argv)
-        mounts = _validate_batch_mounts(mounts)
+        if input_mounts is None:
+            combined_mounts = mounts
+        elif isinstance(input_mounts, list) and isinstance(mounts, list):
+            combined_mounts = [*mounts, *input_mounts]
+        else:
+            raise _batch_error("mounts")
+        mounts = _validate_batch_mounts(combined_mounts)
         labels = _validate_batch_labels(labels, job_id)
         limits = _validate_batch_limits(limits)
         env = _validate_batch_env(env)
         if workdir != "/work":
             raise _batch_error("workdir")
         timeout_seconds = _validate_batch_timeout(timeout_seconds)
+        param_gpu_limit, param_gpu_devices = _validate_batch_gpu(gpu_limit, gpu_devices)
+        if param_gpu_limit and limits["gpu_limit"] and param_gpu_limit != limits["gpu_limit"]:
+            raise _batch_error("gpu")
+        if (
+            param_gpu_devices
+            and limits["gpu_devices"]
+            and param_gpu_devices != limits["gpu_devices"]
+        ):
+            raise _batch_error("gpu")
+        effective_gpu_limit = param_gpu_limit or limits["gpu_limit"]
+        effective_gpu_devices = param_gpu_devices or limits["gpu_devices"]
+        if effective_gpu_devices and len(effective_gpu_devices) > effective_gpu_limit:
+            raise _batch_error("gpu")
+        if effective_gpu_limit > 0 and not settings.gpu_enabled:
+            raise _batch_error("gpu")
 
         if timeout_seconds is None:
             entrypoint = [argv[0]]
@@ -1047,6 +1136,39 @@ class DockerDriver(ContainerDriver):
                 },
             },
         }
+        # --- GPU (NVIDIA) device requests, mirroring the interactive path ---
+        # The hardening above is untouched: device injection never adds
+        # capabilities, network, or a writable rootfs to the batch profile.
+        if effective_gpu_limit > 0:
+            if await self._detect_podman():
+                # Podman uses CDI (Container Device Interface) for GPU injection.
+                device_ids = effective_gpu_devices or [settings.gpu_cdi_device]
+                config["HostConfig"]["DeviceRequests"] = [
+                    {
+                        "Driver": "cdi",
+                        "DeviceIDs": device_ids,
+                        "Capabilities": [["gpu"]],
+                    }
+                ]
+                logger.info(f"Applied GPU request via CDI device(s): {device_ids}")
+            else:
+                # Docker uses the nvidia container runtime driver. It takes
+                # plain GPU indices/UUIDs, not CDI names: "nvidia.com/gpu=0"
+                # becomes "0" (the part after "=").
+                device_request = {
+                    "Driver": "nvidia",
+                    "Capabilities": [["gpu", "compute", "utility"]],
+                }
+                if effective_gpu_devices:
+                    device_request["DeviceIDs"] = [
+                        d.split("=", 1)[-1] for d in effective_gpu_devices
+                    ]
+                else:
+                    device_request["Count"] = effective_gpu_limit
+                config["HostConfig"]["DeviceRequests"] = [device_request]
+                logger.info(
+                    f"Applied GPU request: {device_request.get('DeviceIDs') or effective_gpu_limit} NVIDIA GPU(s)"
+                )
         try:
             container = await self.client.containers.create(config, name=name)
         except aiodocker.DockerError as e:
@@ -1201,6 +1323,32 @@ class DockerDriver(ContainerDriver):
         except aiodocker.DockerError as e:
             raise _map_error(e) from e
 
+    async def _pause_or_unpause(self, container_id: str, *, pause: bool) -> None:
+        """POST the Docker/Podman pause/unpause endpoint for one container.
+
+        aiodocker's DockerContainer has no stable pause helper across the
+        versions we pin, so call the REST endpoint directly (Podman's compat
+        API implements both verbs). A 204 empty body is the success signal.
+        """
+        verb = "pause" if pause else "unpause"
+        try:
+            container = await self.client.containers.get(container_id)
+            helper = getattr(container, verb, None)
+            if callable(helper):
+                await helper()
+                return
+            await self.client._query_json(f"containers/{container_id}/{verb}", method="POST")
+        except aiodocker.DockerError as e:
+            raise _map_error(e) from e
+
+    async def pause_container(self, container_id: str):
+        """Freeze a container's processes. Raises ContainerDriverError on failure."""
+        await self._pause_or_unpause(container_id, pause=True)
+
+    async def unpause_container(self, container_id: str):
+        """Resume a paused container. Raises ContainerDriverError on failure."""
+        await self._pause_or_unpause(container_id, pause=False)
+
     async def delete_container(self, container_id: str, force: bool = True):
         """Delete a container. Raises ContainerDriverError on failure."""
         try:
@@ -1217,13 +1365,18 @@ class DockerDriver(ContainerDriver):
             raise _map_error(e) from e
 
     async def get_container_status(self, container_id: str) -> str:
-        """Return "running", "paused", or "stopped" for a container."""
+        """Return "running", "paused", or "stopped" for a container.
+
+        A paused container reports Running=True *and* Paused=True (with
+        Status="paused"), so Paused must be checked before Running or an
+        externally paused container reads as plain running.
+        """
         info = await self.get_container_info(container_id)
         state = info.get("State", {})
-        if state.get("Running"):
-            return "running"
-        elif state.get("Paused"):
+        if state.get("Paused") or state.get("Status") == "paused":
             return "paused"
+        elif state.get("Running"):
+            return "running"
         else:
             return "stopped"
 
@@ -1459,6 +1612,18 @@ class DockerDriver(ContainerDriver):
             await container.put_archive(path, data)
         except aiodocker.DockerError as e:
             raise _map_error(e) from e
+
+    async def put_batch_secret(self, container_id: str, data: bytes) -> None:
+        """Write the workload-secret tar into a created, unstarted container.
+
+        The destination is fixed by the pilot contract; callers cannot steer
+        the archive anywhere else, and oversized payloads fail closed before
+        any daemon call. Works on created-not-started containers through the
+        same Docker-compatible API Podman exposes.
+        """
+        if not isinstance(data, (bytes, bytearray)) or not data or len(data) > 64 * 1024:
+            raise ContainerDriverError("Invalid batch secret payload")
+        await self.put_archive(container_id, "/tmp/.nukelab-secret", bytes(data))
 
     async def ensure_volume(self, name: str, labels: dict | None = None):
         """Create a named volume if it doesn't exist."""

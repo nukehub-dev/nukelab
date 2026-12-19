@@ -387,6 +387,11 @@ class TestScheduleServiceExecute:
             ("start", "stopped", "running"),
             ("stop", "running", "stopped"),
             ("restart", "running", "running"),
+            # Paused semantics: start resumes, stop releases, restart
+            # unpauses then restarts.
+            ("start", "paused", "running"),
+            ("stop", "paused", "stopped"),
+            ("restart", "paused", "running"),
         ],
     )
     async def test_actions_use_guarded_boundary_and_close_driver(
@@ -439,7 +444,56 @@ class TestScheduleServiceExecute:
             await db_session.scalars(select(Notification).where(Notification.user_id == owner_id))
         ).all()
         assert len(notifications) == 1
+        assert notifications[0].extra_data["event_key"] == "schedule_run"
         runtime.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_schedule_notification_honours_channel_preferences(
+        self, db_session, schedule_inputs, test_user
+    ):
+        from types import SimpleNamespace
+
+        from sqlalchemy import select
+
+        from app.models.notification import Notification
+
+        test_user.preferences = {
+            "notifications": {
+                "events": [
+                    {
+                        "event": "schedule_run",
+                        "channels": {
+                            "email": True,
+                            "webhook": False,
+                            "in_app": False,
+                            "push": False,
+                        },
+                    }
+                ]
+            }
+        }
+        await db_session.commit()
+        server_id, schedule_id, owner_id, schedule = await schedule_inputs()
+        runtime = SimpleNamespace(close=AsyncMock())
+        lifecycle = Mock(start=AsyncMock(return_value=SimpleNamespace(container_id="new")))
+        with (
+            patch(
+                "app.services.schedule_service.get_fresh_driver", AsyncMock(return_value=runtime)
+            ),
+            patch("app.services.schedule_service.ServerLifecycleService", return_value=lifecycle),
+            patch("app.services.schedule_service.broadcast_server_status_change", AsyncMock()),
+            patch("app.services.notification_service.send_notification_channels") as channels,
+        ):
+            outcome = await ScheduleService(db_session).execute_schedule(schedule)
+        assert outcome["success"] is True
+        notifications = (
+            await db_session.scalars(select(Notification).where(Notification.user_id == owner_id))
+        ).all()
+        assert notifications == []
+        channels.delay.assert_called_once()
+        assert channels.delay.call_args.kwargs["event_key"] == "schedule_run"
+        stored = await db_session.get(ServerSchedule, schedule_id, populate_existing=True)
+        assert stored.run_count == 1
 
     @pytest.mark.asyncio
     async def test_start_without_container_still_uses_shared_recreation_policy(
@@ -589,3 +643,195 @@ class TestScheduleServiceExecute:
             with pytest.raises(asyncio.CancelledError):
                 await ScheduleService(db_session).execute_schedule(schedule)
         runtime.close.assert_awaited_once()
+
+
+class TestTimezoneAwareCron:
+    """Next-run computation honors the schedule timezone across DST."""
+
+    def test_spring_forward_daily_uses_post_transition_offset(self):
+        # 2026-03-08 clocks jump 02:00 -> 03:00 in America/New_York, so a
+        # 03:30 daily schedule that day is EDT (UTC-4) = 07:30 UTC. The old
+        # naive-UTC computation would have stored 03:30 UTC.
+        base = datetime(2026, 3, 7, 17, 0, tzinfo=UTC)  # noon EST
+        next_run = _get_next_run("30 3 * * *", "America/New_York", base=base)
+        assert next_run == datetime(2026, 3, 8, 7, 30)
+        assert next_run.tzinfo is None
+
+    def test_nonexistent_local_time_resolves_to_next_valid_instant(self):
+        base = datetime(2026, 3, 7, 17, 0, tzinfo=UTC)
+        next_run = _get_next_run("30 2 * * *", "America/New_York", base=base)
+        assert next_run == datetime(2026, 3, 8, 7, 0)  # 03:00 EDT
+
+    def test_winter_and_summer_offsets_differ_for_same_local_time(self):
+        winter = _get_next_run(
+            "0 9 * * *", "America/New_York", base=datetime(2026, 1, 5, 0, 0, tzinfo=UTC)
+        )
+        summer = _get_next_run(
+            "0 9 * * *", "America/New_York", base=datetime(2026, 7, 6, 0, 0, tzinfo=UTC)
+        )
+        assert winter == datetime(2026, 1, 5, 14, 0)  # 09:00 EST
+        assert summer == datetime(2026, 7, 6, 13, 0)  # 09:00 EDT
+
+    def test_naive_base_is_treated_as_utc(self):
+        next_run = _get_next_run("0 9 * * *", "UTC", base=datetime(2026, 1, 5, 10, 0))
+        assert next_run == datetime(2026, 1, 6, 9, 0)
+
+    def test_invalid_timezone_rejected(self):
+        with pytest.raises(ValueError, match="Invalid timezone"):
+            _get_next_run("0 9 * * *", "Not/AZone")
+        with pytest.raises(ValueError, match="Invalid timezone"):
+            _validate_cron("0 9 * * *", "Not/AZone")
+
+    def test_count_occurrences_and_backoff_helpers(self):
+        from app.services.schedule_cron import (
+            count_occurrences,
+            failure_backoff_seconds,
+            next_run_after_failure,
+        )
+
+        count = count_occurrences(
+            "0 * * * *",
+            "UTC",
+            datetime(2026, 1, 1, 0, 0),
+            datetime(2026, 1, 1, 2, 30),
+        )
+        assert count == 3
+        assert failure_backoff_seconds(1) == 300
+        assert failure_backoff_seconds(2) == 600
+        assert failure_backoff_seconds(99) == 3600
+        advanced = next_run_after_failure(
+            "0 * * * *", "UTC", datetime(2026, 1, 1, 0, 0), consecutive_failures=1
+        )
+        assert advanced == datetime(2026, 1, 1, 1, 0) or advanced >= datetime(2026, 1, 1, 0, 5)
+        assert advanced > datetime(2026, 1, 1, 0, 1)  # never the next 60s tick
+
+
+class TestScheduleEngineOutcomes:
+    """Misfire skip, failure backoff, and bounded run history."""
+
+    @pytest.mark.asyncio
+    async def test_misfire_is_skipped_counted_and_recorded(self, db_session, schedule_inputs):
+        from sqlalchemy import select
+
+        from app.models.schedule_run_history import ScheduleRunHistory
+
+        _, schedule_id, _, schedule = await schedule_inputs()
+        schedule.cron_expression = "0 9 * * *"
+        schedule.next_run_at = datetime(2026, 1, 1, 9, 0)
+        await db_session.commit()
+
+        with patch("app.services.schedule_service.get_fresh_driver", AsyncMock()) as factory:
+            outcome = await ScheduleService(db_session).execute_schedule(
+                schedule, now=datetime(2026, 1, 3, 12, 0)
+            )
+
+        factory.assert_not_awaited()
+        assert outcome["skipped"] is True
+        assert outcome["missed_count"] == 3  # Jan 1, 2, 3 at 09:00 UTC
+        stored = await db_session.get(ServerSchedule, schedule_id, populate_existing=True)
+        assert stored.missed_count == 3
+        assert stored.next_run_at == datetime(2026, 1, 4, 9, 0)
+        assert stored.last_outcome == "skipped"
+        runs = (
+            await db_session.scalars(
+                select(ScheduleRunHistory).where(ScheduleRunHistory.schedule_id == schedule_id)
+            )
+        ).all()
+        assert len(runs) == 1
+        assert runs[0].outcome == "skipped"
+        assert runs[0].reason_code == "misfire"
+        assert runs[0].missed_count == 3
+
+    @pytest.mark.asyncio
+    async def test_failure_backs_off_instead_of_refiring_next_tick(
+        self, db_session, schedule_inputs
+    ):
+        from types import SimpleNamespace
+
+        from sqlalchemy import select
+
+        from app.models.schedule_run_history import ScheduleRunHistory
+        from app.services.server_launch_service import LaunchError
+
+        _, schedule_id, _, schedule = await schedule_inputs()
+        runtime = SimpleNamespace(close=AsyncMock())
+        lifecycle = Mock(start=AsyncMock(side_effect=LaunchError("launch_in_progress", 409)))
+        before = datetime.now(UTC).replace(tzinfo=None)
+        with (
+            patch(
+                "app.services.schedule_service.get_fresh_driver", AsyncMock(return_value=runtime)
+            ),
+            patch("app.services.schedule_service.ServerLifecycleService", return_value=lifecycle),
+        ):
+            outcome = await ScheduleService(db_session).execute_schedule(schedule)
+
+        assert outcome == {"success": False, "error": "launch_in_progress"}
+        stored = await db_session.get(ServerSchedule, schedule_id, populate_existing=True)
+        assert stored.consecutive_failures == 1
+        assert stored.next_run_at >= before + timedelta(seconds=299)
+        assert stored.last_outcome == "failed"
+        # The 60s scheduler tick must not select it again.
+        assert await ScheduleService(db_session).get_due_schedules() == []
+        runs = (
+            await db_session.scalars(
+                select(ScheduleRunHistory).where(ScheduleRunHistory.schedule_id == schedule_id)
+            )
+        ).all()
+        assert [(r.outcome, r.reason_code) for r in runs] == [("failed", "launch_in_progress")]
+
+    @pytest.mark.asyncio
+    async def test_success_resets_failures_and_records_fired(self, db_session, schedule_inputs):
+        from types import SimpleNamespace
+
+        _, schedule_id, _, schedule = await schedule_inputs()
+        schedule.consecutive_failures = 3
+        await db_session.commit()
+        runtime = SimpleNamespace(close=AsyncMock())
+        lifecycle = Mock(start=AsyncMock(return_value=SimpleNamespace(container_id="c1")))
+        with (
+            patch(
+                "app.services.schedule_service.get_fresh_driver", AsyncMock(return_value=runtime)
+            ),
+            patch("app.services.schedule_service.ServerLifecycleService", return_value=lifecycle),
+            patch("app.services.schedule_service.broadcast_server_status_change", AsyncMock()),
+        ):
+            outcome = await ScheduleService(db_session).execute_schedule(schedule)
+
+        assert outcome["success"] is True
+        stored = await db_session.get(ServerSchedule, schedule_id, populate_existing=True)
+        assert stored.consecutive_failures == 0
+        assert stored.last_outcome == "fired"
+        assert stored.last_error is None
+        runs = await ScheduleService(db_session).list_run_history(
+            str(schedule_id), str(stored.user_id)
+        )
+        assert runs[0]["outcome"] == "fired"
+
+    @pytest.mark.asyncio
+    async def test_history_retention_is_capped_per_schedule(self, db_session, schedule_inputs):
+        from sqlalchemy import func, select
+
+        from app.models.schedule_run_history import ScheduleRunHistory
+        from app.services.schedule_history_service import (
+            HISTORY_RETENTION_PER_SCHEDULE,
+            record_schedule_run,
+        )
+
+        _, schedule_id, owner_id, schedule = await schedule_inputs()
+        base = datetime(2026, 1, 1, 0, 0)
+        for index in range(HISTORY_RETENTION_PER_SCHEDULE + 5):
+            await record_schedule_run(
+                db_session,
+                schedule_kind="server",
+                schedule_id=schedule_id,
+                user_id=owner_id,
+                outcome="fired",
+                occurrence_at=base + timedelta(minutes=index),
+                evaluated_at=base + timedelta(minutes=index),
+            )
+        total = await db_session.scalar(
+            select(func.count())
+            .select_from(ScheduleRunHistory)
+            .where(ScheduleRunHistory.schedule_id == schedule_id)
+        )
+        assert total == HISTORY_RETENTION_PER_SCHEDULE

@@ -15,6 +15,7 @@ import {
 import { DataTable } from '../data/data-table'
 import { useIsDesktopViewport } from '../../hooks/use-is-desktop'
 import { Button } from '../ui/button'
+import { Checkbox } from '../ui/checkbox'
 import { AdminJobStatusPills } from './job-status'
 import {
   adminJobCleanupStateLabel,
@@ -32,8 +33,9 @@ import {
   sanitizeAdminJobEntry,
   shortAdminJobReference,
 } from '../../lib/admin-jobs'
+import { useMemo, useState } from 'react'
 import type { AdminJobEntry } from '../../types/admin-jobs'
-import type { ColumnDef } from '@tanstack/react-table'
+import type { ColumnDef, RowSelectionState } from '@tanstack/react-table'
 
 interface AdminJobsTableProps {
   entries: AdminJobEntry[]
@@ -52,6 +54,7 @@ interface AdminJobsTableProps {
   onRetry?: () => void
   onCancel?: (entry: AdminJobEntry) => void
   onReconcile?: (entry: AdminJobEntry) => void
+  onBulkCancel?: (entries: AdminJobEntry[]) => void
   density?: 'compact' | 'comfortable'
 }
 
@@ -61,6 +64,12 @@ function JobIdentityCell({ entry }: { entry: AdminJobEntry }) {
       <div className="font-mono text-[11px] text-foreground">
         Job {shortAdminJobReference(entry.id)}
       </div>
+      {((entry.attempt_number ?? 1) > 1 || entry.group_id) && (
+        <div className="text-muted-foreground">
+          {(entry.attempt_number ?? 1) > 1 ? `Attempt ${entry.attempt_number}` : null}
+          {entry.group_id ? ' · Sweep member' : null}
+        </div>
+      )}
       <div className="text-muted-foreground">Created {adminJobCreatedLabel(entry.created_at)}</div>
       <div className="text-muted-foreground">
         Updated {adminJobTimestampLabel(entry.updated_at)}
@@ -335,10 +344,36 @@ export function AdminJobsTable({
   onRetry,
   onCancel,
   onReconcile,
+  onBulkCancel,
   density = 'comfortable',
 }: AdminJobsTableProps) {
   const isDesktop = useIsDesktopViewport()
   const items = entries.map(sanitizeAdminJobEntry)
+  const [rowSelection, setRowSelection] = useState<RowSelectionState>({})
+  const selectedCancellable = useMemo(
+    () =>
+      items.filter(
+        (entry) => entry.can_cancel && (rowSelection[entry.id || 'unknown-job'] ?? false)
+      ),
+    [items, rowSelection]
+  )
+  const bulkActions =
+    canManage && onBulkCancel && selectedCancellable.length > 0
+      ? [
+          {
+            label: 'Cancel selected',
+            icon: <Ban className="h-4 w-4" />,
+            variant: 'destructive' as const,
+            onClick: (_ids: string[]) => {
+              const cancellable = items.filter(
+                (e) => e.can_cancel && selectedCancellable.includes(e)
+              )
+              if (cancellable.length > 0) onBulkCancel(cancellable)
+              setRowSelection({})
+            },
+          },
+        ]
+      : undefined
 
   if (isError) {
     return (
@@ -397,6 +432,29 @@ export function AdminJobsTable({
     },
   ]
 
+  if (canManage && onBulkCancel) {
+    columns.unshift({
+      id: 'select',
+      header: ({ table }) => (
+        <Checkbox
+          checked={table.getIsAllPageRowsSelected()}
+          aria-label="Select all cancellable jobs"
+          onChange={(checked) => table.toggleAllPageRowsSelected(checked)}
+        />
+      ),
+      cell: ({ row }) => (
+        <Checkbox
+          checked={row.getIsSelected()}
+          disabled={!row.original.can_cancel}
+          aria-label={`Select job ${shortAdminJobReference(row.original.id)} for bulk cancel`}
+          onChange={(checked) => row.toggleSelected(checked)}
+        />
+      ),
+      enableSorting: false,
+      size: 40,
+    })
+  }
+
   if (canManage && (onCancel || onReconcile)) {
     columns.push({
       id: 'action',
@@ -417,7 +475,7 @@ export function AdminJobsTable({
       page={page}
       limit={limit}
       sorting={[]}
-      rowSelection={{}}
+      rowSelection={rowSelection}
       columnFilters={[]}
       columnVisibility={{}}
       globalFilter=""
@@ -425,7 +483,8 @@ export function AdminJobsTable({
       onPageChange={onPageChange}
       onLimitChange={onLimitChange}
       onSortingChange={() => undefined}
-      onRowSelectionChange={() => undefined}
+      onRowSelectionChange={setRowSelection}
+      bulkActions={bulkActions}
       onColumnFiltersChange={() => undefined}
       onColumnVisibilityChange={() => undefined}
       onGlobalFilterChange={() => undefined}
@@ -440,7 +499,7 @@ export function AdminJobsTable({
           onReconcile={canManage ? onReconcile : undefined}
         />
       )}
-      enableRowSelection={false}
+      enableRowSelection={canManage && !!onBulkCancel}
       defaultMobileView={!isDesktop}
       density={density}
     />

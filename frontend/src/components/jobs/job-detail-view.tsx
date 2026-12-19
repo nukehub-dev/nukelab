@@ -10,12 +10,16 @@ import {
   Clock,
   Copy as CopyIcon,
   Cpu,
+  Download,
+  FolderOpen,
   HardDrive,
   Info,
+  KeyRound,
   Layers,
   MemoryStick,
   Play,
   RefreshCw,
+  Repeat,
   ScrollText,
   ShieldAlert,
   Terminal,
@@ -23,9 +27,11 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react'
-import { ApiError } from '../../lib/api'
+import { ApiError, api } from '../../lib/api'
 import {
   canCancelJob,
+  declaredOutputFileName,
+  declaredOutputFolder,
   formatJobCredits,
   jobErrorMessage,
   jobOutcomeLabel,
@@ -36,7 +42,10 @@ import {
   jobStateLabel,
 } from '../../lib/batch-job'
 import { cn, formatBytes, formatDate, formatDuration } from '../../lib/utils'
+import { useState } from 'react'
 import { useCancelJob, useJobCapabilities, useJobDetail } from '../../hooks/use-jobs'
+import { canCloneJob, jobCloneBlockReason, jobInitialValuesFromDetail } from '../../lib/batch-job'
+import { NewJobDialog } from './new-job-dialog'
 import { usePageGuard } from '../../hooks/use-page-guard'
 import { useAuthStore, PERMISSIONS } from '../../stores/auth-store'
 import { useToastStore } from '../../stores/toast-store'
@@ -165,12 +174,17 @@ function OutcomeCard({
   canCancel,
   cancelPending,
   onCancel,
+  onClone,
+  canSubmit = false,
 }: {
   job: JobDetail
   canCancel: boolean
   cancelPending: boolean
   onCancel: () => void
+  onClone?: () => void
+  canSubmit?: boolean
 }) {
+  const cloneBlocked = jobCloneBlockReason(job)
   const reason = job.reason_message || jobReasonCopy(job.reason_code)
   const result = job.result
   return (
@@ -184,6 +198,19 @@ function OutcomeCard({
             </h2>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {onClone && (
+              <Button
+                variant="outline"
+                size="sm"
+                data-testid="job-submit-again"
+                disabled={!canSubmit || !canCloneJob(job)}
+                aria-describedby={cloneBlocked ? 'job-clone-blocked' : undefined}
+                onClick={onClone}
+              >
+                <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                Submit again
+              </Button>
+            )}
             {canCancel && (
               <Button
                 variant="outline"
@@ -198,6 +225,11 @@ function OutcomeCard({
               </Button>
             )}
           </div>
+          {cloneBlocked && (
+            <p id="job-clone-blocked" role="status" className="mt-2 text-xs text-amber-400">
+              {cloneBlocked}
+            </p>
+          )}
         </div>
 
         <p className="mt-2 max-w-3xl text-sm text-muted-foreground">
@@ -355,6 +387,13 @@ function PlanSection({ job }: { job: JobDetail }) {
         <DetailField label="Maximum runtime">
           {formatDuration(job.limits.max_runtime_seconds)}
         </DetailField>
+        {(job.reserved_gpu ?? 0) > 0 && (
+          <DetailField label="Reserved GPU">
+            {(job.reserved_gpu_devices ?? []).length > 0
+              ? `${job.reserved_gpu} × ${(job.reserved_gpu_devices ?? []).join(', ')}`
+              : `${job.reserved_gpu} GPU`}
+          </DetailField>
+        )}
         <DetailField label="Plan ID" mono>
           <CopyableValue value={job.plan.id} label="Copy plan ID" />
         </DetailField>
@@ -364,8 +403,37 @@ function PlanSection({ job }: { job: JobDetail }) {
 }
 
 function VolumeSection({ job }: { job: JobDetail }) {
+  const inputs = job.input_volumes ?? []
   return (
-    <DetailSection title="Output volume" icon={HardDrive}>
+    <DetailSection title="Volumes" icon={HardDrive}>
+      {inputs.length > 0 && (
+        <div className="mb-4">
+          <p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
+            Read-only input mounts
+          </p>
+          <ul className="mt-2 space-y-1.5" aria-label="Read-only input mounts">
+            {inputs.map((input) => (
+              <li
+                key={`${input.volume_id}-${input.mount_path}`}
+                className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-border/50 bg-surface/50 px-2.5 py-1.5"
+              >
+                <span className="text-sm font-medium">{input.display_name}</span>
+                <code className="font-mono text-xs text-muted-foreground">/{input.mount_path}</code>
+                <span className="text-xs text-muted-foreground">{input.visibility}</span>
+                {!input.available && (
+                  <span role="status" className="text-xs text-amber-400">
+                    No longer available
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+          <p className="mt-2 text-xs text-muted-foreground">
+            Inputs were mounted read-only for the duration of the job; access was rechecked at
+            admission.
+          </p>
+        </div>
+      )}
       {job.volume ? (
         <div className="space-y-3">
           <p className="text-sm font-medium">{job.volume.display_name}</p>
@@ -376,6 +444,13 @@ function VolumeSection({ job }: { job: JobDetail }) {
           {job.volume.available ? (
             <Link
               to="/volumes"
+              search={{
+                volume: job.volume.id,
+                path:
+                  (job.declared_outputs ?? []).length > 0
+                    ? declaredOutputFolder(job.declared_outputs[0]) || undefined
+                    : undefined,
+              }}
               className="inline-flex items-center gap-1.5 text-sm font-medium text-primary underline-offset-4 hover:underline"
             >
               Open output volume
@@ -391,6 +466,131 @@ function VolumeSection({ job }: { job: JobDetail }) {
       ) : (
         <p className="text-sm text-muted-foreground">No output volume is recorded for this job.</p>
       )}
+    </DetailSection>
+  )
+}
+
+function OutputsSection({ job }: { job: JobDetail }) {
+  const declared = job.declared_outputs ?? []
+  const evidenceByPath = new Map((job.output_evidence ?? []).map((item) => [item.path, item]))
+  const volumeId = job.volume?.id
+  const volumeAvailable = job.volume?.available === true && !!volumeId
+  const [downloadingPath, setDownloadingPath] = useState<string | null>(null)
+
+  const downloadOutput = async (path: string) => {
+    if (!volumeId) return
+    setDownloadingPath(path)
+    try {
+      await api.download(
+        `/volumes/${volumeId}/download?path=${encodeURIComponent(path)}`,
+        declaredOutputFileName(path)
+      )
+    } catch (error) {
+      useToastStore.getState().addToast({
+        type: 'error',
+        title: 'Download failed',
+        message: error instanceof Error ? error.message : 'Unknown error',
+        duration: 8000,
+      })
+    } finally {
+      setDownloadingPath(null)
+    }
+  }
+
+  return (
+    <DetailSection title="Declared outputs" icon={FolderOpen}>
+      {declared.length === 0 ? (
+        <p className="text-sm text-muted-foreground">
+          No outputs were declared for this job. Files under{' '}
+          <code className="font-mono">/work</code> are still on the output volume.
+        </p>
+      ) : (
+        <div className="space-y-2">
+          <p className="text-xs text-muted-foreground">
+            Paths are relative to <code className="font-mono">/work</code>. Existence and size are
+            recorded when the job reaches a proven terminal result.
+          </p>
+          <ul className="space-y-1.5" aria-label="Declared output files">
+            {declared.map((path) => {
+              const evidence = evidenceByPath.get(path)
+              const folder = declaredOutputFolder(path)
+              return (
+                <li
+                  key={path}
+                  className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-border/50 bg-surface/50 px-2.5 py-1.5"
+                >
+                  <code className="min-w-0 break-all font-mono text-xs">{path}</code>
+                  {evidence ? (
+                    evidence.exists ? (
+                      <span className="text-xs text-emerald-400">
+                        {evidence.size_bytes !== null
+                          ? formatBytes(evidence.size_bytes)
+                          : 'Present'}
+                      </span>
+                    ) : (
+                      <span role="status" className="text-xs text-amber-400">
+                        Missing
+                      </span>
+                    )
+                  ) : (
+                    <span className="text-xs text-muted-foreground">Not recorded yet</span>
+                  )}
+                  {volumeAvailable && evidence?.exists && (
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1 text-xs font-medium text-primary underline-offset-4 hover:underline disabled:opacity-50"
+                      disabled={downloadingPath === path}
+                      onClick={() => void downloadOutput(path)}
+                    >
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      Download
+                    </button>
+                  )}
+                  {volumeAvailable && (
+                    <Link
+                      to="/volumes"
+                      search={{ volume: volumeId, path: folder || undefined }}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-primary underline-offset-4 hover:underline"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                      Open in volume
+                      <span className="sr-only"> folder for {path}</span>
+                    </Link>
+                  )}
+                </li>
+              )
+            })}
+          </ul>
+          {!volumeAvailable && declared.length > 0 && (
+            <p role="status" className="text-xs text-amber-400">
+              The output volume is no longer available to this account, so these files cannot be
+              downloaded here.
+            </p>
+          )}
+        </div>
+      )}
+    </DetailSection>
+  )
+}
+
+function SecretSection({ job }: { job: JobDetail }) {
+  if (!job.secret) return null
+  return (
+    <DetailSection title="Workload secret" icon={KeyRound}>
+      <dl className="space-y-3">
+        <DetailField label="Secret">
+          <span className="font-medium">{job.secret.name}</span>{' '}
+          <span className="text-muted-foreground">version {job.secret.version}</span>
+        </DetailField>
+        <DetailField label="Delivery state">{job.secret.state}</DetailField>
+        <DetailField label="Delivered to" mono>
+          /tmp/.nukelab-secret/secret
+        </DetailField>
+      </dl>
+      <p className="mt-3 text-xs text-muted-foreground">
+        Only this metadata reference is recorded. The secret value was delivered inside the runtime
+        just before start and is removed with the container.
+      </p>
     </DetailSection>
   )
 }
@@ -431,6 +631,93 @@ function CommandSection({ job }: { job: JobDetail }) {
   )
 }
 
+function AttemptsSection({ job }: { job: JobDetail }) {
+  const attempts = job.attempts ?? []
+  const policy = job.retry_policy
+  const hasChain = attempts.length > 1 || job.attempt_number > 1 || !!job.parent_id
+  if (!hasChain && !policy?.max_attempts) return null
+  const backoff =
+    policy?.backoff_base_seconds !== null && policy?.backoff_base_seconds !== undefined
+      ? `initial delay ${formatDuration(policy.backoff_base_seconds)}`
+      : 'deployment-default initial delay'
+  const cap =
+    policy?.backoff_cap_seconds !== null && policy?.backoff_cap_seconds !== undefined
+      ? `capped at ${formatDuration(policy.backoff_cap_seconds)}`
+      : 'deployment-default cap'
+  return (
+    <DetailSection title="Retry attempts" icon={Repeat}>
+      <p className="text-xs text-muted-foreground">
+        Attempt {job.attempt_number} of up to {policy?.max_attempts ?? 1} · {backoff}, {cap}.
+        Retries are separate jobs with their own billing holds; this attempt never rewrites an
+        earlier one.
+      </p>
+      {job.parent_id && (
+        <p className="mt-2 text-xs text-muted-foreground">
+          Retried from{' '}
+          <Link
+            to="/jobs/$jobId"
+            params={{ jobId: job.parent_id }}
+            className="font-medium text-primary underline-offset-4 hover:underline"
+          >
+            the previous attempt
+          </Link>
+          .
+        </p>
+      )}
+      {job.next_attempt_at && (
+        <p role="status" className="mt-2 text-xs text-muted-foreground">
+          Next attempt no earlier than {formatDate(job.next_attempt_at)}.
+        </p>
+      )}
+      {job.retry_exhausted_reason && (
+        <p role="status" className="mt-2 text-xs text-amber-400">
+          No further attempt will be spawned:{' '}
+          {jobReasonCopy(job.retry_exhausted_reason) ?? job.retry_exhausted_reason}.
+        </p>
+      )}
+      {attempts.length > 1 && (
+        <ol className="mt-3 space-y-1.5" aria-label="Attempts in this retry chain">
+          {attempts.map((attempt) => (
+            <li
+              key={attempt.id}
+              className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-border/50 bg-surface/50 px-2.5 py-1.5"
+            >
+              <Link
+                to="/jobs/$jobId"
+                params={{ jobId: attempt.id }}
+                className="text-xs font-medium text-primary underline-offset-4 hover:underline"
+              >
+                Attempt {attempt.attempt_number}
+              </Link>
+              <JobStatusPill state={attempt.state} size="sm" />
+              {attempt.exit_code !== null && (
+                <span className="text-xs text-muted-foreground">Exit {attempt.exit_code}</span>
+              )}
+              <span className="text-xs text-muted-foreground">
+                {attempt.finished_at
+                  ? `Finished ${formatDate(attempt.finished_at)}`
+                  : `Created ${formatDate(attempt.created_at)}`}
+              </span>
+              {attempt.id === job.id && (
+                <span className="text-[11px] text-muted-foreground">(this job)</span>
+              )}
+            </li>
+          ))}
+        </ol>
+      )}
+      {job.group_id && (
+        <p className="mt-2 text-xs text-muted-foreground">
+          Part of a{' '}
+          <Link to="/jobs" className="font-medium text-primary underline-offset-4 hover:underline">
+            parameter sweep group
+          </Link>
+          .
+        </p>
+      )}
+    </DetailSection>
+  )
+}
+
 function TimelineSection({ job }: { job: JobDetail }) {
   return (
     <DetailSection title="Timeline" icon={Clock}>
@@ -439,9 +726,18 @@ function TimelineSection({ job }: { job: JobDetail }) {
         <DetailField label="Updated">
           {job.updated_at ? formatDate(job.updated_at) : 'Not recorded'}
         </DetailField>
+        {job.scheduled_for && (
+          <DetailField label="Scheduled start">{formatDate(job.scheduled_for)}</DetailField>
+        )}
+        {job.activated_at && (
+          <DetailField label="Activated">{formatDate(job.activated_at)}</DetailField>
+        )}
         <DetailField label="Queue expires">
           {job.queue_expires_at ? formatDate(job.queue_expires_at) : 'No queue deadline'}
         </DetailField>
+        {job.next_attempt_at && (
+          <DetailField label="Next attempt">{formatDate(job.next_attempt_at)}</DetailField>
+        )}
         <DetailField label="Started">
           {job.started_at ? formatDate(job.started_at) : 'Not started'}
         </DetailField>
@@ -464,6 +760,8 @@ export function JobDetailView({ jobId }: { jobId: string }) {
   const detailEnabled = capabilities.data?.enabled === true
   const job = useJobDetail(jobId, detailEnabled)
   const cancelJob = useCancelJob()
+  const [cloneOpen, setCloneOpen] = useState(false)
+  const [cloneSession, setCloneSession] = useState(0)
   const { confirm, dialog } = useConfirmDialog()
 
   if (!allowed) return null
@@ -602,7 +900,25 @@ export function JobDetailView({ jobId }: { jobId: string }) {
             canCancel={canWrite && canCancelJob(job.data)}
             cancelPending={cancelJob.isPending}
             onCancel={() => void requestCancel(job.data!)}
+            canSubmit={canWrite && capabilities.data?.can_submit === true}
+            onClone={
+              canWrite
+                ? () => {
+                    setCloneSession((session) => session + 1)
+                    setCloneOpen(true)
+                  }
+                : undefined
+            }
           />
+          {capabilities.data && (
+            <NewJobDialog
+              key={`${ownerId ?? 'signed-out'}:${cloneSession}:${job.data.id}`}
+              open={cloneOpen}
+              onOpenChange={setCloneOpen}
+              capabilities={capabilities.data}
+              initialValues={jobInitialValuesFromDetail(job.data)}
+            />
+          )}
 
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
             <span className="inline-flex items-center gap-1">
@@ -630,10 +946,14 @@ export function JobDetailView({ jobId }: { jobId: string }) {
             </Button>
           </div>
 
+          <AttemptsSection job={job.data} />
+
           <div className="grid gap-4 lg:grid-cols-2">
             <EnvironmentSection job={job.data} />
             <PlanSection job={job.data} />
             <VolumeSection job={job.data} />
+            <SecretSection job={job.data} />
+            <OutputsSection job={job.data} />
             <TimelineSection job={job.data} />
           </div>
 

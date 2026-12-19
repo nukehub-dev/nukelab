@@ -44,6 +44,8 @@ describe('owner job cache isolation', () => {
     expect(keys.list('first', 'active')).not.toEqual(keys.list('second', 'active'))
     expect(keys.list('owner', 'active')).not.toEqual(keys.list('owner', 'history'))
     expect(keys.detail('owner', 'job-1')).not.toEqual(keys.logs('owner', 'job-1'))
+    expect(keys.templates('first')).not.toEqual(keys.templates('second'))
+    expect(keys.template('owner', 'template-1')).not.toEqual(keys.templates('owner'))
   })
 
   it('removes the old owner cache on account switch', () => {
@@ -56,8 +58,10 @@ describe('owner job cache isolation', () => {
       keys.logs('first', 'job-1'),
     ]
     first.forEach((key) => client.setQueryData(key, { private: 'first owner' }))
+    client.setQueryData(keys.templates('first'), { private: 'first owner templates' })
     state.getState().setUser(owner('second'))
     first.forEach((key) => expect(client.getQueryData(key)).toBeUndefined())
+    expect(client.getQueryData(keys.templates('first'))).toBeUndefined()
     expect(client.getQueryData(keys.list('second', 'all'))).toBeUndefined()
   })
 

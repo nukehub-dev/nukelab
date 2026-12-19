@@ -121,6 +121,38 @@ export function useUpdateVolume() {
   })
 }
 
+export interface VolumeUploadResponse {
+  message: string
+  name: string
+  path: string
+  size_bytes: number
+  size: number
+}
+
+export function useUploadVolumeFile() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: async ({
+      volumeId,
+      path,
+      file,
+    }: {
+      volumeId: string
+      path: string
+      file: File
+    }) => {
+      const formData = new FormData()
+      formData.append('file', file)
+      const query = path ? `?path=${encodeURIComponent(path)}` : ''
+      return api.upload<VolumeUploadResponse>(`/volumes/${volumeId}/files${query}`, formData)
+    },
+    onSuccess: (_, variables) => {
+      queryClient.invalidateQueries({ queryKey: ['volume-files', variables.volumeId] })
+      queryClient.invalidateQueries({ queryKey: ['volumes'] })
+    },
+  })
+}
+
 export function useDeleteVolumeFile() {
   const queryClient = useQueryClient()
   return useMutation({

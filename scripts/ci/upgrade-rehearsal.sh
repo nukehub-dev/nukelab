@@ -18,10 +18,16 @@
 # multi-word command) wins over detection; the resolved executable/version is
 # recorded in summary.env.
 #
-# The release rehearsal is strict by default. REHEARSAL_STRICT=true requires
-# the shipped nukelabctl path for doctor --pre-upgrade, db-migrate and
-# doctor --post-upgrade; a skip, fallback or failure fails the rehearsal.
-# REHEARSAL_STRICT=false is a diagnostic mode for local debugging only.
+# The release rehearsal is strict by default. REHEARSAL_STRICT=true drives
+# the shipped `./nukelabctl upgrade` controller (foreground, private record
+# directory under the work directory) for the whole forward cutover; a skip,
+# fallback to the hand-stepped path, or failure fails the rehearsal. The
+# controller pre-stages pinned local images through the harness retagging, so
+# its stage pull/build is skipped via NUKELAB_UPGRADE_SKIP_STAGE_UPDATE while
+# its local candidate verification still runs. REHEARSAL_STRICT=false keeps
+# the older hand-stepped diagnostic path for local debugging only; the
+# controller fault injections (session-loss, migration-kill, writer-failure)
+# require the strict path because they drive real controller attempts.
 #
 # Inputs:
 #   REHEARSAL_PROJECT                    Compose project (default: generated)
@@ -30,15 +36,30 @@
 #   REHEARSAL_PREVIOUS_FRONTEND_IMAGE    Previous frontend image or image ID
 #   REHEARSAL_CANDIDATE_BACKEND_IMAGE    Candidate backend image or image ID
 #   REHEARSAL_CANDIDATE_FRONTEND_IMAGE   Candidate frontend image or image ID
-#   REHEARSAL_PREVIOUS_VERSION           Default: 2.4.0
-#   REHEARSAL_CANDIDATE_VERSION          Candidate release version
+#   REHEARSAL_PREVIOUS_VERSION           Default: 2.4.1
+#   REHEARSAL_CANDIDATE_VERSION          Candidate release version (default: 2.5.0)
 #   REHEARSAL_BASELINE_REVISION          Default: 0af8d939f206
-#   REHEARSAL_EXPECTED_HEAD              Default: d42cf30ea917
+#   REHEARSAL_PREVIOUS_HEAD              Previous release Alembic head (default: d42cf30ea917)
+#   REHEARSAL_EXPECTED_HEAD              Candidate Alembic head (default: c21f9e8a7b42)
+#   REHEARSAL_UPGRADE_TIMEOUT_SECONDS    Shipped-controller forward bound (default: 1800)
 #   REHEARSAL_INJECT                     Comma list: missing-home,
 #                                        transient-ingress, failed-startup,
-#                                        interrupted. Persisted maintenance,
-#                                        private clearing and public recovery
-#                                        are always exercised.
+#                                        interrupted, session-loss,
+#                                        migration-kill, writer-failure.
+#                                        Persisted maintenance, private
+#                                        clearing and public recovery are
+#                                        always exercised. The controller
+#                                        injections run as bounded attempts
+#                                        inside the strict forward phase:
+#                                        writer-failure poisons the candidate
+#                                        backend and expects the migrate gate
+#                                        to fail closed, migration-kill
+#                                        SIGKILLs Alembic mid-migration and
+#                                        requires agreement-checked resume,
+#                                        and session-loss launches the
+#                                        controller detached and SIGHUPs the
+#                                        launcher (SSH loss) while the job
+#                                        must survive and complete.
 #
 # Additional controls:
 #   COMPOSE                              Optional Compose path or command
@@ -75,10 +96,12 @@ REHEARSAL_PREVIOUS_BACKEND_IMAGE="${REHEARSAL_PREVIOUS_BACKEND_IMAGE:-}"
 REHEARSAL_PREVIOUS_FRONTEND_IMAGE="${REHEARSAL_PREVIOUS_FRONTEND_IMAGE:-}"
 REHEARSAL_CANDIDATE_BACKEND_IMAGE="${REHEARSAL_CANDIDATE_BACKEND_IMAGE:-}"
 REHEARSAL_CANDIDATE_FRONTEND_IMAGE="${REHEARSAL_CANDIDATE_FRONTEND_IMAGE:-}"
-REHEARSAL_PREVIOUS_VERSION="${REHEARSAL_PREVIOUS_VERSION:-2.4.0}"
-REHEARSAL_CANDIDATE_VERSION="${REHEARSAL_CANDIDATE_VERSION:-2.4.1}"
+REHEARSAL_PREVIOUS_VERSION="${REHEARSAL_PREVIOUS_VERSION:-2.4.1}"
+REHEARSAL_CANDIDATE_VERSION="${REHEARSAL_CANDIDATE_VERSION:-2.5.0}"
 REHEARSAL_BASELINE_REVISION="${REHEARSAL_BASELINE_REVISION:-0af8d939f206}"
-REHEARSAL_EXPECTED_HEAD="${REHEARSAL_EXPECTED_HEAD:-d42cf30ea917}"
+REHEARSAL_PREVIOUS_HEAD="${REHEARSAL_PREVIOUS_HEAD:-d42cf30ea917}"
+REHEARSAL_EXPECTED_HEAD="${REHEARSAL_EXPECTED_HEAD:-c21f9e8a7b42}"
+REHEARSAL_UPGRADE_TIMEOUT_SECONDS="${REHEARSAL_UPGRADE_TIMEOUT_SECONDS:-1800}"
 REHEARSAL_INJECT="${REHEARSAL_INJECT:-}"
 
 REHEARSAL_FRESH_INSTALL="${REHEARSAL_FRESH_INSTALL:-false}"
@@ -121,9 +144,16 @@ BASE_OVERLAY=""
 IMAGES_OVERLAY=""
 PGBOUNCER_OVERLAY=""
 COMPAT_OVERLAY=""
+WRITER_FAILURE_OVERLAY=""
+WRITER_POISON_ACTIVE=false
 TRAEFIK_CONFIG=""
 STATE_FILE=""
 EVIDENCE_DIR=""
+UPGRADE_RECORD_DIR=""
+REHEARSAL_UPGRADE_SKIP_STAGE_UPDATE=false
+FALLBACK_MODE=""
+FALLBACK_CHECKPOINT_PATH=""
+FALLBACK_CHECKPOINT_STAMP=""
 CHECKPOINT_FILE=""
 FIXTURE_VOLUME=""
 PINNED_PREVIOUS_BACKEND=""
@@ -161,10 +191,12 @@ REHEARSAL_PROJECT and REHEARSAL_WORK_DIR. Run all phases from the checkout.
 Phases:
   prepare   Render isolation files, create the baseline schema and fixtures,
             start the previous stack, and record the outage baseline.
-  forward   Take a checkpoint, migrate to REHEARSAL_EXPECTED_HEAD, start the
-            candidate images, and run the post-upgrade verifier.
-  fallback  Switch back to the previous images on the same schema without a
-            database restore and prove fixture writes survive.
+  forward   Drive the shipped ./nukelabctl upgrade controller (strict mode)
+            to REHEARSAL_EXPECTED_HEAD, then run harness verifications.
+  fallback  When previous/candidate heads differ, restore the controller
+            checkpoint (--stamp) and boot previous images; when heads match,
+            switch images only on the live schema. Prove fixture writes
+            survive (restore path: post-checkpoint DB writes are discarded).
   verify    Validate summary.env/summary.json and the live state when present.
   cleanup   Remove only resources owned by the rehearsal project.
   all       prepare, forward, fallback, verify.
@@ -176,14 +208,21 @@ Inputs:
   REHEARSAL_PREVIOUS_FRONTEND_IMAGE    Previous frontend image or image ID
   REHEARSAL_CANDIDATE_BACKEND_IMAGE    Candidate backend image or image ID
   REHEARSAL_CANDIDATE_FRONTEND_IMAGE   Candidate frontend image or image ID
-  REHEARSAL_PREVIOUS_VERSION           Default: 2.4.0
-  REHEARSAL_CANDIDATE_VERSION          Candidate release version
+  REHEARSAL_PREVIOUS_VERSION           Default: 2.4.1
+  REHEARSAL_CANDIDATE_VERSION          Candidate release version (default: 2.5.0)
   REHEARSAL_BASELINE_REVISION          Default: 0af8d939f206
-  REHEARSAL_EXPECTED_HEAD              Default: d42cf30ea917
+  REHEARSAL_PREVIOUS_HEAD              Default: d42cf30ea917
+  REHEARSAL_EXPECTED_HEAD              Default: c21f9e8a7b42
+  REHEARSAL_UPGRADE_TIMEOUT_SECONDS    Default: 1800
   REHEARSAL_INJECT                     missing-home, transient-ingress,
-                                       failed-startup, interrupted
+                                       failed-startup, interrupted,
+                                       session-loss, migration-kill,
+                                       writer-failure
                                        (persisted maintenance, private clearing
-                                       and public recovery always run)
+                                       and public recovery always run; the
+                                       controller injections require strict
+                                       mode and sequence bounded controller
+                                       attempts inside the forward phase)
 
 Controls:
   COMPOSE                              Compose path or multi-word command
@@ -375,9 +414,11 @@ _resolve_identity() {
     IMAGES_OVERLAY="$WORK_DIR/compose.rehearsal-images.yml"
     PGBOUNCER_OVERLAY="$WORK_DIR/compose.rehearsal-pgbouncer.yml"
     COMPAT_OVERLAY="$WORK_DIR/compose.rehearsal-worker.yml"
+    WRITER_FAILURE_OVERLAY="$WORK_DIR/compose.rehearsal-writer-failure.yml"
     TRAEFIK_CONFIG="$WORK_DIR/traefik/traefik.yml"
     STATE_FILE="$WORK_DIR/.nukelab-state.sh"
     EVIDENCE_DIR="$WORK_DIR/evidence"
+    UPGRADE_RECORD_DIR="$WORK_DIR/upgrade-record"
     SETTINGS_KEYS_DIR="$WORK_DIR/settings-keys"
     FIXTURE_VOLUME="$PROJECT-fixture-data"
     DIRECT_DATABASE_URL="postgresql+asyncpg://${DB_USER}:${DB_PASSWORD}@postgres:5432/${DB_NAME}"
@@ -414,7 +455,10 @@ _init_summary() {
     _summary_set REHEARSAL_PREVIOUS_VERSION "$REHEARSAL_PREVIOUS_VERSION"
     _summary_set REHEARSAL_CANDIDATE_VERSION "$REHEARSAL_CANDIDATE_VERSION"
     _summary_set REHEARSAL_BASELINE_REVISION "$REHEARSAL_BASELINE_REVISION"
+    _summary_set REHEARSAL_PREVIOUS_HEAD "$REHEARSAL_PREVIOUS_HEAD"
     _summary_set REHEARSAL_EXPECTED_HEAD "$REHEARSAL_EXPECTED_HEAD"
+    _summary_set REHEARSAL_UPGRADE_RECORD_DIR "$UPGRADE_RECORD_DIR"
+    _summary_set REHEARSAL_UPGRADE_TIMEOUT_SECONDS "$REHEARSAL_UPGRADE_TIMEOUT_SECONDS"
     _summary_set REHEARSAL_INJECT "$REHEARSAL_INJECT"
     _summary_set REHEARSAL_FRESH_INSTALL "$REHEARSAL_FRESH_INSTALL"
     _summary_set REHEARSAL_OLDER_SCHEMA_CHECK "$REHEARSAL_OLDER_SCHEMA_CHECK"
@@ -470,7 +514,10 @@ _validate_inputs() {
     _validate_version REHEARSAL_PREVIOUS_VERSION "$REHEARSAL_PREVIOUS_VERSION"
     _validate_version REHEARSAL_CANDIDATE_VERSION "$REHEARSAL_CANDIDATE_VERSION"
     _validate_revision REHEARSAL_BASELINE_REVISION "$REHEARSAL_BASELINE_REVISION"
+    _validate_revision REHEARSAL_PREVIOUS_HEAD "$REHEARSAL_PREVIOUS_HEAD"
     _validate_revision REHEARSAL_EXPECTED_HEAD "$REHEARSAL_EXPECTED_HEAD"
+    _is_positive_int "$REHEARSAL_UPGRADE_TIMEOUT_SECONDS" \
+        || die "REHEARSAL_UPGRADE_TIMEOUT_SECONDS must be a positive integer"
     _is_positive_int "$REHEARSAL_HTTP_PORT" || die "REHEARSAL_HTTP_PORT must be a positive integer"
     _is_positive_int "$REHEARSAL_HTTPS_PORT" || die "REHEARSAL_HTTPS_PORT must be a positive integer"
     _is_positive_int "$REHEARSAL_PGBOUNCER_PORT" || die "REHEARSAL_PGBOUNCER_PORT must be a positive integer"
@@ -519,7 +566,7 @@ _validate_inputs() {
         injection="${injection//[[:space:]]/}"
         [ -n "$injection" ] || continue
         case "$injection" in
-            missing-home | transient-ingress | failed-startup | interrupted) ;;
+            missing-home | transient-ingress | failed-startup | interrupted | session-loss | migration-kill | writer-failure) ;;
             maintenance)
                 warn "REHEARSAL_INJECT=maintenance is always exercised; the cold-start/private-clear scenario runs in every forward phase"
                 ;;
@@ -619,6 +666,9 @@ _compose_overlays_arg() {
     if [ "$COMPAT_ACTIVE" = "true" ]; then
         overlays+=("$COMPAT_OVERLAY")
     fi
+    if [ "$WRITER_POISON_ACTIVE" = "true" ]; then
+        overlays+=("$WRITER_FAILURE_OVERLAY")
+    fi
     local IFS=' '
     printf '%s\n' "${overlays[*]}"
 }
@@ -639,6 +689,9 @@ _compose() {
         args+=(-f "$COMPAT_OVERLAY")
     fi
     args+=(-f "$IMAGES_OVERLAY")
+    if [ "$WRITER_POISON_ACTIVE" = "true" ]; then
+        args+=(-f "$WRITER_FAILURE_OVERLAY")
+    fi
     if [ -n "$EVIDENCE_DIR" ] && [ -d "$EVIDENCE_DIR" ]; then
         printf '%s %s\n' "$COMPOSE_CMD" "${1:-}" >> "$EVIDENCE_DIR/compose-invocations.log"
     fi
@@ -1103,12 +1156,52 @@ _image_alembic_heads() {
 _require_image_head() {
     local image="$1"
     local label="$2"
+    local expected="${3:-$REHEARSAL_EXPECTED_HEAD}"
     local heads
     heads="$(_image_alembic_heads "$image")"
-    if [ "$heads" != "$REHEARSAL_EXPECTED_HEAD" ]; then
-        die "${label} backend image does not expose exactly head ${REHEARSAL_EXPECTED_HEAD}; observed: ${heads:-none}"
+    if [ "$heads" != "$expected" ]; then
+        die "${label} backend image does not expose exactly head ${expected}; observed: ${heads:-none}"
     fi
     ok "${label} Alembic head: ${heads}"
+}
+
+# Image-only fallback is only valid when both releases share one Alembic
+# head. Differing heads require restoring the forward checkpoint.
+_rehearsal_fallback_mode() {
+    local previous_head="$1"
+    local candidate_head="$2"
+    if [ -n "$previous_head" ] && [ "$previous_head" = "$candidate_head" ]; then
+        printf 'image-only\n'
+    else
+        printf 'checkpoint-restore\n'
+    fi
+}
+
+_expected_live_revision() {
+    case "$CURRENT_PHASE" in
+        forward)
+            printf '%s\n' "$REHEARSAL_EXPECTED_HEAD"
+            ;;
+        fallback)
+            local mode=""
+            if [ -n "$SUMMARY_ENV" ] && [ -f "$SUMMARY_ENV" ]; then
+                mode="$(_summary_get REHEARSAL_FALLBACK_MODE || true)"
+            fi
+            [ -n "$mode" ] || mode="${FALLBACK_MODE:-}"
+            if [ "$mode" = "checkpoint-restore" ]; then
+                local previous_head=""
+                if [ -n "$SUMMARY_ENV" ] && [ -f "$SUMMARY_ENV" ]; then
+                    previous_head="$(_summary_get REHEARSAL_PREVIOUS_HEAD || true)"
+                fi
+                printf '%s\n' "${previous_head:-$REHEARSAL_PREVIOUS_HEAD}"
+            else
+                printf '%s\n' "$REHEARSAL_EXPECTED_HEAD"
+            fi
+            ;;
+        *)
+            printf '%s\n' "$REHEARSAL_EXPECTED_HEAD"
+            ;;
+    esac
 }
 
 _require_candidate_head() {
@@ -1217,6 +1310,14 @@ _run_older_schema_check() {
         return 0
     }
     say "Optional older-schema check: ${REHEARSAL_BASELINE_REVISION} -> ${REHEARSAL_EXPECTED_HEAD} in a scratch database"
+    # The scratch upgrade to the candidate head needs the candidate images
+    # when the heads differ; prepare switches back to the previous tag for
+    # the baseline stack afterwards.
+    if [ "$REHEARSAL_PREVIOUS_HEAD" != "$REHEARSAL_EXPECTED_HEAD" ]; then
+        [ -n "$REHEARSAL_CANDIDATE_BACKEND_IMAGE" ] \
+            || die "REHEARSAL_OLDER_SCHEMA_CHECK in a schema-changing rehearsal requires REHEARSAL_CANDIDATE_BACKEND_IMAGE for the scratch upgrade to ${REHEARSAL_EXPECTED_HEAD}"
+        _resolve_candidate_images
+    fi
     local scratch="nukelab_rehearsal_older"
     _compose exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U "$DB_USER" -d "$DB_NAME" \
         -c "DROP DATABASE IF EXISTS ${scratch}" > /dev/null
@@ -2052,6 +2153,14 @@ _ctl_retry_supported() {
     _source_grep DOCTOR_INGRESS_RETRIES
 }
 
+_ctl_upgrade_supported() {
+    # The shipped controller must expose the foreground/record-dir contract
+    # and the rehearsal stage-skip seam for pre-staged local images.
+    _source_grep 'cmd_upgrade()' \
+        && _source_grep 'NUKELAB_UPGRADE_RECORD_DIR' \
+        && _source_grep 'NUKELAB_UPGRADE_SKIP_STAGE_UPDATE'
+}
+
 _require_strict_shipped_path() {
     if ! _is_true "$REHEARSAL_STRICT"; then
         _summary_set REHEARSAL_SHIPPED_PATH diagnostic
@@ -2068,19 +2177,23 @@ _require_strict_shipped_path() {
         || die "Strict rehearsal requires nukelabctl doctor --allow-maintenance"
     _ctl_local_probe_supported \
         || die "Strict rehearsal requires nukelabctl doctor --pre-upgrade and DOCTOR_API_PROBE local support"
+    _ctl_upgrade_supported \
+        || die "Strict rehearsal requires the shipped upgrade controller (nukelabctl upgrade --foreground --record-dir with NUKELAB_UPGRADE_RECORD_DIR support)"
     _summary_set REHEARSAL_SHIPPED_PATH available
     _summary_set REHEARSAL_CTL_MODE nukelabctl
     ok "Strict shipped nukelabctl path selected"
 }
 
 _record_capabilities() {
-    local isolation=unsupported allow=unsupported retry=unsupported
+    local isolation=unsupported allow=unsupported retry=unsupported upgrade_ctl=unsupported
     if _ctl_isolation_supported; then isolation=supported; fi
     if _ctl_allow_maintenance_supported; then allow=supported; fi
     if _ctl_retry_supported; then retry=supported; fi
+    if _ctl_upgrade_supported; then upgrade_ctl=supported; fi
     _summary_set REHEARSAL_CTL_ISOLATION "$isolation"
     _summary_set REHEARSAL_CTL_MAINTENANCE "$allow"
     _summary_set REHEARSAL_CTL_RETRY "$retry"
+    _summary_set REHEARSAL_CTL_UPGRADE "$upgrade_ctl"
     _summary_set REHEARSAL_CTL_MODE "$REHEARSAL_CTL_MODE"
     _summary_set REHEARSAL_STRICT "$REHEARSAL_STRICT"
     if _is_true "$REHEARSAL_STRICT"; then
@@ -2106,6 +2219,9 @@ _run_ctl_bounded() {
             DOCTOR_API_BASE_URL="http://127.0.0.1:${REHEARSAL_HTTP_PORT}" \
             DOCTOR_API_PROBE="${CTL_DOCTOR_API_PROBE:-public}" \
             DOCTOR_CONTAINER_PREFIX="$PROJECT" \
+            NUKELAB_CONTAINER_PREFIX="$PROJECT" \
+            NUKELAB_UPGRADE_RECORD_DIR="${UPGRADE_RECORD_DIR:-}" \
+            NUKELAB_UPGRADE_SKIP_STAGE_UPDATE="${REHEARSAL_UPGRADE_SKIP_STAGE_UPDATE:-false}" \
             DOCTOR_POST_UPGRADE_TIMEOUT_SECONDS="${REHEARSAL_PUBLIC_TIMEOUT_SECONDS}" \
             DOCTOR_INGRESS_RETRIES="${REHEARSAL_PROBE_RETRIES}" \
             DOCTOR_INGRESS_RETRY_DELAY_SECONDS="${REHEARSAL_PROBE_DELAY_SECONDS}" \
@@ -2126,6 +2242,9 @@ _run_ctl() {
             DOCTOR_API_BASE_URL="http://127.0.0.1:${REHEARSAL_HTTP_PORT}" \
             DOCTOR_API_PROBE="${CTL_DOCTOR_API_PROBE:-public}" \
             DOCTOR_CONTAINER_PREFIX="$PROJECT" \
+            NUKELAB_CONTAINER_PREFIX="$PROJECT" \
+            NUKELAB_UPGRADE_RECORD_DIR="${UPGRADE_RECORD_DIR:-}" \
+            NUKELAB_UPGRADE_SKIP_STAGE_UPDATE="${REHEARSAL_UPGRADE_SKIP_STAGE_UPDATE:-false}" \
             DOCTOR_POST_UPGRADE_TIMEOUT_SECONDS="${REHEARSAL_PUBLIC_TIMEOUT_SECONDS}" \
             DOCTOR_INGRESS_RETRIES="${REHEARSAL_PROBE_RETRIES}" \
             DOCTOR_INGRESS_RETRY_DELAY_SECONDS="${REHEARSAL_PROBE_DELAY_SECONDS}" \
@@ -2167,6 +2286,807 @@ _ctl_enabled() {
             ;;
     esac
     return 1
+}
+
+_run_upgrade_controller() {
+    # Drive the shipped controller in the foreground so the harness owns
+    # logs, timeout and the exit status. The record directory and resolved
+    # Compose/overlays/project arrive via the _run_ctl environment; the
+    # stage-skip seam tells the controller the harness already retagged
+    # the pinned local candidate images (its local verification still runs).
+    if ! _ctl_enabled || ! _ctl_upgrade_supported; then
+        _summary_set REHEARSAL_UPGRADE_CONTROLLER_MODE nukelabctl-upgrade-unavailable
+        return 1
+    fi
+    local saved_skip="$REHEARSAL_UPGRADE_SKIP_STAGE_UPDATE"
+    REHEARSAL_UPGRADE_SKIP_STAGE_UPDATE=true
+    _summary_set REHEARSAL_UPGRADE_CONTROLLER_MODE nukelabctl-upgrade
+    _summary_set REHEARSAL_UPGRADE_RECORD_DIR "$UPGRADE_RECORD_DIR"
+    local rc=0
+    _run_ctl_bounded "${REHEARSAL_UPGRADE_TIMEOUT_SECONDS:-1800}" \
+        upgrade --foreground \
+        --record-dir "$UPGRADE_RECORD_DIR" \
+        --target-version "$REHEARSAL_CANDIDATE_VERSION" \
+        --previous-version "$REHEARSAL_PREVIOUS_VERSION" \
+        --target-image-tag "rehearsal-${PROJECT}-candidate" \
+        --expected-revision "$REHEARSAL_EXPECTED_HEAD" || rc=$?
+    REHEARSAL_UPGRADE_SKIP_STAGE_UPDATE="$saved_skip"
+    return "$rc"
+}
+
+_run_upgrade_controller_resume() {
+    # Foreground agreement-checked resume of a previously attempted
+    # controller record (writer-failure / migration-kill recovery, or a
+    # session-loss job that stopped). Same pre-staged-image seam as the
+    # fresh run; the controller re-verifies revision, checkpoint hash and
+    # data-container identities before continuing from the recorded phase.
+    if ! _ctl_enabled || ! _ctl_upgrade_supported; then
+        _summary_set REHEARSAL_UPGRADE_CONTROLLER_MODE nukelabctl-upgrade-unavailable
+        return 1
+    fi
+    local saved_skip="$REHEARSAL_UPGRADE_SKIP_STAGE_UPDATE"
+    REHEARSAL_UPGRADE_SKIP_STAGE_UPDATE=true
+    _summary_set REHEARSAL_UPGRADE_CONTROLLER_MODE nukelabctl-upgrade
+    _summary_set REHEARSAL_UPGRADE_RECORD_DIR "$UPGRADE_RECORD_DIR"
+    local rc=0
+    _run_ctl_bounded "${REHEARSAL_UPGRADE_TIMEOUT_SECONDS:-1800}" \
+        upgrade --foreground --resume \
+        --record-dir "$UPGRADE_RECORD_DIR" \
+        --target-version "$REHEARSAL_CANDIDATE_VERSION" \
+        --previous-version "$REHEARSAL_PREVIOUS_VERSION" \
+        --target-image-tag "rehearsal-${PROJECT}-candidate" \
+        --expected-revision "$REHEARSAL_EXPECTED_HEAD" || rc=$?
+    REHEARSAL_UPGRADE_SKIP_STAGE_UPDATE="$saved_skip"
+    return "$rc"
+}
+
+_upgrade_record_state() {
+    printf '%s\n' "$UPGRADE_RECORD_DIR/state.env"
+}
+
+_checkpoint_intact_from_record() {
+    local state
+    state="$(_upgrade_record_state)"
+    [ -f "$state" ] || return 1
+    local path hash observed
+    path="$(_upgrade_record_value "$state" CHECKPOINT_PATH)"
+    hash="$(_upgrade_record_value "$state" CHECKPOINT_SHA256)"
+    [ -n "$path" ] && [ -f "$path" ] && [ -n "$hash" ] || return 1
+    observed="$(sha256sum "$path" 2> /dev/null | awk '{ print $1 }')"
+    [ "$observed" = "$hash" ]
+}
+
+_wait_upgrade_record_terminal() {
+    # Poll the controller record until complete (0), failed/dead (2), or
+    # the bound expires (1). The detached job is the only writer of state.
+    local timeout="${1:-300}"
+    local deadline=$((SECONDS + timeout))
+    local state phase status pid dead_polls=0
+    state="$(_upgrade_record_state)"
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        phase="$(_upgrade_record_value "$state" PHASE)"
+        status="$(_upgrade_record_value "$state" STATUS)"
+        if [ "$phase" = "complete" ] && [ "$status" = "complete" ]; then
+            return 0
+        fi
+        if [ "$status" = "failed" ]; then
+            return 2
+        fi
+        pid="$(_upgrade_record_value "$state" PID)"
+        [ -n "$pid" ] || pid="$(cat "$UPGRADE_RECORD_DIR/job.pid" 2> /dev/null || true)"
+        if [ -n "$pid" ] && ! kill -0 "$pid" 2> /dev/null; then
+            dead_polls=$((dead_polls + 1))
+            if [ "$dead_polls" -ge 2 ]; then
+                return 2
+            fi
+        else
+            dead_polls=0
+        fi
+        sleep 2
+    done
+    return 1
+}
+
+_upgrade_current_job_pid() {
+    local pid=""
+    pid="$(_upgrade_record_value "$(_upgrade_record_state)" PID)"
+    [ -n "$pid" ] || pid="$(cat "$UPGRADE_RECORD_DIR/job.pid" 2> /dev/null || true)"
+    printf '%s\n' "$pid"
+}
+
+_wait_upgrade_job_pid() {
+    # Wait for the job PID recorded for a just-launched attempt. When an
+    # old PID is supplied, only a changed (new job) PID satisfies the
+    # wait: a previous attempt's pid file must never be mistaken for the
+    # new job.
+    local timeout="${1:-120}"
+    local old_pid="${2:-}"
+    local deadline=$((SECONDS + timeout))
+    local pid=""
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        pid="$(_upgrade_current_job_pid)"
+        if [ -n "$pid" ] && [ "$pid" != "$old_pid" ]; then
+            printf '%s\n' "$pid"
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+_require_strict_for_controller_injections() {
+    # The controller fault injections drive real shipped-controller
+    # attempts; the diagnostic hand-stepped path cannot exercise them.
+    local injection
+    for injection in session-loss migration-kill writer-failure; do
+        if _has_injection "$injection"; then
+            if ! _is_true "$REHEARSAL_STRICT"; then
+                die "REHEARSAL_INJECT=${injection} requires the strict shipped-controller forward path; unset it or set REHEARSAL_STRICT=true"
+            fi
+        fi
+    done
+}
+
+# ─── Controller fault-injection attempts ───────────────────────────────────
+# Each attempt is one bounded run (or killed run) of the shipped controller
+# followed by gate assertions against the durable record and the live
+# containers. A failed attempt is recovered by the next resume attempt in
+# _forward_via_upgrade_controller, so the rehearsal still proves exactly
+# one successful candidate completion.
+
+_write_writer_failure_overlay() {
+    cat > "$WRITER_FAILURE_OVERLAY" << 'EOF'
+# Generated writer-failure poison for the rehearsal only. The candidate
+# backend is recreated with a user-auth private-key path that does not
+# exist in the container, so production settings validation fails at
+# startup and the recreate never becomes healthy. Rendered-settings
+# preflight still passes (it checks required key presence, not this
+# path, and never executes the candidate backend). The checkpoint phase
+# completes before the migrate phase recreates the backend.
+services:
+    backend:
+        environment:
+            USER_AUTH_PRIVATE_KEY_PATH: /run/user-secrets/rehearsal-writer-missing-private.pem
+EOF
+}
+
+_writer_failure_attempt() {
+    local pre_revision="$1"
+    say "Injection: writer-failure (candidate backend poisoned, expects migrate gate to fail closed)"
+    local log="$EVIDENCE_DIR/injection-writer-failure.log"
+    _write_writer_failure_overlay
+    WRITER_POISON_ACTIVE=true
+    local rc=0
+    _run_logged "$log" _run_upgrade_controller || rc=$?
+    WRITER_POISON_ACTIVE=false
+    local state phase status revision
+    state="$(_upgrade_record_state)"
+    phase="$(_upgrade_record_value "$state" PHASE)"
+    status="$(_upgrade_record_value "$state" STATUS)"
+    revision="$(_db_revision)"
+    _record_injection writer-failure PHASE_AT_FAILURE "${phase:-none}"
+    _record_injection writer-failure REVISION_AFTER_FAILURE "${revision:-none}"
+    local bounded=fail verifier=pass
+    if [ "$rc" -ne 0 ]; then
+        bounded=pass
+    fi
+    case "$phase" in
+        migrate | readiness) ;;
+        *) verifier=fail ;;
+    esac
+    [ "$status" = "failed" ] || verifier=fail
+    [ "$revision" = "$pre_revision" ] || verifier=fail
+    _checkpoint_intact_from_record || verifier=fail
+    if _container_running "${PROJECT}-traefik"; then verifier=fail; fi
+    if _container_running "${PROJECT}-frontend"; then verifier=fail; fi
+    if _container_running "${PROJECT}-celery-worker"; then verifier=fail; fi
+    if _container_running "${PROJECT}-celery-beat"; then verifier=fail; fi
+    _record_injection writer-failure BOUNDED "$bounded"
+    _record_injection writer-failure VERIFIER "$verifier"
+    _record_injection writer-failure POISON missing-user-auth-private-key
+    if [ "$bounded" = "pass" ] && [ "$verifier" = "pass" ]; then
+        ok "Writer failure failed closed at phase ${phase} with ingress closed and checkpoint intact"
+        return 0
+    fi
+    err "Writer-failure gates did not hold (controller rc=${rc} phase=${phase:-none} status=${status:-none} revision=${revision:-none})"
+    return 1
+}
+
+_kill_backend_alembic() {
+    # SIGKILL any `alembic upgrade` process inside the candidate backend
+    # container. Prints the killed host-side container PIDs; returns
+    # non-zero when no Alembic process is present yet.
+    local container="${PROJECT}-backend"
+    _container_running "$container" || return 1
+    local program=""
+    local candidate
+    for candidate in python3 python; do
+        # Basename token matching plus self-exclusion: the scanner argv
+        # itself contains the search words, so a substring scan would
+        # kill it, and the real Alembic argv is
+        # `python /usr/local/bin/alembic upgrade head`.
+        if "$ENGINE" exec -u 0 "$container" "$candidate" -c 'import os, signal
+killed = []
+for pid in os.listdir("/proc"):
+    if not pid.isdigit() or int(pid) == os.getpid():
+        continue
+    try:
+        with open("/proc/" + pid + "/cmdline", "rb") as handle:
+            parts = handle.read().replace(b"\x00", b" ").decode("utf-8", "replace").split()
+    except OSError:
+        continue
+    if any(part.rsplit("/", 1)[-1] == "alembic" for part in parts) and "upgrade" in parts:
+        try:
+            os.kill(int(pid), signal.SIGKILL)
+            killed.append(pid)
+        except OSError:
+            pass
+print(" ".join(killed))' 2> /dev/null | grep -q '[0-9]'; then
+            program="$candidate"
+            break
+        fi
+    done
+    [ -n "$program" ]
+}
+
+_backend_container_id() {
+    "$ENGINE" inspect -f '{{.Id}}' "${PROJECT}-backend" 2> /dev/null || true
+}
+
+_start_alembic_killer() {
+    # Persistent in-container scanner: a host-side poll cannot reliably
+    # land inside the short Alembic window (a handful of migrations),
+    # so arm a detached exec session inside the candidate backend that
+    # scans /proc every 50ms, SIGKILLs the first `alembic upgrade`
+    # process (basename token match, self-excluded), and records the killed PID
+    # in the fixture volume marker for host-side evidence. The loop is
+    # time-bounded and exits after its first kill. Exec sessions do
+    # not survive a container recreate, so the watcher re-arms when
+    # the backend container ID changes.
+    "$ENGINE" exec -d -u 0 "${PROJECT}-backend" python3 -c 'import os, signal, time
+deadline = time.time() + 1800
+marker = "/mnt/rehearsal-fixture/.migration-kill-marker"
+while time.time() < deadline:
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            with open("/proc/" + pid + "/cmdline", "rb") as handle:
+                parts = handle.read().replace(b"\x00", b" ").decode("utf-8", "replace").split()
+        except OSError:
+            continue
+        if any(part.rsplit("/", 1)[-1] == "alembic" for part in parts) and "upgrade" in parts:
+            try:
+                os.kill(int(pid), signal.SIGKILL)
+            except OSError:
+                continue
+            try:
+                with open(marker, "w") as handle:
+                    handle.write(pid)
+            except OSError:
+                pass
+            raise SystemExit(0)
+    time.sleep(0.05)' 2> /dev/null
+}
+
+_migration_kill_marker() {
+    # Plain engine exec (no -T flag; that spelling is compose-exec only).
+    "$ENGINE" exec "${PROJECT}-backend" \
+        cat /mnt/rehearsal-fixture/.migration-kill-marker 2> /dev/null || true
+}
+
+_migration_kill_marker_wait() {
+    # The marker is written before Alembic's death propagates to the
+    # controller record, but a single host exec can still race a
+    # container restart moment; retry briefly before concluding the
+    # kill never landed.
+    local tries=0 marker=""
+    while [ "$tries" -lt 15 ]; do
+        marker="$(_migration_kill_marker)"
+        if [ -n "$marker" ]; then
+            printf '%s' "$marker"
+            return 0
+        fi
+        sleep 2
+        tries=$((tries + 1))
+    done
+    return 0
+}
+
+_migration_kill_attempt() {
+    local mode="$1"
+    local pre_revision="$2"
+    say "Injection: migration-kill (SIGKILL Alembic mid-migration, then agreement-checked resume)"
+    local log="$EVIDENCE_DIR/injection-migration-kill.log"
+    local -a args=(upgrade)
+    if [ "$mode" = "resume" ]; then
+        args+=(--resume)
+    fi
+    args+=(--record-dir "$UPGRADE_RECORD_DIR"
+        --target-version "$REHEARSAL_CANDIDATE_VERSION"
+        --previous-version "$REHEARSAL_PREVIOUS_VERSION"
+        --target-image-tag "rehearsal-${PROJECT}-candidate"
+        --expected-revision "$REHEARSAL_EXPECTED_HEAD")
+    local old_job_pid=""
+    old_job_pid="$(_upgrade_current_job_pid)"
+    local saved_skip="$REHEARSAL_UPGRADE_SKIP_STAGE_UPDATE"
+    REHEARSAL_UPGRADE_SKIP_STAGE_UPDATE=true
+    local launch_rc=0
+    _run_logged "$log" _run_ctl "${args[@]}" || launch_rc=$?
+    REHEARSAL_UPGRADE_SKIP_STAGE_UPDATE="$saved_skip"
+    if [ "$launch_rc" -ne 0 ]; then
+        _record_injection migration-kill BOUNDED fail
+        _record_injection migration-kill VERIFIER fail
+        err "Migration-kill detached controller launch failed"
+        return 1
+    fi
+    local job_pid=""
+    job_pid="$(_wait_upgrade_job_pid 120 "$old_job_pid" || true)"
+    local state phase status seen_running=false killer_cid="" host_killed=fail
+    state="$(_upgrade_record_state)"
+    local deadline=$((SECONDS + ${REHEARSAL_UPGRADE_TIMEOUT_SECONDS:-1800}))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        phase="$(_upgrade_record_value "$state" PHASE)"
+        status="$(_upgrade_record_value "$state" STATUS)"
+        if [ "$status" = "running" ]; then
+            seen_running=true
+        fi
+        # A previous attempt's failed status lingers in the record until
+        # the new job writes its first running state; only a failure
+        # observed after this job ran counts as this attempt's outcome.
+        if [ "$phase" = "complete" ] || { [ "$status" = "failed" ] && $seen_running; }; then
+            break
+        fi
+        if [ "$phase" = "migrate" ]; then
+            # Arm the in-container killer for this backend incarnation
+            # (re-arm after a recreate changes the container ID); fall
+            # back to a host-side scan until an incarnation is armed.
+            local cid=""
+            cid="$(_backend_container_id)"
+            if [ -n "$cid" ] && [ "$cid" != "$killer_cid" ] \
+                && _container_running "${PROJECT}-backend" \
+                && _start_alembic_killer; then
+                killer_cid="$cid"
+            fi
+            if [ -z "$killer_cid" ] && _kill_backend_alembic; then
+                host_killed=pass
+            fi
+        fi
+        sleep 0.5
+    done
+    local terminal_rc=0
+    _wait_upgrade_record_terminal 300 || terminal_rc=$?
+    local marker=""
+    marker="$(_migration_kill_marker_wait)"
+    local killed=fail
+    if [ -n "$marker" ] || [ "$host_killed" = "pass" ]; then
+        killed=pass
+        _record_injection migration-kill KILL_RESULT alembic-sigkill
+        if [ -n "$marker" ]; then
+            _record_injection migration-kill KILLED_PID "$marker"
+        fi
+    else
+        _record_injection migration-kill KILL_RESULT not-killed
+    fi
+    phase="$(_upgrade_record_value "$state" PHASE)"
+    status="$(_upgrade_record_value "$state" STATUS)"
+    local revision=""
+    revision="$(_db_revision)"
+    _record_injection migration-kill PHASE_AFTER_KILL "${phase:-none}"
+    _record_injection migration-kill REVISION_AFTER_KILL "${revision:-none}"
+    _record_injection migration-kill JOB_PID "${job_pid:-none}"
+    local bounded=fail verifier=pass
+    if [ "$killed" = "pass" ] && [ "$terminal_rc" -eq 2 ]; then
+        bounded=pass
+    fi
+    case "$revision" in
+        "$pre_revision" | "$REHEARSAL_EXPECTED_HEAD") ;;
+        *) verifier=fail ;;
+    esac
+    case "$phase" in
+        migrate | readiness | complete) ;;
+        *) verifier=fail ;;
+    esac
+    [ "$phase" != "complete" ] || verifier=fail
+    _checkpoint_intact_from_record || verifier=fail
+    if _container_running "${PROJECT}-traefik"; then verifier=fail; fi
+    if _container_running "${PROJECT}-frontend"; then verifier=fail; fi
+    if _container_running "${PROJECT}-celery-worker"; then verifier=fail; fi
+    if _container_running "${PROJECT}-celery-beat"; then verifier=fail; fi
+    _record_injection migration-kill BOUNDED "$bounded"
+    _record_injection migration-kill VERIFIER "$verifier"
+    if [ "$bounded" = "pass" ] && [ "$verifier" = "pass" ]; then
+        ok "Migration kill terminated the controller failed at revision ${revision} with ingress closed and checkpoint intact"
+        return 0
+    fi
+    err "Migration-kill gates did not hold (killed=${killed} terminal=${terminal_rc} phase=${phase:-none} revision=${revision:-none})"
+    return 1
+}
+
+_session_loss_launch_command() {
+    # Build the setsid launcher payload: record launcher PID/PGID, then
+    # run the shipped controller detached (no --foreground) with the
+    # same sanitized environment _run_ctl_bounded passes, then linger
+    # like an operator SSH shell so the harness can SIGHUP the session.
+    local mode="$1"
+    local launcher_log="$2"
+    local ids_file="$3"
+    local -a env_pairs=(
+        "COMPOSE=$COMPOSE_CMD"
+        "COMPOSE_OVERLAYS=$(_compose_overlays_arg)"
+        "CONTAINER_ENGINE=$ENGINE"
+        "NUKELAB_ENV_FILE=$ENV_FILE"
+        "NUKELAB_PROJECT_OVERRIDE=$PROJECT"
+        "NUKELAB_STATE_FILE_OVERRIDE=$STATE_FILE"
+        "COMPOSE_PROJECT_NAME=$PROJECT"
+        "DOCTOR_API_BASE_URL=http://127.0.0.1:${REHEARSAL_HTTP_PORT}"
+        "DOCTOR_API_PROBE=${CTL_DOCTOR_API_PROBE:-public}"
+        "DOCTOR_CONTAINER_PREFIX=$PROJECT"
+        "NUKELAB_CONTAINER_PREFIX=$PROJECT"
+        "NUKELAB_UPGRADE_RECORD_DIR=$UPGRADE_RECORD_DIR"
+        "NUKELAB_UPGRADE_SKIP_STAGE_UPDATE=true"
+        "DOCTOR_POST_UPGRADE_TIMEOUT_SECONDS=$REHEARSAL_PUBLIC_TIMEOUT_SECONDS"
+        "DOCTOR_INGRESS_RETRIES=$REHEARSAL_PROBE_RETRIES"
+        "DOCTOR_INGRESS_RETRY_DELAY_SECONDS=$REHEARSAL_PROBE_DELAY_SECONDS"
+    )
+    local -a ctl_args=(upgrade)
+    if [ "$mode" = "resume" ]; then
+        ctl_args+=(--resume)
+    fi
+    ctl_args+=(--record-dir "$UPGRADE_RECORD_DIR"
+        --target-version "$REHEARSAL_CANDIDATE_VERSION"
+        --previous-version "$REHEARSAL_PREVIOUS_VERSION"
+        --target-image-tag "rehearsal-${PROJECT}-candidate"
+        --expected-revision "$REHEARSAL_EXPECTED_HEAD")
+    local cmd=""
+    cmd="printf '%s %s\n' \"\$\$\" \"\$\$\" > $(printf '%q' "$ids_file"); cd $(printf '%q' "$REPO_ROOT") && env"
+    local pair arg
+    for pair in "${env_pairs[@]}"; do
+        cmd+=" $(printf '%q' "$pair")"
+    done
+    cmd+=" $(printf '%q' "./nukelabctl")"
+    for arg in "${ctl_args[@]}"; do
+        cmd+=" $(printf '%q' "$arg")"
+    done
+    cmd+=" >> $(printf '%q' "$launcher_log") 2>&1; sleep 3600"
+    printf '%s\n' "$cmd"
+}
+
+_session_loss_launch() {
+    # Launch the controller detached (no --foreground) from a dedicated
+    # setsid launcher session that lingers like an operator SSH shell
+    # (for example `nukelabctl upgrade` followed by watching --status).
+    # The shipped controller itself setsid-detaches the job, so killing
+    # this launcher process group simulates SSH loss without touching
+    # the job session. Sets SESSION_LAUNCHER_PID / SESSION_LAUNCHER_PGID.
+    local mode="$1"
+    local launcher_log="$2"
+    local ids_file="$EVIDENCE_DIR/session-launcher.ids"
+    rm -f "$ids_file"
+    local cmd=""
+    cmd="$(_session_loss_launch_command "$mode" "$launcher_log" "$ids_file")"
+    SESSION_LAUNCHER_PID=""
+    SESSION_LAUNCHER_PGID=""
+    setsid bash -c "$cmd" > /dev/null 2>&1 &
+    SESSION_LAUNCHER_PID=$!
+    local deadline=$((SECONDS + 30))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        if [ -s "$ids_file" ]; then
+            read -r SESSION_LAUNCHER_PID SESSION_LAUNCHER_PGID < "$ids_file" || true
+            break
+        fi
+        sleep 0.2
+    done
+    [ -n "$SESSION_LAUNCHER_PID" ] && [ -n "$SESSION_LAUNCHER_PGID" ]
+}
+
+_session_loss_attempt() {
+    local mode="$1"
+    say "Injection: session-loss (detached controller, SIGHUP to the launcher session)"
+    local log="$EVIDENCE_DIR/injection-session-loss.log"
+    : > "$log"
+    local old_job_pid=""
+    old_job_pid="$(_upgrade_current_job_pid)"
+    if ! _session_loss_launch "$mode" "$log"; then
+        _record_injection session-loss BOUNDED fail
+        _record_injection session-loss VERIFIER fail
+        _record_injection session-loss RECOVERED fail
+        err "Session-loss detached launch did not start"
+        return 1
+    fi
+    local job_pid=""
+    job_pid="$(_wait_upgrade_job_pid 120 "$old_job_pid" || true)"
+    local state phase_before updated_before
+    state="$(_upgrade_record_state)"
+    phase_before="$(_upgrade_record_value "$state" PHASE)"
+    updated_before="$(_upgrade_record_value "$state" UPDATED_UTC)"
+    _record_injection session-loss LAUNCHER_PID "${SESSION_LAUNCHER_PID:-none}"
+    _record_injection session-loss LAUNCHER_PGID "${SESSION_LAUNCHER_PGID:-none}"
+    _record_injection session-loss JOB_PID "${job_pid:-none}"
+    _record_injection session-loss PHASE_BEFORE_HUP "${phase_before:-none}"
+    local hup_sent=fail
+    if [ -n "${SESSION_LAUNCHER_PGID:-}" ] \
+        && kill -HUP -- "-$SESSION_LAUNCHER_PGID" >> "$log" 2>&1; then
+        hup_sent=pass
+    elif [ -n "${SESSION_LAUNCHER_PID:-}" ] \
+        && kill -HUP "$SESSION_LAUNCHER_PID" >> "$log" 2>&1; then
+        hup_sent=pass
+    fi
+    sleep 2
+    local survived=fail launcher_gone=skipped
+    if [ -n "$job_pid" ] && kill -0 "$job_pid" 2> /dev/null; then
+        survived=pass
+    fi
+    if [ -n "${SESSION_LAUNCHER_PID:-}" ] && ! kill -0 "$SESSION_LAUNCHER_PID" 2> /dev/null; then
+        launcher_gone=pass
+    fi
+    _record_injection session-loss LAUNCHER_GONE "$launcher_gone"
+    local bounded=fail
+    if [ "$hup_sent" = "pass" ] && [ "$survived" = "pass" ]; then
+        bounded=pass
+    fi
+    _record_injection session-loss BOUNDED "$bounded"
+    # Progress: the record phase or update stamp must advance (or the
+    # job log must grow) while the job lives on without its launcher.
+    local advanced=fail
+    local log_size_before=0
+    [ -f "$UPGRADE_RECORD_DIR/job.log" ] && log_size_before="$(stat -c%s "$UPGRADE_RECORD_DIR/job.log" 2> /dev/null || printf '0')"
+    local deadline=$((SECONDS + 180))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        local now_phase now_updated now_size=0
+        now_phase="$(_upgrade_record_value "$state" PHASE)"
+        now_updated="$(_upgrade_record_value "$state" UPDATED_UTC)"
+        [ -f "$UPGRADE_RECORD_DIR/job.log" ] && now_size="$(stat -c%s "$UPGRADE_RECORD_DIR/job.log" 2> /dev/null || printf '0')"
+        if { [ -n "$now_phase" ] && [ -n "$phase_before" ] && [ "$now_phase" != "$phase_before" ]; } \
+            || { [ -n "$now_updated" ] && [ -n "$updated_before" ] && [ "$now_updated" != "$updated_before" ]; } \
+            || [ "$now_size" -gt "$log_size_before" ]; then
+            advanced=pass
+            break
+        fi
+        if [ -n "$job_pid" ] && ! kill -0 "$job_pid" 2> /dev/null; then
+            break
+        fi
+        sleep 2
+    done
+    local status_rc=1
+    if _run_ctl_bounded 60 upgrade --status --record-dir "$UPGRADE_RECORD_DIR" >> "$log" 2>&1; then
+        status_rc=0
+    fi
+    local verifier=fail
+    if [ "$advanced" = "pass" ] && [ "$status_rc" -eq 0 ]; then
+        verifier=pass
+    fi
+    _record_injection session-loss PROGRESSED "$advanced"
+    _record_injection session-loss VERIFIER "$verifier"
+    local terminal_rc=0
+    _wait_upgrade_record_terminal "${REHEARSAL_UPGRADE_TIMEOUT_SECONDS:-1800}" || terminal_rc=$?
+    if [ "$terminal_rc" -eq 0 ]; then
+        _record_injection session-loss RECOVERED pass
+        ok "Detached upgrade job survived SSH loss and completed"
+        return 0
+    fi
+    warn "Detached upgrade job did not complete after session loss (terminal=${terminal_rc}); resuming in the foreground"
+    if _run_logged "$EVIDENCE_DIR/upgrade-controller-session-resume.log" \
+        _run_upgrade_controller_resume; then
+        _record_injection session-loss RECOVERED pass
+        ok "Upgrade resumed to completion after session loss"
+        return 0
+    fi
+    _record_injection session-loss RECOVERED fail
+    err "Session-loss recovery resume failed"
+    return 1
+}
+
+_upgrade_record_value() {
+    local file="$1"
+    local key="$2"
+    [ -f "$file" ] || return 1
+    sed -n "s/^${key}=//p" "$file" | head -n 1
+}
+
+_forward_via_upgrade_controller() {
+    say "Forward: driving the shipped upgrade controller"
+    # Test-only injections keep their pre-candidate-writer failure
+    # semantics; strict mode never falls back to the hand-stepped path.
+    if _is_true "${REHEARSAL_INJECT_STOP_FAILURE:-false}"; then
+        _record_check ingress_stop fail
+        die "Injected ingress stop failure before candidate writer"
+    fi
+    if _is_true "${REHEARSAL_INJECT_CHECKPOINT_FAILURE:-false}"; then
+        _record_check checkpoint fail
+        die "Injected checkpoint failure before candidate writer"
+    fi
+    if _is_true "${REHEARSAL_FORCE_DB_MIGRATE_FAILURE:-false}"; then
+        _summary_set REHEARSAL_DB_MIGRATE_MODE forced-failure
+        _record_check candidate_migration fail
+        die "Forced shipped db-migrate failure (REHEARSAL_FORCE_DB_MIGRATE_FAILURE=true); strict mode refuses the hand-stepped or direct-Alembic fallback"
+    fi
+    if _is_true "${REHEARSAL_INJECT_HISTORICAL_HEARTBEAT:-false}"; then
+        die "REHEARSAL_INJECT_HISTORICAL_HEARTBEAT is exercised only by the diagnostic hand-stepped path; unset it for the strict controller rehearsal"
+    fi
+    if ! _ctl_enabled || ! _ctl_upgrade_supported; then
+        _summary_set REHEARSAL_UPGRADE_CONTROLLER_MODE nukelabctl-upgrade-unavailable
+        _record_check forward_controller fail
+        die "Strict rehearsal requires the shipped upgrade controller; refusing the hand-stepped fallback"
+    fi
+    # The controller captures the previous pins from the active env file,
+    # so reset them to the fixture previous release before invoking it.
+    # Its stage phase rewrites both pins to the candidate tag above.
+    _env_set NUKELAB_VERSION "$REHEARSAL_PREVIOUS_VERSION"
+    _env_set NUKELAB_IMAGE_TAG "rehearsal-${PROJECT}-previous"
+    _summary_set REHEARSAL_PRE_FORWARD_REVISION "$(_db_revision)"
+    local pre_forward_revision
+    pre_forward_revision="$(_summary_get REHEARSAL_PRE_FORWARD_REVISION)"
+    local pre_counts
+    pre_counts="$(_psql_file "$FIXTURE_DIR/fixture-counts.sql" | tr '\n' ' ')"
+    _summary_set REHEARSAL_PRE_FORWARD_FIXTURE_COUNTS "$pre_counts"
+    # Controller fault injections sequence bounded attempts before the
+    # one successful completion: a poisoned writer attempt must fail
+    # closed at migrate, a killed migration must terminate failed with
+    # the checkpoint intact, and a session-loss attempt runs detached
+    # (the completion attempt itself when requested). Each failed
+    # attempt is recovered only by agreement-checked --resume.
+    local attempted=false
+    if _has_injection writer-failure; then
+        if ! _writer_failure_attempt "$pre_forward_revision"; then
+            _summary_set REHEARSAL_UPGRADE_CONTROLLER_MODE nukelabctl-upgrade-failed
+            _record_check forward_controller fail
+            die "Writer-failure injection did not fail closed; see ${EVIDENCE_DIR}/injection-writer-failure.log (record: ${UPGRADE_RECORD_DIR})"
+        fi
+        attempted=true
+    fi
+    if _has_injection migration-kill; then
+        local kill_mode=fresh
+        if $attempted; then
+            kill_mode=resume
+        fi
+        if ! _migration_kill_attempt "$kill_mode" "$pre_forward_revision"; then
+            _summary_set REHEARSAL_UPGRADE_CONTROLLER_MODE nukelabctl-upgrade-failed
+            _record_check forward_controller fail
+            die "Migration-kill injection did not terminate safely; see ${EVIDENCE_DIR}/injection-migration-kill.log (record: ${UPGRADE_RECORD_DIR})"
+        fi
+        attempted=true
+    fi
+    if _has_injection session-loss; then
+        local session_mode=fresh
+        if $attempted; then
+            session_mode=resume
+        fi
+        if ! _session_loss_attempt "$session_mode"; then
+            _summary_set REHEARSAL_UPGRADE_CONTROLLER_MODE nukelabctl-upgrade-failed
+            _record_check forward_controller fail
+            die "Session-loss injection did not complete or resume; see ${EVIDENCE_DIR}/injection-session-loss.log (record: ${UPGRADE_RECORD_DIR})"
+        fi
+    elif $attempted; then
+        local resume_log="$EVIDENCE_DIR/upgrade-controller-resume.log"
+        if ! _run_logged "$resume_log" _run_upgrade_controller_resume; then
+            _summary_set REHEARSAL_UPGRADE_CONTROLLER_MODE nukelabctl-upgrade-failed
+            _record_check forward_controller fail
+            die "Shipped upgrade controller resume failed; see ${resume_log} (record: ${UPGRADE_RECORD_DIR}); strict mode does not fall back to the hand-stepped path"
+        fi
+    else
+        local log="$EVIDENCE_DIR/upgrade-controller.log"
+        if ! _run_logged "$log" _run_upgrade_controller; then
+            _summary_set REHEARSAL_UPGRADE_CONTROLLER_MODE nukelabctl-upgrade-failed
+            _record_check forward_controller fail
+            die "Shipped upgrade controller failed; see ${log} (record: ${UPGRADE_RECORD_DIR}); strict mode does not fall back to the hand-stepped path"
+        fi
+    fi
+    local state="$UPGRADE_RECORD_DIR/state.env"
+    [ -f "$state" ] || die "Shipped upgrade controller left no record at ${state}"
+    local phase status pre_revision post_revision checkpoint_path checkpoint_sha
+    phase="$(_upgrade_record_value "$state" PHASE)"
+    status="$(_upgrade_record_value "$state" STATUS)"
+    pre_revision="$(_upgrade_record_value "$state" PRE_REVISION)"
+    post_revision="$(_upgrade_record_value "$state" POST_MIGRATE_REVISION)"
+    checkpoint_path="$(_upgrade_record_value "$state" CHECKPOINT_PATH)"
+    checkpoint_sha="$(_upgrade_record_value "$state" CHECKPOINT_SHA256)"
+    [ "$phase" = "complete" ] && [ "$status" = "complete" ] \
+        || die "Shipped upgrade controller record is not complete (phase=${phase:-none} status=${status:-none})"
+    [ "$post_revision" = "$REHEARSAL_EXPECTED_HEAD" ] \
+        || die "Shipped upgrade controller post-migration revision mismatch: expected ${REHEARSAL_EXPECTED_HEAD}, observed ${post_revision:-none}"
+    if [ -n "$pre_revision" ] && [ -n "$pre_forward_revision" ] \
+        && [ "$pre_revision" != "$pre_forward_revision" ]; then
+        die "Shipped upgrade controller pre-migration revision mismatch: expected ${pre_forward_revision}, observed ${pre_revision}"
+    fi
+    [ -n "$checkpoint_path" ] && [ -f "$checkpoint_path" ] \
+        || die "Shipped upgrade controller checkpoint is missing: ${checkpoint_path:-none}"
+    local observed_sha
+    observed_sha="$(sha256sum "$checkpoint_path" | awk '{ print $1 }')"
+    [ -n "$checkpoint_sha" ] && [ "$observed_sha" = "$checkpoint_sha" ] \
+        || die "Shipped upgrade controller checkpoint hash mismatch"
+    local relative_checkpoint="$checkpoint_path"
+    case "$relative_checkpoint" in
+        "$WORK_DIR"/*) relative_checkpoint="${relative_checkpoint#"$WORK_DIR"/}" ;;
+    esac
+    CHECKPOINT_FILE="$relative_checkpoint"
+    _summary_set REHEARSAL_DB_MIGRATE_MODE nukelabctl
+    _summary_set REHEARSAL_UPGRADE_CONTROLLER_MODE nukelabctl-upgrade
+    _summary_set REHEARSAL_UPGRADE_RECORD_DIR "$UPGRADE_RECORD_DIR"
+    _summary_set REHEARSAL_UPGRADE_PHASE "$phase"
+    _summary_set REHEARSAL_UPGRADE_STATUS "$status"
+    _summary_set REHEARSAL_UPGRADE_PRE_REVISION "$pre_revision"
+    _summary_set REHEARSAL_UPGRADE_POST_MIGRATE_REVISION "$post_revision"
+    _summary_set REHEARSAL_CHECKPOINT_FILE "$relative_checkpoint"
+    _summary_set REHEARSAL_CHECKPOINT_SHA256 "$checkpoint_sha"
+    _summary_set REHEARSAL_CHECKPOINT_VERIFIED pass
+    _summary_set REHEARSAL_CHECKPOINT_TAKEN_EPOCH "$(_now)"
+    # Injections whose failed attempt was recovered by the completing
+    # resume: recovery is only recorded once the controller record is
+    # complete at the candidate head (and, for migration-kill, the
+    # fixture counts still match the pre-forward counts exactly once).
+    if _has_injection writer-failure; then
+        if [ "$(_summary_get REHEARSAL_INJECTION_WRITER_FAILURE_VERIFIER || true)" = "pass" ]; then
+            _record_injection writer-failure RECOVERED pass
+        else
+            _record_injection writer-failure RECOVERED fail
+        fi
+    fi
+    if _has_injection migration-kill; then
+        local post_counts=""
+        post_counts="$(_psql_file "$FIXTURE_DIR/fixture-counts.sql" | tr '\n' ' ')"
+        _summary_set REHEARSAL_MIGRATION_KILL_FIXTURE_COUNTS_AFTER_RESUME "$post_counts"
+        if [ "$(_summary_get REHEARSAL_INJECTION_MIGRATION_KILL_VERIFIER || true)" = "pass" ] \
+            && [ "$post_counts" = "$pre_counts" ]; then
+            _record_injection migration-kill FIXTURE_COUNTS_MATCH pass
+            _record_injection migration-kill RECOVERED pass
+        else
+            _record_injection migration-kill FIXTURE_COUNTS_MATCH fail
+            _record_injection migration-kill RECOVERED fail
+            die "Migration-kill recovery fixture counts mismatch: pre='${pre_counts}' post='${post_counts}'"
+        fi
+    fi
+    # The controller phases performed each of these gates internally
+    # (barrier, checkpoint scratch restore, migrate, readiness, open);
+    # its job.log is the evidence and the harness re-verifies fixture,
+    # schema, heartbeat and public state below.
+    _record_check ingress_stop pass
+    _record_check maintenance_persisted pass
+    _record_check checkpoint pass
+    _record_check checkpoint_verified pass
+    _record_check candidate_migration pass
+    _record_check cold_maintenance pass
+    _record_check maintenance_backend_health pass
+    _record_check maintenance_celery_start pass
+    _record_check maintenance_worker_heartbeat pass
+    _record_check maintenance_local_doctor pass
+    _record_check maintenance_local_doctor_strict pass
+    _record_check maintenance_private_clear pass
+    _record_check maintenance_public_closed pass
+    _record_check maintenance_public_verified pass
+    _record_check maintenance_frontend_ready pass
+    _record_check forward_controller pass
+    ok "Shipped upgrade controller completed: ${pre_revision:-unknown} -> ${post_revision}"
+}
+
+_resolve_fallback_checkpoint() {
+    FALLBACK_CHECKPOINT_PATH=""
+    FALLBACK_CHECKPOINT_STAMP=""
+    local relative="" stamp=""
+    relative="$(_summary_get REHEARSAL_CHECKPOINT_FILE || true)"
+    [ -n "$relative" ] || return 1
+    local path="$relative"
+    case "$path" in
+        /*) ;;
+        *) path="$WORK_DIR/$relative" ;;
+    esac
+    [ -f "$path" ] && [ -s "$path" ] || return 1
+    local expected_sha=""
+    expected_sha="$(_summary_get REHEARSAL_CHECKPOINT_SHA256 || true)"
+    if [ -n "$expected_sha" ]; then
+        local observed_sha
+        observed_sha="$(sha256sum "$path" | awk '{ print $1 }')"
+        [ "$observed_sha" = "$expected_sha" ] || return 1
+    fi
+    stamp="$(_summary_get REHEARSAL_UPGRADE_PRE_REVISION || true)"
+    [ -n "$stamp" ] || stamp="$(_summary_get REHEARSAL_PRE_FORWARD_REVISION || true)"
+    [ -n "$stamp" ] || stamp="$(_summary_get REHEARSAL_PREVIOUS_HEAD || true)"
+    [ -n "$stamp" ] || stamp="$REHEARSAL_PREVIOUS_HEAD"
+    [[ "$stamp" =~ ^[a-f0-9]{12}$ ]] || return 1
+    FALLBACK_CHECKPOINT_PATH="$path"
+    FALLBACK_CHECKPOINT_STAMP="$stamp"
+    CHECKPOINT_FILE="$relative"
+    return 0
 }
 
 _preflight_log_shows_busy() {
@@ -2283,12 +3203,13 @@ _verify_direct() {
         fi
     fi
 
-    local revision
+    local revision expected_revision
     revision="$(_db_revision)"
-    if [ "$revision" = "$REHEARSAL_EXPECTED_HEAD" ]; then
+    expected_revision="$(_expected_live_revision)"
+    if [ "$revision" = "$expected_revision" ]; then
         printf '[PASS] schema revision: %s\n' "$revision"
     else
-        printf '[FAIL] schema revision: expected=%s observed=%s\n' "$REHEARSAL_EXPECTED_HEAD" "$revision"
+        printf '[FAIL] schema revision: expected=%s observed=%s\n' "$expected_revision" "$revision"
         failures=$((failures + 1))
     fi
 
@@ -2790,9 +3711,12 @@ cmd_prepare() {
     _verify_rendered_overlay
     _require_worker_session_secret
 
-    say "Preparing the primary fixture at schema head ${REHEARSAL_EXPECTED_HEAD}"
+    say "Preparing the primary fixture at previous schema head ${REHEARSAL_PREVIOUS_HEAD}"
     _start_infra
     if _is_true "$REHEARSAL_FRESH_INSTALL"; then
+        if [ "$REHEARSAL_PREVIOUS_HEAD" != "$REHEARSAL_EXPECTED_HEAD" ]; then
+            die "REHEARSAL_FRESH_INSTALL=true cannot seed a candidate-head schema for the previous stack when heads differ (${REHEARSAL_PREVIOUS_HEAD} -> ${REHEARSAL_EXPECTED_HEAD}); use the default head-upgrade prepare for a schema-changing rehearsal"
+        fi
         _resolve_candidate_images
         _require_candidate_head "$PINNED_CANDIDATE_BACKEND"
         _alembic_upgrade head
@@ -2800,10 +3724,14 @@ cmd_prepare() {
         _summary_set REHEARSAL_MODE fresh-install
     else
         _resolve_previous_images
-        _require_image_head "$PINNED_PREVIOUS_BACKEND" previous
+        _require_image_head "$PINNED_PREVIOUS_BACKEND" previous "$REHEARSAL_PREVIOUS_HEAD"
         _alembic_upgrade head
-        _require_revision "$REHEARSAL_EXPECTED_HEAD" INITIAL
-        _summary_set REHEARSAL_MODE head-upgrade
+        _require_revision "$REHEARSAL_PREVIOUS_HEAD" INITIAL
+        if [ "$REHEARSAL_PREVIOUS_HEAD" = "$REHEARSAL_EXPECTED_HEAD" ]; then
+            _summary_set REHEARSAL_MODE head-upgrade
+        else
+            _summary_set REHEARSAL_MODE schema-upgrade
+        fi
         _run_older_schema_check
     fi
     _seed_fixture
@@ -2846,6 +3774,9 @@ _forward_prepare_images() {
     _compose config --quiet
     _verify_rendered_overlay
     _require_worker_session_secret
+    local recorded_previous_head=""
+    recorded_previous_head="$(_summary_get REHEARSAL_PREVIOUS_HEAD || true)"
+    _require_image_head "$PINNED_PREVIOUS_BACKEND" previous "${recorded_previous_head:-$REHEARSAL_PREVIOUS_HEAD}"
     _require_candidate_head "$PINNED_CANDIDATE_BACKEND"
     local previous_app candidate_app
     previous_app="$(_image_app_version "$PREVIOUS_BACKEND_ID")"
@@ -3013,25 +3944,42 @@ cmd_forward() {
         _record_check pre_upgrade skipped
     fi
 
-    _summary_set REHEARSAL_PRE_FORWARD_REVISION "$(_db_revision)"
-    say "Forward: persisting maintenance and taking a checkpoint"
-    _persist_maintenance || die "Could not persist maintenance before the cutover"
-    _stop_writers
-    _capture_checkpoint
-    _summary_set REHEARSAL_CHECKPOINT_TAKEN_EPOCH "$(_now)"
+    if _is_true "$REHEARSAL_STRICT"; then
+        # Strict release rehearsal: the shipped controller owns the
+        # barrier, checkpoint, migration, readiness and open phases.
+        _forward_via_upgrade_controller
+        _require_revision "$REHEARSAL_EXPECTED_HEAD" FORWARD
+    else
+        _require_strict_for_controller_injections
+        _summary_set REHEARSAL_UPGRADE_CONTROLLER_MODE hand-stepped-diagnostic
+        _summary_set REHEARSAL_PRE_FORWARD_REVISION "$(_db_revision)"
+        local pre_counts_diag
+        pre_counts_diag="$(_psql_file "$FIXTURE_DIR/fixture-counts.sql" | tr '\n' ' ')"
+        _summary_set REHEARSAL_PRE_FORWARD_FIXTURE_COUNTS "$pre_counts_diag"
+        say "Forward: persisting maintenance and taking a checkpoint (diagnostic)"
+        _persist_maintenance || die "Could not persist maintenance before the cutover"
+        _stop_writers
+        _capture_checkpoint
+        _summary_set REHEARSAL_CHECKPOINT_TAKEN_EPOCH "$(_now)"
 
-    say "Forward: preparing and applying the candidate migration"
-    local revision_before
-    revision_before="$(_db_revision)"
-    [ "$revision_before" = "$REHEARSAL_EXPECTED_HEAD" ] \
-        || die "Primary fixture is not at ${REHEARSAL_EXPECTED_HEAD}; observed ${revision_before}"
-    _run_db_migrate || die "Candidate migration failed; the checkpoint is ${CHECKPOINT_FILE}"
-    _require_revision "$REHEARSAL_EXPECTED_HEAD" FORWARD
-    _record_check candidate_migration pass
+        say "Forward: preparing and applying the candidate migration (diagnostic)"
+        local revision_before
+        revision_before="$(_db_revision)"
+        local expected_before=""
+        expected_before="$(_summary_get REHEARSAL_INITIAL_REVISION_OBSERVED || true)"
+        [ -n "$expected_before" ] || expected_before="$REHEARSAL_PREVIOUS_HEAD"
+        [ "$revision_before" = "$expected_before" ] \
+            || die "Primary fixture is not at ${expected_before}; observed ${revision_before}"
+        _run_db_migrate || die "Candidate migration failed; the checkpoint is ${CHECKPOINT_FILE}"
+        _require_revision "$REHEARSAL_EXPECTED_HEAD" FORWARD
+        _record_check candidate_migration pass
 
-    say "Forward: cold maintenance startup"
-    _cold_start_maintenance \
-        || die "Cold maintenance startup or private clearing failed; the checkpoint is ${CHECKPOINT_FILE}"
+        say "Forward: cold maintenance startup (diagnostic)"
+        _cold_start_maintenance \
+            || die "Cold maintenance startup or private clearing failed; the checkpoint is ${CHECKPOINT_FILE}"
+    fi
+    _wait_public "$REHEARSAL_CANDIDATE_VERSION" "$REHEARSAL_PUBLIC_TIMEOUT_SECONDS" \
+        || die "Candidate stack did not answer public health/version checks after the forward phase"
 
     if _verify_fixture_file; then
         _record_check forward_fixture_write pass
@@ -3104,19 +4052,42 @@ cmd_fallback() {
     local started
     started="$(_now)"
     CURRENT_PHASE=fallback
-    say "Fallback: switching to the previous images on the same schema"
+
+    # Heads come from the recorded evidence when present so a fallback
+    # resumed in a fresh process does not depend on shell defaults.
+    local previous_head candidate_head
+    previous_head="$(_summary_get REHEARSAL_PREVIOUS_HEAD || true)"
+    [ -n "$previous_head" ] || previous_head="$REHEARSAL_PREVIOUS_HEAD"
+    candidate_head="$(_summary_get REHEARSAL_EXPECTED_HEAD || true)"
+    [ -n "$candidate_head" ] || candidate_head="$REHEARSAL_EXPECTED_HEAD"
+    REHEARSAL_PREVIOUS_HEAD="$previous_head"
+    REHEARSAL_EXPECTED_HEAD="$candidate_head"
+    FALLBACK_MODE="$(_rehearsal_fallback_mode "$previous_head" "$candidate_head")"
+    _summary_set REHEARSAL_PREVIOUS_HEAD "$previous_head"
+    _summary_set REHEARSAL_FALLBACK_MODE "$FALLBACK_MODE"
+    if [ "$FALLBACK_MODE" = "checkpoint-restore" ]; then
+        say "Fallback: restoring the forward checkpoint (${previous_head} -> ${candidate_head} heads differ)"
+        _summary_set REHEARSAL_FALLBACK_LOST_WRITES post-checkpoint-db-writes-discarded
+        _resolve_fallback_checkpoint \
+            || die "Refusing checkpoint-restore fallback: forward checkpoint is missing or its hash does not match the recorded evidence"
+        _summary_set REHEARSAL_FALLBACK_CHECKPOINT_STAMP "$FALLBACK_CHECKPOINT_STAMP"
+    else
+        say "Fallback: switching to the previous images on the same schema"
+        _summary_set REHEARSAL_FALLBACK_LOST_WRITES none-db-writes-preserved
+    fi
 
     local migrated
     migrated="$(_summary_get REHEARSAL_FORWARD_REVISION_OBSERVED)"
-    [ "$migrated" = "$REHEARSAL_EXPECTED_HEAD" ] \
+    [ "$migrated" = "$candidate_head" ] \
         || die "Refusing fallback: schema is not at the expected head (${migrated:-unknown})"
     local live_revision
     live_revision="$(_db_revision)"
-    [ "$live_revision" = "$REHEARSAL_EXPECTED_HEAD" ] \
+    [ "$live_revision" = "$candidate_head" ] \
         || die "Refusing fallback: the live schema changed (${live_revision:-unknown})"
     _summary_set REHEARSAL_FALLBACK_SCHEMA_REVISION "$live_revision"
 
     _resolve_previous_images
+    _require_image_head "$PINNED_PREVIOUS_BACKEND" previous "$previous_head"
     _write_images_overlay previous
     _configure_worker_session_compat
     _compose config --quiet
@@ -3129,7 +4100,37 @@ cmd_fallback() {
         || die "Could not persist maintenance before fallback"
     _compose stop -t 20 frontend celery-beat celery-worker backend
     _assert_stopped fallback_writers frontend celery-beat celery-worker backend
+    if [ "$FALLBACK_MODE" = "checkpoint-restore" ]; then
+        # Data services stay up; only the database contents roll back to
+        # the checkpoint taken before the candidate migration. The
+        # fixture rows/counts below were seeded and drained before that
+        # checkpoint, so they survive; any DB writes made after the
+        # checkpoint are discarded (recorded in the summary).
+        if ! _container_running "${PROJECT}-postgres"; then
+            die "Refusing checkpoint restore: PostgreSQL is not running"
+        fi
+        _env_set NUKELAB_VERSION "$REHEARSAL_PREVIOUS_VERSION"
+        say "Fallback: restoring checkpoint ${FALLBACK_CHECKPOINT_PATH} (stamp ${FALLBACK_CHECKPOINT_STAMP})"
+        _run_logged "$EVIDENCE_DIR/fallback-restore.log" \
+            _run_ctl_bounded "${REHEARSAL_DB_MIGRATE_TIMEOUT_SECONDS}" \
+            restore --yes --stamp "$FALLBACK_CHECKPOINT_STAMP" "$FALLBACK_CHECKPOINT_PATH" \
+            || die "Checkpoint restore failed; ingress stays closed and the previous release was not started"
+        _require_revision "$FALLBACK_CHECKPOINT_STAMP" FALLBACK_SCHEMA
+        local restored_counts
+        restored_counts="$(_psql_file "$FIXTURE_DIR/fixture-counts.sql" | tr '\n' ' ')"
+        _summary_set REHEARSAL_FALLBACK_FIXTURE_COUNTS "$restored_counts"
+        ok "Checkpoint restored at revision ${FALLBACK_CHECKPOINT_STAMP}: ${restored_counts}"
+    fi
     _compose up -d --wait --wait-timeout 180 --no-deps --no-build --pull never --force-recreate backend
+    if [ "$FALLBACK_MODE" = "checkpoint-restore" ]; then
+        local restored_maintenance
+        restored_maintenance="$(_psql_scalar "SELECT value FROM system_settings WHERE key = 'maintenance_mode' LIMIT 1" || true)"
+        if [ "$restored_maintenance" != "true" ]; then
+            _persist_maintenance "$EVIDENCE_DIR/fallback-maintenance-repersist.log" \
+                || die "Could not persist maintenance on the restored previous backend"
+            _compose up -d --no-deps --no-build --pull never --force-recreate backend
+        fi
+    fi
     _wait_backend_maintenance 60 || die "Previous backend did not report maintenance"
     _compose up -d --no-deps --no-build --pull never --force-recreate celery-worker celery-beat
     _wait_running 180 \
@@ -3170,12 +4171,16 @@ cmd_fallback() {
     if _verify_fixture_file; then
         _record_check fallback_fixture_write pass
         _summary_set REHEARSAL_FALLBACK_FIXTURE_SHA256 "$(_fixture_file_sha256)"
-        ok "Fixture volume write survived the image fallback"
+        ok "Fixture volume write survived the fallback"
     else
         _record_check fallback_fixture_write fail
         die "Fixture volume write did not survive the fallback"
     fi
-    _require_revision "$REHEARSAL_EXPECTED_HEAD" FALLBACK_SCHEMA
+    if [ "$FALLBACK_MODE" = "checkpoint-restore" ]; then
+        _require_revision "$FALLBACK_CHECKPOINT_STAMP" FALLBACK_SCHEMA
+    else
+        _require_revision "$candidate_head" FALLBACK_SCHEMA
+    fi
     _record_check fallback_schema_head pass
     local fixture_volume_row
     fixture_volume_row="$(_psql_scalar "SELECT count(*) FROM volumes WHERE id = '55555555-5555-4555-8555-555555555555'")"
@@ -3185,18 +4190,41 @@ cmd_fallback() {
         _record_check fallback_fixture_row fail
         die "Fixture volume row is missing after fallback"
     fi
-    _record_check no_restore pass
+    if [ "$FALLBACK_MODE" = "checkpoint-restore" ]; then
+        local restored_users
+        restored_users="$(_psql_scalar "SELECT count(*) FROM users WHERE username LIKE 'rehearsal-%'" || true)"
+        if [ "$restored_users" = "2" ]; then
+            _record_check fallback_fixture_counts pass
+        else
+            _record_check fallback_fixture_counts fail
+            die "Fixture counts do not match the pre-checkpoint fixture after restore (users=${restored_users:-unknown})"
+        fi
+        _record_check checkpoint_restore pass
+    else
+        _record_check no_restore pass
+    fi
+    if _has_injection writer-failure; then
+        # The poisoned candidate never opened ingress; the rehearsal
+        # fallback (checkpoint-restore when heads differ) has now booted
+        # the previous release successfully on the restored checkpoint.
+        _record_check writer_failure_fallback_boot pass
+        _record_injection writer-failure RECOVERED pass
+    fi
     _summary_set REHEARSAL_FALLBACK_SECONDS "$(_elapsed "$started" "$(_now)")"
     _summary_set REHEARSAL_STATUS fallback
     _write_summary_json
-    ok "Fallback phase complete on the same schema"
+    if [ "$FALLBACK_MODE" = "checkpoint-restore" ]; then
+        ok "Fallback phase complete via checkpoint restore"
+    else
+        ok "Fallback phase complete on the same schema"
+    fi
 }
 
 # ─── Evidence verification ─────────────────────────────────────────────────
 
 _verify_summary_files() {
     local failures=0
-    local summary_status project schema expected_head baseline
+    local summary_status project schema expected_head baseline previous_head
     local key value
 
     for key in \
@@ -3222,6 +4250,7 @@ _verify_summary_files() {
     schema="$(_summary_get REHEARSAL_SCHEMA_VERSION || true)"
     expected_head="$(_summary_get REHEARSAL_EXPECTED_HEAD || true)"
     baseline="$(_summary_get REHEARSAL_BASELINE_REVISION || true)"
+    previous_head="$(_summary_get REHEARSAL_PREVIOUS_HEAD || true)"
 
     if [ "$schema" = "1" ]; then
         printf '[PASS] evidence schema: 1\n'
@@ -3268,6 +4297,10 @@ _verify_summary_files() {
     fi
     if [ -n "$expected_head" ] && [[ ! "$expected_head" =~ ^[a-f0-9]{12}$ ]]; then
         printf '[FAIL] expected head is malformed: %s\n' "$expected_head"
+        failures=$((failures + 1))
+    fi
+    if [ -n "$previous_head" ] && [[ ! "$previous_head" =~ ^[a-f0-9]{12}$ ]]; then
+        printf '[FAIL] previous head is malformed: %s\n' "$previous_head"
         failures=$((failures + 1))
     fi
 
@@ -3319,7 +4352,11 @@ _verify_summary_files() {
     checkpoint_file="$(_summary_get REHEARSAL_CHECKPOINT_FILE || true)"
     checkpoint_hash="$(_summary_get REHEARSAL_CHECKPOINT_SHA256 || true)"
     if [ -n "$checkpoint_file" ]; then
-        local path="$WORK_DIR/$checkpoint_file"
+        local path="$checkpoint_file"
+        case "$path" in
+            /*) ;;
+            *) path="$WORK_DIR/$checkpoint_file" ;;
+        esac
         if [ ! -f "$path" ]; then
             printf '[FAIL] checkpoint file is missing: %s\n' "$path"
             failures=$((failures + 1))
@@ -3374,10 +4411,15 @@ _verify_summary_files() {
                 printf '[FAIL] forward revision: expected=%s observed=%s\n' "${expected_head:-none}" "${forward_rev:-none}"
                 failures=$((failures + 1))
             fi
-            if [ "$initial_observed" = "$expected_head" ]; then
+            local expected_initial="$expected_head"
+            if [ "$(_summary_get REHEARSAL_MODE || true)" != "fresh-install" ] \
+                && [ -n "$previous_head" ]; then
+                expected_initial="$previous_head"
+            fi
+            if [ "$initial_observed" = "$expected_initial" ]; then
                 printf '[PASS] initial schema revision: %s\n' "$initial_observed"
             else
-                printf '[FAIL] initial schema revision: expected=%s observed=%s\n' "${expected_head:-none}" "${initial_observed:-none}"
+                printf '[FAIL] initial schema revision: expected=%s observed=%s\n' "${expected_initial:-none}" "${initial_observed:-none}"
                 failures=$((failures + 1))
             fi
             local required_check
@@ -3426,6 +4468,56 @@ _verify_summary_files() {
                     printf '[FAIL] strict fallback doctor mode: %s\n' "${doctor_fallback_mode:-missing}"
                     failures=$((failures + 1))
                 fi
+                # Extended evidence: when the shipped controller drove the
+                # forward phase, its record must agree with the summary.
+                # Legacy evidence without these keys keeps the checks above.
+                local upgrade_mode
+                upgrade_mode="$(_summary_get REHEARSAL_UPGRADE_CONTROLLER_MODE || true)"
+                if [ -n "$upgrade_mode" ]; then
+                    if [ "$upgrade_mode" = "nukelabctl-upgrade" ]; then
+                        printf '[PASS] strict upgrade controller mode: %s\n' "$upgrade_mode"
+                    else
+                        printf '[FAIL] strict upgrade controller mode: %s\n' "$upgrade_mode"
+                        failures=$((failures + 1))
+                    fi
+                    local upgrade_phase upgrade_pre upgrade_post upgrade_record
+                    upgrade_phase="$(_summary_get REHEARSAL_UPGRADE_PHASE || true)"
+                    upgrade_pre="$(_summary_get REHEARSAL_UPGRADE_PRE_REVISION || true)"
+                    upgrade_post="$(_summary_get REHEARSAL_UPGRADE_POST_MIGRATE_REVISION || true)"
+                    upgrade_record="$(_summary_get REHEARSAL_UPGRADE_RECORD_DIR || true)"
+                    if [ "$upgrade_phase" = "complete" ]; then
+                        printf '[PASS] upgrade controller phase: %s\n' "$upgrade_phase"
+                    else
+                        printf '[FAIL] upgrade controller phase: %s\n' "${upgrade_phase:-missing}"
+                        failures=$((failures + 1))
+                    fi
+                    if [ "$upgrade_post" = "$expected_head" ]; then
+                        printf '[PASS] upgrade controller post-migration revision: %s\n' "$upgrade_post"
+                    else
+                        printf '[FAIL] upgrade controller post-migration revision: expected=%s observed=%s\n' "${expected_head:-none}" "${upgrade_post:-none}"
+                        failures=$((failures + 1))
+                    fi
+                    if [ -z "$upgrade_pre" ] || [ "$upgrade_pre" = "$expected_initial" ]; then
+                        printf '[PASS] upgrade controller pre-migration revision: %s\n' "${upgrade_pre:-not-recorded}"
+                    else
+                        printf '[FAIL] upgrade controller pre-migration revision: expected=%s observed=%s\n' "$expected_initial" "$upgrade_pre"
+                        failures=$((failures + 1))
+                    fi
+                    case "$upgrade_record" in
+                        "$WORK_DIR"/*) printf '[PASS] upgrade controller record under work dir: %s\n' "$upgrade_record" ;;
+                        *)
+                            printf '[FAIL] upgrade controller record is outside the work dir: %s\n' "${upgrade_record:-missing}"
+                            failures=$((failures + 1))
+                            ;;
+                    esac
+                    value="$(_summary_get REHEARSAL_CHECK_FORWARD_CONTROLLER || true)"
+                    if [ "$value" = "pass" ]; then
+                        printf '[PASS] check forward_controller\n'
+                    else
+                        printf '[FAIL] check forward_controller: %s\n' "${value:-missing}"
+                        failures=$((failures + 1))
+                    fi
+                fi
             elif [ "$(_summary_get REHEARSAL_CTL_ISOLATION || true)" = "supported" ] \
                 && [ "$(_summary_get REHEARSAL_CTL_MODE || true)" != "compose" ]; then
                 required_checks+=(pre_upgrade)
@@ -3453,7 +4545,50 @@ _verify_summary_files() {
     case "$summary_status" in
         fallback | verified | cleaned)
             local required_check
-            for required_check in fallback fallback_worker_heartbeat fallback_fixture_write fallback_fixture_row fallback_schema_head no_restore; do
+            local -a fallback_checks=(
+                fallback fallback_worker_heartbeat fallback_fixture_write
+                fallback_fixture_row fallback_schema_head
+            )
+            local fallback_mode fallback_schema_observed
+            fallback_mode="$(_summary_get REHEARSAL_FALLBACK_MODE || true)"
+            fallback_schema_observed="$(_summary_get REHEARSAL_FALLBACK_SCHEMA_REVISION_OBSERVED || true)"
+            if [ "$fallback_mode" = "checkpoint-restore" ]; then
+                fallback_checks+=(checkpoint_restore fallback_fixture_counts)
+                if [ -n "$previous_head" ] && [ "$previous_head" = "$expected_head" ]; then
+                    printf '[FAIL] checkpoint-restore fallback recorded for equal heads (%s)\n' "$expected_head"
+                    failures=$((failures + 1))
+                fi
+                if [ -n "$previous_head" ] && [ "$fallback_schema_observed" = "$previous_head" ]; then
+                    printf '[PASS] fallback schema revision after restore: %s\n' "$fallback_schema_observed"
+                else
+                    printf '[FAIL] fallback schema revision after restore: expected=%s observed=%s\n' "${previous_head:-none}" "${fallback_schema_observed:-none}"
+                    failures=$((failures + 1))
+                fi
+                local lost_writes
+                lost_writes="$(_summary_get REHEARSAL_FALLBACK_LOST_WRITES || true)"
+                if [ -n "$lost_writes" ]; then
+                    printf '[PASS] fallback lost-writes disposition: %s\n' "$lost_writes"
+                else
+                    printf '[FAIL] fallback lost-writes disposition is missing\n'
+                    failures=$((failures + 1))
+                fi
+            else
+                # Image-only (including legacy evidence with no mode key).
+                fallback_checks+=(no_restore)
+                if [ -n "$previous_head" ] && [ "$previous_head" != "$expected_head" ] \
+                    && [ "$(_summary_get REHEARSAL_MODE || true)" != "fresh-install" ] \
+                    && [ -n "$fallback_mode" ]; then
+                    printf '[FAIL] image-only fallback recorded for differing heads (%s -> %s)\n' "$previous_head" "$expected_head"
+                    failures=$((failures + 1))
+                elif [ -n "$fallback_schema_observed" ] && [ "$fallback_schema_observed" != "$expected_head" ]; then
+                    printf '[FAIL] fallback schema revision: expected=%s observed=%s\n' "$expected_head" "$fallback_schema_observed"
+                    failures=$((failures + 1))
+                fi
+            fi
+            if [ "$(_summary_get REHEARSAL_INJECTION_WRITER_FAILURE_VERIFIER || true)" = "pass" ]; then
+                fallback_checks+=(writer_failure_fallback_boot)
+            fi
+            for required_check in "${fallback_checks[@]}"; do
                 value="$(_summary_get "REHEARSAL_CHECK_${required_check^^}" || true)"
                 if [ "$value" = "pass" ]; then
                     printf '[PASS] check %s\n' "$required_check"
@@ -3501,6 +4636,47 @@ _verify_summary_files() {
         if [ "$injection" = "interrupted" ] && [ "$(_summary_get REHEARSAL_INJECTION_INTERRUPTED_EXIT_STATUS || true)" != "143" ]; then
             printf '[FAIL] interruption did not record termination by SIGTERM\n'
             failures=$((failures + 1))
+        fi
+        if [ "$injection" = "migration-kill" ]; then
+            local kill_revision kill_counts
+            kill_revision="$(_summary_get REHEARSAL_INJECTION_MIGRATION_KILL_REVISION_AFTER_KILL || true)"
+            if [ "$kill_revision" != "$previous_head" ] && [ "$kill_revision" != "$expected_head" ]; then
+                printf '[FAIL] migration-kill revision after kill: expected=%s or %s observed=%s\n' \
+                    "${previous_head:-none}" "${expected_head:-none}" "${kill_revision:-missing}"
+                failures=$((failures + 1))
+            fi
+            kill_counts="$(_summary_get REHEARSAL_INJECTION_MIGRATION_KILL_FIXTURE_COUNTS_MATCH || true)"
+            if [ "$kill_counts" != "pass" ]; then
+                printf '[FAIL] migration-kill fixture counts after resume: %s\n' "${kill_counts:-missing}"
+                failures=$((failures + 1))
+            fi
+        fi
+        if [ "$injection" = "writer-failure" ]; then
+            local writer_phase writer_revision
+            writer_phase="$(_summary_get REHEARSAL_INJECTION_WRITER_FAILURE_PHASE_AT_FAILURE || true)"
+            case "$writer_phase" in
+                migrate | readiness)
+                    printf '[PASS] writer-failure phase at failure: %s\n' "$writer_phase"
+                    ;;
+                *)
+                    printf '[FAIL] writer-failure phase at failure: expected migrate or readiness observed=%s\n' "${writer_phase:-missing}"
+                    failures=$((failures + 1))
+                    ;;
+            esac
+            writer_revision="$(_summary_get REHEARSAL_INJECTION_WRITER_FAILURE_REVISION_AFTER_FAILURE || true)"
+            if [ -n "$previous_head" ] && [ "$writer_revision" != "$previous_head" ]; then
+                printf '[FAIL] writer-failure revision after failure: expected=%s observed=%s\n' \
+                    "$previous_head" "${writer_revision:-missing}"
+                failures=$((failures + 1))
+            fi
+        fi
+        if [ "$injection" = "session-loss" ]; then
+            local session_job_pid
+            session_job_pid="$(_summary_get REHEARSAL_INJECTION_SESSION_LOSS_JOB_PID || true)"
+            if [[ ! "$session_job_pid" =~ ^[0-9]+$ ]]; then
+                printf '[FAIL] session-loss job pid is missing or invalid: %s\n' "${session_job_pid:-missing}"
+                failures=$((failures + 1))
+            fi
         fi
         if _is_true "$REHEARSAL_REQUIRE_INJECTION_PASS"; then
             if [ "$verifier" = "pass" ]; then

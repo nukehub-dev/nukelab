@@ -20,6 +20,7 @@ from app.api import (
     admin_jobs,
     admin_operations,
     admin_queue,
+    admin_webhooks,
     analytics,
     auth,
     bulk,
@@ -41,12 +42,14 @@ from app.api import (
     search,
     server_provenance,
     server_queue,
+    server_snapshots,
     servers,
     system,
     tokens,
     users,
     volume_backups,
     volumes,
+    workload_secrets,
     workspaces,
 )
 from app.core.shutdown import get_shutdown_coordinator
@@ -252,7 +255,11 @@ app.add_middleware(AuditMiddleware)
 # Request body size limit (runs first — rejects oversized payloads before any processing)
 from app.middleware.request_size_limit import RequestSizeLimitMiddleware
 
-app.add_middleware(RequestSizeLimitMiddleware, max_size=settings.max_request_body_size)
+app.add_middleware(
+    RequestSizeLimitMiddleware,
+    max_size=settings.max_request_body_size,
+    upload_max_size=settings.volume_file_upload_max_bytes,
+)
 
 # CORS — strict in production, permissive but safe in development
 _cors_origins_list = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
@@ -301,9 +308,11 @@ app.add_middleware(TracingEnrichmentMiddleware)
 app.include_router(auth.router, prefix="/auth", tags=["auth"])
 app.include_router(users.router, prefix="/users", tags=["users"])
 app.include_router(server_provenance.router, prefix="/servers", tags=["server-provenance"])
+app.include_router(server_snapshots.router, prefix="/servers", tags=["server-snapshots"])
 app.include_router(servers.router, prefix="/servers", tags=["servers"])
 app.include_router(server_queue.router, prefix="/server-queue", tags=["server-queue"])
 app.include_router(jobs.router, prefix="/jobs", tags=["jobs"])
+app.include_router(workload_secrets.router, prefix="/workload-secrets", tags=["workload-secrets"])
 app.include_router(tokens.router, prefix="/tokens", tags=["tokens"])
 app.include_router(credits.router, prefix="/credits", tags=["credits"])
 app.include_router(credit_requests.router, prefix="/credit-requests", tags=["credit-requests"])
@@ -311,6 +320,7 @@ app.include_router(admin.router, prefix="/admin", tags=["admin"])
 app.include_router(admin_jobs.router, prefix="/admin", tags=["admin-jobs"])
 app.include_router(admin_operations.router, prefix="/admin", tags=["admin-operations"])
 app.include_router(admin_queue.router, prefix="/admin", tags=["admin-queue"])
+app.include_router(admin_webhooks.router, prefix="/admin", tags=["admin-webhooks"])
 app.include_router(preferences.router, prefix="/preferences", tags=["preferences"])
 app.include_router(
     environment_revisions.router,
@@ -336,6 +346,7 @@ app.include_router(schedules.router, prefix="/schedules", tags=["schedules"])
 app.include_router(volume_backups.router, tags=["volume-backups"])
 app.include_router(volumes.router, prefix="/volumes", tags=["volumes"])
 app.include_router(analytics.router, prefix="/analytics", tags=["analytics"])
+app.include_router(analytics.admin_router, prefix="/admin", tags=["admin-analytics"])
 app.include_router(workspaces.router, prefix="/workspaces", tags=["workspaces"])
 app.include_router(search.router, prefix="/search", tags=["search"])
 app.include_router(ip_restriction.router, prefix="/admin", tags=["admin"])

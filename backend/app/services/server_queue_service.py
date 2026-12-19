@@ -41,7 +41,11 @@ from app.schemas.server_queue import (
     QueueRequestSummary,
     QueueResources,
 )
-from app.services.resource_pool_service import ResourcePoolService
+from app.services.resource_pool_service import (
+    QueueFitEstimate,
+    ResourcePoolService,
+    queue_effective_priority_expression,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +54,7 @@ _SAFE_REASON_RE = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _ADMIN_MAX_OFFSET = 1000
 _ADMIN_STATUSES = ("pending", "scheduled", "starting", "started", "failed", "cancelled")
 _DISPLAY_NAME_MAX = 120
+_EXPIRE_BATCH_LIMIT = 100
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
@@ -191,10 +196,33 @@ class ServerQueueService:
             raise QueueError("request_not_found", 404)
         return entry
 
-    async def describe(self, entry: ServerQueue) -> QueueEntryResponse:
+    async def describe(
+        self,
+        entry: ServerQueue,
+        *,
+        _estimates: dict[uuid.UUID, QueueFitEstimate] | None = None,
+    ) -> QueueEntryResponse:
+        """Describe one entry, simulating its fit when it is still pending.
+
+        ``_estimates`` lets list reads share one simulation pass instead of
+        replaying the whole pending set per row.
+        """
+        estimate: QueueFitEstimate | None = None
         position = None
         if entry.status == "pending":
-            position = await ResourcePoolService(self.db).get_queue_position(str(entry.id))
+            if _estimates is None:
+                try:
+                    _estimates = await ResourcePoolService(self.db).simulate_queue()
+                except Exception:
+                    _estimates = {}
+            estimate = _estimates.get(entry.id)
+            if estimate is not None:
+                position = estimate.position
+            else:
+                # Raced out of the simulated pending set (claimed/cancelled
+                # between reads) or beyond the simulation bound: keep the
+                # historical position lookup, but never invent an ETA.
+                position = await ResourcePoolService(self.db).get_queue_position(str(entry.id))
         reason_code = _safe_reason_code(entry.reason_code)
         return QueueEntryResponse(
             id=entry.id,
@@ -211,6 +239,13 @@ class ServerQueueService:
             ),
             status=entry.status,
             position=position,
+            eta_seconds=estimate.eta_seconds if estimate is not None else None,
+            blocking_reason=(
+                estimate.blocking_reason
+                if estimate is not None
+                else ("unknown" if entry.status == "pending" else "none")
+            ),
+            ahead_count=estimate.ahead_count if estimate is not None else None,
             reason_code=reason_code,
             message=_MESSAGES.get(
                 reason_code,
@@ -254,8 +289,14 @@ class ServerQueueService:
                 .limit(page_size)
             )
         ).all()
+        estimates: dict[uuid.UUID, QueueFitEstimate] = {}
+        if any(entry.status == "pending" for entry in entries):
+            try:
+                estimates = await ResourcePoolService(self.db).simulate_queue()
+            except Exception:
+                estimates = {}
         return QueuePageResponse(
-            items=[await self.describe(entry) for entry in entries],
+            items=[await self.describe(entry, _estimates=estimates) for entry in entries],
             total=total or 0,
             page=page,
             page_size=page_size,
@@ -270,8 +311,8 @@ class ServerQueueService:
                 select(ServerQueue.id)
                 .where(ServerQueue.status == "pending")
                 .order_by(
-                    ServerQueue.priority.desc(),
-                    ServerQueue.requested_at.asc(),
+                    queue_effective_priority_expression().desc(),
+                    ServerQueue.requested_at.asc().nulls_last(),
                     ServerQueue.id.asc(),
                 )
             )
@@ -960,14 +1001,66 @@ class ServerQueueService:
         await acquire_admission_lock(self.db)
 
     async def expire_pending(self) -> int:
-        """Expire pending only; a live or uncertain launch keeps its protection."""
-        result = await self.db.execute(
-            update(ServerQueue)
-            .where(
-                ServerQueue.status == "pending",
-                ServerQueue.expires_at <= utc_now(),
+        """Expire a bounded batch of pending rows and notify their owners.
+
+        A live or uncertain launch keeps its protection: only ``pending``
+        rows whose deadline has passed transition. The expiry itself is
+        committed first; each owner then receives the preference-gated
+        queue-timeout notification (best-effort per row, so one delivery
+        failure never blocks the remaining expiries or undoes the expiry).
+        Returns the number of rows expired in this pass.
+        """
+        # Imported lazily: notification_service imports the Celery task
+        # module, which already imports the queue dispatch stack.
+        from app.services.notification_service import NotificationService
+
+        now = utc_now()
+        candidate_ids = (
+            await self.db.scalars(
+                select(ServerQueue.id)
+                .where(
+                    ServerQueue.status == "pending",
+                    ServerQueue.expires_at <= now,
+                )
+                .order_by(ServerQueue.requested_at.asc().nulls_last(), ServerQueue.id.asc())
+                .limit(_EXPIRE_BATCH_LIMIT)
             )
-            .values(status="cancelled", reason_code="queue_expired", updated_at=utc_now())
-        )
-        await self.db.flush()
-        return result.rowcount
+        ).all()
+        if not candidate_ids:
+            await self.db.commit()
+            return 0
+        expired = (
+            await self.db.execute(
+                update(ServerQueue)
+                .where(
+                    ServerQueue.id.in_(candidate_ids),
+                    ServerQueue.status == "pending",
+                    ServerQueue.expires_at <= now,
+                )
+                .values(status="cancelled", reason_code="queue_expired", updated_at=now)
+                .returning(ServerQueue.user_id, ServerQueue.server_name)
+            )
+        ).all()
+        count = len(expired)
+        if count == 0:
+            await self.db.commit()
+            return 0
+        await self.db.commit()
+        for owner_id, server_name in expired:
+            try:
+                await NotificationService(self.db).queue_timeout(
+                    owner_id, server_name or "queued server"
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Queue expiry notification deferred",
+                    extra={"error_class": type(exc).__name__},
+                )
+                try:
+                    await self.db.rollback()
+                except Exception:
+                    pass
+        # A suppressed in-app preference enqueues channels without committing;
+        # end the pass with no transaction open for the next caller.
+        await self.db.commit()
+        return count

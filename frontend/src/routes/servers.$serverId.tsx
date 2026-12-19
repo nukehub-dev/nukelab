@@ -13,6 +13,7 @@ import {
   Network,
   Zap,
   Play,
+  Pause as PauseIcon,
   Square,
   RotateCcw,
   Trash2,
@@ -45,6 +46,8 @@ import { parseMemoryToBytes } from '../lib/task-rates'
 import { springs } from '../lib/animations'
 import { useConfirmDialog } from '../components/ui/confirm-dialog'
 import { useActivityHeartbeat } from '../hooks/use-activity-heartbeat'
+import { api } from '../lib/api'
+import { useToastStore } from '../stores/toast-store'
 
 export const Route = createFileRoute('/servers/$serverId')({
   component: ServerDetailPage,
@@ -136,7 +139,10 @@ function ExternalUrlLink({
   server: { id: string; status: string; username?: string; name: string; external_url?: string }
   onStart: () => Promise<boolean>
   requestReason: () => Promise<string | null>
-  isOperationPending: (serverId: string, type?: 'start' | 'stop' | 'restart' | 'delete') => boolean
+  isOperationPending: (
+    serverId: string,
+    type?: 'start' | 'stop' | 'restart' | 'delete' | 'pause' | 'resume'
+  ) => boolean
   canAccess: boolean
   isOwnServer: boolean
 }) {
@@ -200,6 +206,8 @@ function ServerDetailPage() {
     startServer,
     stopServer,
     restartServer,
+    pauseServer,
+    resumeServer,
     deleteServer,
     startServerAsync,
     promptAccessReason,
@@ -351,6 +359,23 @@ function ServerDetailPage() {
           {server.status === 'running' && (
             <>
               <button
+                onClick={() => pauseServer(server)}
+                disabled={isOperationPending(server.id, 'pause')}
+                className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 rounded-lg bg-amber-500/10 text-amber-400 hover:bg-amber-500/20 transition-all duration-100 text-sm font-medium disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
+              >
+                {isOperationPending(server.id, 'pause') ? (
+                  <RotateCcw className="w-4 h-4 animate-spin" />
+                ) : (
+                  <PauseIcon className="w-4 h-4" />
+                )}
+                <span className="hidden sm:inline">
+                  {isOperationPending(server.id, 'pause') ? 'Pausing...' : 'Pause'}
+                </span>
+                <span className="sm:hidden">
+                  {isOperationPending(server.id, 'pause') ? '...' : 'Pause'}
+                </span>
+              </button>
+              <button
                 onClick={() => stopServer(server)}
                 disabled={isOperationPending(server.id, 'stop')}
                 className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 rounded-lg bg-amber-500/10 text-amber-400 hover:bg-amber-500/20 transition-all duration-100 text-sm font-medium disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
@@ -383,6 +408,53 @@ function ServerDetailPage() {
                 <span className="sm:hidden">
                   {isOperationPending(server.id, 'restart') ? '...' : 'Restart'}
                 </span>
+              </button>
+            </>
+          )}
+          {server.status === 'paused' && (
+            <>
+              <button
+                onClick={() => resumeServer(server)}
+                disabled={isOperationPending(server.id, 'resume')}
+                className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 rounded-lg bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20 transition-all duration-100 text-sm font-medium disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
+              >
+                {isOperationPending(server.id, 'resume') ? (
+                  <RotateCcw className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Play className="w-4 h-4" />
+                )}
+                <span className="hidden sm:inline">
+                  {isOperationPending(server.id, 'resume') ? 'Resuming...' : 'Resume'}
+                </span>
+                <span className="sm:hidden">
+                  {isOperationPending(server.id, 'resume') ? '...' : 'Resume'}
+                </span>
+              </button>
+              <button
+                onClick={() => stopServer(server)}
+                disabled={isOperationPending(server.id, 'stop')}
+                className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 rounded-lg bg-amber-500/10 text-amber-400 hover:bg-amber-500/20 transition-all duration-100 text-sm font-medium disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
+              >
+                {isOperationPending(server.id, 'stop') ? (
+                  <RotateCcw className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Square className="w-4 h-4" />
+                )}
+                <span className="hidden sm:inline">
+                  {isOperationPending(server.id, 'stop') ? 'Stopping...' : 'Stop'}
+                </span>
+                <span className="sm:hidden">
+                  {isOperationPending(server.id, 'stop') ? '...' : 'Stop'}
+                </span>
+              </button>
+              <button
+                onClick={() => restartServer(server)}
+                disabled={isOperationPending(server.id, 'restart')}
+                className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 rounded-lg bg-primary/10 text-primary hover:bg-primary/20 transition-all duration-100 text-sm font-medium disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
+              >
+                <RotateCcw className="w-4 h-4" />
+                <span className="hidden sm:inline">Restart</span>
+                <span className="sm:hidden">Restart</span>
               </button>
             </>
           )}
@@ -683,9 +755,11 @@ function ServerDetailPage() {
             <span className="text-xs text-muted-foreground">
               {isLive
                 ? 'Live metrics'
-                : server.status === 'stopped'
-                  ? 'Server stopped'
-                  : 'Connecting...'}
+                : server.status === 'paused'
+                  ? 'Server paused'
+                  : server.status === 'stopped'
+                    ? 'Server stopped'
+                    : 'Connecting...'}
             </span>
           </div>
 
@@ -901,6 +975,21 @@ function ServerDetailPage() {
             tail={logsData?.tail}
             isLoading={logsLoading}
             onPauseChange={setLogsPaused}
+            onDownload={async () => {
+              try {
+                await api.download(
+                  `/servers/${serverId}/logs/download?tail=1000`,
+                  `server-${serverId}-logs.txt`
+                )
+              } catch (error) {
+                useToastStore.getState().addToast({
+                  type: 'error',
+                  title: 'Log download failed',
+                  message: error instanceof Error ? error.message : 'Could not download logs.',
+                  duration: 8000,
+                })
+              }
+            }}
           />
         </motion.div>
       )}

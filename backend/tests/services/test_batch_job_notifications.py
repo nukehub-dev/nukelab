@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.notification import Notification
 from app.services.batch_job_finalizer import BatchJobFinalizer
 from app.services.batch_job_notifications import (
+    CANCELLED_EVENT_KEY,
     EVENT_KEY,
     BatchJobNotifier,
     notification_dedupe_key,
@@ -117,7 +118,8 @@ async def test_repeated_notification_creates_one_row(db_session, test_user):
 
 
 @pytest.mark.asyncio
-async def test_suppressed_primary_event_falls_back_to_in_app(db_session, test_user):
+async def test_suppressed_primary_event_creates_no_row(db_session, test_user):
+    """Disabling every channel suppresses delivery; there is no in-app fallback."""
     user_id = test_user.id
     test_user.preferences = {
         "notifications": {
@@ -131,17 +133,95 @@ async def test_suppressed_primary_event_falls_back_to_in_app(db_session, test_us
     }
     await db_session.commit()
 
+    with patch("app.services.notification_service.send_notification_channels") as channels:
+        created = await BatchJobNotifier(db_session).notify_terminal(
+            job_id=uuid.uuid4(),
+            owner_id=user_id,
+            job_name="suppressed",
+            state="succeeded",
+        )
+
+    assert created is False
+    channels.delay.assert_not_called()
+    assert await _notifications(db_session, user_id) == []
+
+
+@pytest.mark.asyncio
+async def test_email_webhook_preference_is_honoured_without_in_app(db_session, test_user):
+    """Email/webhook-only preferences enqueue channels under the real event key."""
+    user_id = test_user.id
+    test_user.preferences = {
+        "notifications": {
+            "events": [
+                {
+                    "event": EVENT_KEY,
+                    "channels": {"email": True, "webhook": True, "in_app": False, "push": False},
+                }
+            ]
+        }
+    }
+    await db_session.commit()
+
+    with patch("app.services.notification_service.send_notification_channels") as channels:
+        created = await BatchJobNotifier(db_session).notify_terminal(
+            job_id=uuid.uuid4(),
+            owner_id=user_id,
+            job_name="channels",
+            state="succeeded",
+        )
+
+    assert created is False
+    assert await _notifications(db_session, user_id) == []
+    channels.delay.assert_called_once()
+    assert channels.delay.call_args.kwargs["event_key"] == EVENT_KEY
+
+
+@pytest.mark.asyncio
+async def test_cancelled_state_uses_cancelled_event_key(db_session, test_user):
+    user_id = test_user.id
+    job_id = uuid.uuid4()
+
     created = await BatchJobNotifier(db_session).notify_terminal(
-        job_id=uuid.uuid4(),
+        job_id=job_id,
         owner_id=user_id,
-        job_name="fallback",
-        state="succeeded",
+        job_name="cancel me",
+        state="cancelled",
     )
 
     assert created is True
-    notifications = await _notifications(db_session, user_id)
-    assert len(notifications) == 1
-    assert notifications[0].extra_data["event_key"] == EVENT_KEY
+    notification = (await _notifications(db_session, user_id))[0]
+    assert notification.extra_data["event_key"] == CANCELLED_EVENT_KEY
+    assert notification.extra_data["terminal_state"] == "cancelled"
+    assert notification.severity == "warning"
+    assert "cancelled" in notification.title.lower()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_email_preference_enqueues_under_cancelled_key(db_session, test_user):
+    user_id = test_user.id
+    test_user.preferences = {
+        "notifications": {
+            "events": [
+                {
+                    "event": CANCELLED_EVENT_KEY,
+                    "channels": {"email": True, "webhook": False, "in_app": True, "push": False},
+                }
+            ]
+        }
+    }
+    await db_session.commit()
+
+    with patch("app.services.notification_service.send_notification_channels") as channels:
+        created = await BatchJobNotifier(db_session).notify_terminal(
+            job_id=uuid.uuid4(),
+            owner_id=user_id,
+            job_name="cancel channels",
+            state="cancelled",
+        )
+
+    assert created is True
+    channels.delay.assert_called_once()
+    assert channels.delay.call_args.kwargs["event_key"] == CANCELLED_EVENT_KEY
 
 
 @pytest.mark.asyncio

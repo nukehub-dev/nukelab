@@ -328,9 +328,17 @@ class CreditService:
         if not plan or plan.cost_per_hour <= 0:
             return 0
 
-        # Exact runtime in seconds
+        # Exact runtime in seconds. Paused intervals are billing-frozen:
+        # completed pauses are accumulated in paused_seconds on resume (and
+        # folded by stop-from-paused), and a still-open pause interval up to
+        # stopped_at counts too if a caller reconciles without folding.
         duration = server.stopped_at - server.started_at
         duration_seconds = duration.total_seconds()
+        paused_seconds = float(getattr(server, "paused_seconds", 0.0) or 0.0)
+        paused_at = getattr(server, "paused_at", None)
+        if paused_at is not None and server.stopped_at > paused_at:
+            paused_seconds += (server.stopped_at - paused_at).total_seconds()
+        duration_seconds -= paused_seconds
 
         if duration_seconds <= 0:
             return 0

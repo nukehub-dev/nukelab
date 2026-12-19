@@ -16,7 +16,7 @@ from app.models.server_launch_operation import ServerLaunchOperation
 from app.services.admission_service import acquire_admission_lock
 
 ACTIVE_STATES = ("prepared", "executing", "uncertain")
-ACTIONS = ("create", "start", "restart", "update", "stop", "delete")
+ACTIONS = ("create", "start", "restart", "update", "stop", "delete", "pause", "unpause")
 
 
 def is_offline_update(operation: ServerLaunchOperation) -> bool:
@@ -24,7 +24,7 @@ def is_offline_update(operation: ServerLaunchOperation) -> bool:
         operation.action == "update"
         and operation.generation is None
         and operation.revision_id is None
-        and operation.previous_status not in ("running", "starting", "stopping")
+        and operation.previous_status not in ("running", "starting", "stopping", "paused")
         and bool(operation.request_payload)
     )
 

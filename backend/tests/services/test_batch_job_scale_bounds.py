@@ -143,9 +143,15 @@ async def test_list_cursor_is_fair_ordered_and_payload_bounded(db_session, test_
                 "reason_code",
                 "environment_name",
                 "created_at",
+                "scheduled_for",
                 "started_at",
                 "finished_at",
                 "can_cancel",
+                "attempt_number",
+                "parent_id",
+                "root_id",
+                "group_id",
+                "next_attempt_at",
             }
             assert len(item.name) <= 120
             assert len(item.environment_name) <= 120
@@ -383,7 +389,13 @@ async def test_owner_history_and_queued_dispatch_plans_use_intended_indexes(db_s
         )
     ).scalar()
     dispatch = json.loads(dispatch_plan) if isinstance(dispatch_plan, str) else dispatch_plan
-    assert "ix_batch_jobs_pending_dispatch" in _plan_indexes(dispatch)
+    # The planner may pick any of the dispatch-family indexes for this shape;
+    # the contract is an indexed (non-sequential) bounded plan.
+    assert _plan_indexes(dispatch) & {
+        "ix_batch_jobs_pending_dispatch",
+        "ix_batch_jobs_queued_expiry",
+        "ix_batch_jobs_scheduled_due",
+    }
 
 
 @pytest.mark.asyncio

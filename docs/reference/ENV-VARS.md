@@ -65,6 +65,10 @@ See `.env.example` for per-role RPM limits (`RATE_LIMIT_*_RPM`) and the master
 | `LOCAL_AUTH_BCRYPT_ROUNDS` | bcrypt cost factor |
 | `DEV_MODE` | Auto-create dev admin account |
 | `DEV_ADMIN_USER` / `DEV_ADMIN_PASSWORD` | Dev admin credentials |
+| `PASSWORD_RESET_TOKEN_TTL_HOURS` | Password-reset token lifetime, default `1` hour (backend only) |
+| `EMAIL_VERIFICATION_TOKEN_TTL_HOURS` | Email-verification token lifetime, default `24` hours (backend only) |
+| `AUTH_REQUIRE_2FA_FOR_ADMINS` | Require TOTP enrollment for `ADMIN_ACCESS` password logins via a setup-required pending challenge (never a lockout); default `false`, backend only |
+| `AUTH_2FA_PENDING_TOKEN_MINUTES` | Pending two-factor challenge token lifetime, default `5` minutes |
 
 ### OAuth / OIDC
 
@@ -77,6 +81,8 @@ See `.env.example` for per-role RPM limits (`RATE_LIMIT_*_RPM`) and the master
 | `OAUTH_CALLBACK_URL` | Redirect URI registered with provider |
 | `OAUTH_SCOPE` / `OAUTH_USERNAME_CLAIM` / `OAUTH_EMAIL_CLAIM` / `OAUTH_NAME_CLAIM` / `OAUTH_PICTURE_CLAIM` | Claim mapping |
 | `OAUTH_PKCE_ENABLED` | Enable PKCE |
+| `OAUTH_ISSUER` / `OAUTH_JWKS_URL` | Manual issuer / JWKS overrides used only when discovery provides none (backend only) |
+| `OAUTH_PROFILE_URL` | Profile/userinfo endpoint override (backend only) |
 
 Logout is OIDC RP-initiated: for OAuth-authenticated users, `POST /api/auth/logout`
 returns an `oauth_logout_url` (from the discovered `end_session_endpoint` or
@@ -143,7 +149,9 @@ local-only.
 | `DOCKER_PULL_POLICY` | `always`, `if-not-present`, or `never` |
 | `CONTAINER_RUNTIME` | Container runtime driver (`docker` covers Podman; `kubernetes` reserved for the future k3s driver) |
 | `COMPOSE_OVERLAYS` | Space-separated extra compose files |
-| `VOLUME_STORAGE_PATH` | Host path for volume file operations |
+| `VOLUME_STORAGE_PATH` | Host path bind-mounted read-write into backend+celery-worker for volume file operations (default `/tmp/nukelab-volumes` in dev; production Docker `/var/lib/docker/volumes`, Podman rootless `~/.local/share/containers/storage/volumes`, rootful `/var/lib/containers/storage/volumes`) |
+| `VOLUME_FILE_UPLOAD_MAX_BYTES` | Max single volume-upload size, default `104857600` (backend only; uploads stream to a temp file, no visible partial) |
+| `VOLUME_FOLDER_DOWNLOAD_MAX_ENTRIES` / `_MAX_BYTES` | Bounded folder-download archive caps, defaults `10000` / `536870912` (backend only; snapshot built under the volume guard before streaming) |
 | `XFS_QUOTA_ENABLED` | Enable kernel-enforced XFS project quotas |
 | `XFS_QUOTA_DEVICE_PATH` | Read-only host block device for `xfs_quota` when quotas are enabled; commented out in `.env.example` but accepted by `check-env` |
 | `GPU_ENABLED` | Enable NVIDIA GPU passthrough for user servers (see `docs/operations/GPU-SETUP.md`) |
@@ -158,6 +166,8 @@ local-only.
 | `QUEUE_TIMEOUT_SECONDS` | Maximum age of a waiting request before expiry |
 | `QUEUE_MAX_PENDING_PER_OWNER` | Maximum simultaneous pending requests per owner |
 | `QUEUE_MAX_PENDING_TOTAL` | Maximum simultaneous pending requests platform-wide |
+| `QUEUE_AGING_ENABLED` | Optional wait-time aging promotion at dispatch/read time, default `false`; set identically on backend+celery-worker |
+| `QUEUE_AGING_INTERVAL_MINUTES` / `_BONUS_PER_INTERVAL` / `_MAX_BONUS` | Wait interval per bonus point, defaults `60`/`1`/`5`; priority bonus capped at max (no effect while aging is disabled) |
 | `WORKER_HEARTBEAT_INTERVAL_SECONDS` | Worker/executor heartbeat cadence (default 5s) |
 | `WORKER_HEARTBEAT_STALE_SECONDS` | Age after which a heartbeat is stale (default 20s; must exceed the interval) |
 | `OPERATION_HEARTBEAT_INTERVAL_SECONDS` | Operation heartbeat cadence while a fenced launch/backup/restore row is active (default 10s) |
@@ -208,10 +218,24 @@ The owner/admin history surfaces remain readable while submission is disabled.
 | `BATCH_JOBS_RECOVERY_BATCH_SIZE` | `50` | Maximum stale jobs inspected per recovery pass |
 | `BATCH_JOBS_PIDS_LIMIT` | `256` | Per-job process limit |
 | `BATCH_JOBS_TMPFS_BYTES` | `67108864` | Per-job `/tmp` tmpfs size (64 MiB); `/home` uses a fixed 16 MiB |
+| `BATCH_JOBS_RETRY_MAX_ATTEMPTS` | `5` | Configuration ceiling for a submission's total retry attempts (first attempt included; `1` = no retry) |
+| `BATCH_JOBS_RETRY_DEFAULT_BACKOFF_SECONDS` | `60` | Retry backoff used when a policy omits its initial delay |
+| `BATCH_JOBS_RETRY_MAX_BACKOFF_SECONDS` | `3600` | Upper bound for any retry backoff base/cap a submission may request |
+| `BATCH_JOBS_RETRY_MAX_TOTAL_CREDITS_PER_ROOT` | `100000` | Worst-case credit cap per retry chain root (per-attempt hold × attempts) enforced at submission with 422 |
+| `BATCH_JOBS_RETRY_SPAWN_INTERVAL_SECONDS` | `30` | Celery Beat cadence that re-drives due retry spawn intents (also the crash-recovery scan) |
+| `BATCH_JOBS_RETRY_SPAWN_BATCH_SIZE` | `50` | Maximum retry intents spawned per scan pass |
+| `BATCH_JOBS_SWEEP_MAX_CHILDREN` | `20` | Maximum member jobs in one atomic parameter-sweep submission |
+| `BATCH_JOBS_SECRETS_ENABLED` | `false` | Scoped workload-secrets pilot; requires `WORKLOAD_SECRET_ENCRYPTION_KEYS` on **backend and celery-worker** (not beat) — either side alone reports secrets unavailable / fails jobs `secret_unavailable` |
+| `WORKLOAD_SECRET_ENCRYPTION_KEYS` | (empty) | Comma-separated `key_id:base64` 32-byte keys; first = current encryption key, rest = decrypt keyring. Generate: `python3 -c "import os,base64;print(base64.b64encode(os.urandom(32)).decode())"`. Never derived from `JWT_SECRET`; malformed values fail config load |
 
 The cohort key is `BATCH_JOBS_ALLOWED_USER_IDS` (plural) even for a single owner.
 See [BATCH-JOBS.md](../architecture/BATCH-JOBS.md) for admission, runtime and
-recovery behavior. Submission stays zero-cost until a settlement contract exists.
+recovery behavior. Zero-cost plans always work; paid plans additionally require
+`BATCH_JOBS_ALLOW_PAID_PLANS=true` + `CREDITS_ENABLED=true` (hold =
+`ceil(rate × max_runtime_seconds / 3600)`, minimum 1; unused authorization is
+refunded at terminal proof). Keep submission/admission caps identical on
+backend+celery-worker; on celery-beat only the dispatch/monitor/recovery/
+log-purge and retry-spawn intervals have effect.
 
 Recovery reminders are not configurable through environment variables. While an
 `uncertain` launch or `recovery_required` volume row remains unresolved, Celery
@@ -289,9 +313,24 @@ disabled. See [BACKUP-RESTORE.md](../operations/BACKUP-RESTORE.md).
 | `PROMETHEUS_ENABLED` | Expose `/api/metrics` and start the Prometheus overlay |
 | `GRAFANA_ENABLED` | Start the Grafana overlay |
 | `REQUEST_METRICS_ENABLED` | Enable request-metrics middleware |
+| `ALERTMANAGER_ENABLED` / `_FROM` / `_EMAIL_TO` | Alertmanager overlay toggle, sender, and default mailbox (alertmanager container only) |
+| `ALERTMANAGER_WEBHOOK_URL` / `_DEADMAN_URL` | Critical-route and deadman webhook receivers (alertmanager container only) |
+| `ALERTMANAGER_EXTERNAL_URL` | External URL advertised in notifications (compose-only; see `.env.example`) |
 | `REQUEST_METRICS_STORE` | `db`, `prometheus`, or `both` |
 
 See `.env.example` for the full list, defaults, and inline documentation.
+
+### Host / `nukelabctl` shell variables
+
+Export these in the operator shell — do **not** put them in `.env`
+(`check-env` reports them as unknown there):
+
+| Variable | Description |
+|---|---|
+| `NUKELAB_UPGRADE_RECORD_DIR` | Exact upgrade-controller record directory override (default under `/var/backups/nukelab/upgrades/`; see also `--record-dir`) |
+| `NUKELAB_UPGRADE_RECORD_ROOT` | Parent root for upgrade records when no exact dir is set |
+| `NUKELAB_BACKUP_STATUS_DIR` | Directory for the `nukelab_backup_last_success` Prometheus textfile gauge written by host-scheduled backups (see [BACKUP-RESTORE.md](../operations/BACKUP-RESTORE.md)) |
+| `BACKUP_RETENTION_DAYS` | Default retention for `./nukelabctl backup --retention-days` when the flag is omitted |
 
 ## Related documents
 

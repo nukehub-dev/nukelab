@@ -49,6 +49,15 @@ _JOURNAL_RELATIONS: dict[str, frozenset[str]] = {
             "fencing_token",
             "prepare_requested_at",
             "prepared_at",
+            "scheduled_for",
+            "activated_at",
+            "parent_id",
+            "root_id",
+            "attempt_number",
+            "retry_policy",
+            "next_attempt_at",
+            "retry_spawn_pending",
+            "input_volumes",
         }
     ),
 }
@@ -429,6 +438,10 @@ celery_app.conf.update(
         "purge-batch-job-logs": {
             "task": "app.tasks.purge_batch_job_logs",
             "schedule": float(settings.batch_jobs_log_purge_interval_seconds),
+        },
+        "spawn-due-batch-job-retries": {
+            "task": "app.tasks.spawn_due_batch_job_retries",
+            "schedule": float(settings.batch_jobs_retry_spawn_interval_seconds),
         },
         "evaluate-schedules": {
             "task": "app.tasks.evaluate_schedules",

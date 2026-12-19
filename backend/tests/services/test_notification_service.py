@@ -294,6 +294,7 @@ class TestNotificationServiceQueueMethods:
         assert notif is not None
         assert "timeout" in notif.message.lower()
         assert notif.severity == "warning"
+        assert notif.extra_data["event_key"] == "queue_expired"
 
 
 class TestNotificationServiceWorkspaceMethods:
@@ -383,15 +384,6 @@ class TestNotificationServiceSystemMethods:
         assert notif is not None
         assert notif.title == "Upgrade"
         assert "down for 1 hour" in notif.message
-
-    @pytest.mark.asyncio
-    async def test_server_backup_completed(self, db_session, test_user):
-        service = NotificationService(db_session)
-        notif = await service.server_backup_completed(test_user.id, "backup-srv", "1.2 GB")
-        assert notif is not None
-        assert "backup" in notif.message.lower()
-        assert "1.2 GB" in notif.message
-        assert notif.severity == "success"
 
 
 class TestNotificationServicePrefs:

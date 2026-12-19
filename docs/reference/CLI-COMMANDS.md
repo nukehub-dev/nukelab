@@ -47,6 +47,13 @@ The dev and production stacks use the same container names; only one may run at 
 ./nukelabctl build env base   # builds the auth sidecar, then base environment images
 ./nukelabctl update         # Pull images and rebuild/re-pull; run restart to apply
 ./nukelabctl update --cache # Reuse layer cache
+./nukelabctl upgrade --target-version <target>  # Pinned upgrade controller (detached, resumable)
+./nukelabctl upgrade --dry-run --target-version <target>  # Preview phases + preflight, no mutation
+./nukelabctl upgrade --record-dir <dir> --target-version <target>  # Explicit record directory (default under /var/backups/nukelab/upgrades/)
+# (--expected-version belongs to `doctor`, not `upgrade`; run `./nukelabctl upgrade --help` for all options)
+./nukelabctl upgrade --status                     # Show active/last upgrade phase + log tail
+./nukelabctl upgrade --resume                     # Resume after agreement checks
+./nukelabctl upgrade --rollback                   # Image-only rollback on a compatible schema
 ./nukelabctl pull           # Pull base images used by compose services
 ./nukelabctl cache-toolchain <image>
 ```
@@ -102,7 +109,7 @@ You can also set `COMPOSE_OVERLAYS` in `.env` to always include overlays.
 ### Backup and restore
 
 ```bash
-./nukelabctl backup
+./nukelabctl backup --retention-days 30  # verified dump + prune older routine/pre-migration backups (newest never deleted)
 ./nukelabctl restore backups/nukelab_backup_YYYYMMDD_HHMMSS.sql   # asks for confirmation; --yes skips
 ./nukelabctl restore --yes --stamp <revision> backups/pre-migrate-<version>-<revision>-<timestamp>.dump
 ```

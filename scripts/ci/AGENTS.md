@@ -8,7 +8,9 @@ the browser suite; the same commands work on a local checkout.
 `seed-jobs-fixture.py` seeds the zero-cost and paid batch-job plans and the
 approved local-identity revision used by the job browser and drill lanes, and
 `jobs-drill.sh` runs the opt-in checkpoint interruption drill. `upgrade-rehearsal.sh`
-runs the isolated forward/fallback production-upgrade rehearsal. The same
+runs the isolated forward/fallback production-upgrade rehearsal.
+`toolchain-manifest-smoke.sh` runs the conda-base toolchain manifest generator
+against the e2e fixture activation script and asserts the manifest shape. The same
 commands work locally.
 
 ## Ownership
@@ -18,12 +20,25 @@ remain owned by `.github/workflows/` and their respective domains.
 
 ## Local Contracts
 
-- `e2e-stack.sh` takes exactly one subcommand: `build [--workspace]`, `start`,
-  `wait`, `stop`, or `fixtures`. Unknown subcommands and flags exit non-zero.
+- `e2e-stack.sh` takes exactly one subcommand: `build [--workspace] [--dev]
+  [--toolchain]`, `start`, `wait`, `stop`, or `fixtures [--toolchain]`.
+  Unknown subcommands and flags exit non-zero.
 - `build` builds the backend/frontend compose images, the volume helper, the
-  base environment, and fixture A/B; `--workspace` builds `base`, `conda-base`
-  and `workspace` instead, without the helper/fixtures the IDE suite does not
-  use. `fixtures` builds only the A/B runtime images.
+  base environment, and fixture A/B; any of `--workspace`/`--dev`/`--toolchain`
+  builds the environment chain instead (`base`, `conda-base`, plus `workspace`
+  and/or `dev`), without the helper/fixtures the IDE suites do not use, and
+  `--toolchain` additionally builds the toolchain fixture from the just-built
+  conda-base. `fixtures` builds only the A/B runtime images, or only the
+  toolchain fixture (`nukelab-e2e-toolchain:latest`, `E2E_TOOLCHAIN_IMAGE`)
+  with `--toolchain`.
+- `toolchain-manifest-smoke.sh` runs `nukelab-generate-toolchain-manifest`
+  inside the built conda-base image (`E2E_CONDA_BASE_IMAGE`, default
+  `nukelab-environment-conda-base:latest`) against
+  `frontend/e2e/fixtures/toolchain-env.sh` and asserts the generated manifest
+  (`env` scalars, `env_prepend` PATH entries, mounts). `--manifest <path>`
+  asserts an existing manifest without an engine (hermetic regressions in
+  `scripts/tests/test_toolchain_manifest_smoke.sh` use this mode); `--output
+  <path>` copies the generated manifest out of the container run.
 - `start` runs `./nukelabctl start all --no-build`; `wait` polls the backend
   health endpoint, the frontend origin, and admin login with a bounded
   deadline; `stop` uses `./nukelabctl stop all --include-servers` and then
@@ -101,28 +116,62 @@ remain owned by `.github/workflows/` and their respective domains.
   and moves Traefik to high host ports; it refuses the production `nukelab` /
   `nukelab-dev` projects. It resolves one Compose command (honoring a pre-set
   `COMPOSE`) for harness and `nukelabctl` subprocesses and records its
-  executable/version. Strict mode is the default: the shipped
-  `doctor --pre-upgrade`, `db-migrate` and `doctor --post-upgrade` paths are
-  mandatory, and a skip, fallback or failure fails the run. The busy fixture
-  must fail preflight before drain; ingress is stopped first and every stop is
-  verified before writers; the checkpoint uses the shipped plain-SQL dump path and is verified by
-  loading it into a scratch database; test-only stop/checkpoint injections fail before a
-  candidate writer; the candidate starts cold with persisted maintenance and
-  ingress closed, the local verifier must pass with `--allow-maintenance`,
-  maintenance is cleared through the private `SettingService` path plus a
-  bounded backend restart, and public verification must then pass. The
-  historical-heartbeat injection proves a fresh old row cannot satisfy
-  readiness until the current worker registers. The frontend is started and
-  health-checked before Traefik opens. The interruption injection requires a
-  pending readiness waiter to exit on SIGTERM and a retry to pass against
-  live ingress. The same-schema fallback switches images while keeping the
-  live database and volumes, and verifies local readiness before reopening
-  ingress. Candidate images carry
+  executable/version. Strict mode is the default: after `prepare` seeds and
+  verifies the previous stack, `forward` drives the shipped
+  `./nukelabctl upgrade --foreground` controller with
+  `NUKELAB_UPGRADE_RECORD_DIR=<workdir>/upgrade-record`, the candidate
+  `--target-version`/`--expected-revision`, the fixture
+  `--previous-version`, and `--target-image-tag rehearsal-<project>-candidate`
+  (the harness retags the local previous/candidate images to those tags and
+  resets the env-file pins to the previous release first so the controller
+  captures them). The controller owns barrier, checkpoint, migrate,
+  readiness and open; because the harness pre-stages local images, its stage
+  pull/build is skipped via `NUKELAB_UPGRADE_SKIP_STAGE_UPDATE=true` while
+  its local candidate verification still runs — there is no fallback to the
+  hand-stepped path in strict mode. `REHEARSAL_STRICT=false` keeps the older
+  hand-stepped diagnostic path (including the historical-heartbeat
+  injection, which strict controller runs reject up front). The busy fixture
+  must still fail the shipped preflight before drain, and the transient-
+  ingress, missing-home, interrupted and failed-startup injections run
+  against the live candidate stack after the controller completes. The
+  controller fault injections (`session-loss`, `migration-kill`,
+  `writer-failure`; strict mode only) run as bounded attempts inside the
+  forward phase before the one successful completion: `writer-failure`
+  recreates the candidate backend with a missing user-auth private-key
+  path (generated poison overlay, included only for that attempt; a
+  database-host poison would be bypassed by PgBouncer URL derivation) and requires
+  the migrate gate to fail closed with ingress closed and the checkpoint
+  hash intact; `migration-kill` launches the controller detached, watches
+  the record for the migrate phase, SIGKILLs the in-container
+  `alembic upgrade` process, and requires a failed terminal record with
+  the revision still at the previous or candidate head, no candidate
+  writers or ingress started, and fixture counts unchanged after the
+  agreement-checked resume; `session-loss` launches the controller
+  detached from a lingering setsid launcher session, SIGHUPs the launcher
+  process group (SSH loss), and requires the job PID to survive, the
+  record to advance, `--status` to answer, and the job to complete (or
+  resume in the foreground). Recovered writer failures are additionally
+  proven by the fallback booting the previous release
+  (`REHEARSAL_CHECK_WRITER_FAILURE_FALLBACK_BOOT`). The harness then
+  independently re-verifies the fixture write, schema head,
+  worker heartbeat and public doctor result. `prepare` seeds at
+  `REHEARSAL_PREVIOUS_HEAD` (default `d42cf30ea917`); the candidate head is
+  `REHEARSAL_EXPECTED_HEAD` (default `23fd1dfbcab5`). When the heads differ,
+  `fallback` stops the application services and runs
+  `./nukelabctl restore --yes --stamp <checkpoint-revision> <checkpoint>`
+  from the controller record before booting the previous images — fixture
+  rows were seeded and drained before the checkpoint so they survive, the
+  fixture volume file is untouched by a database restore, and any database
+  writes made after the checkpoint are discarded (recorded as
+  `REHEARSAL_FALLBACK_LOST_WRITES`). When the heads match, `fallback` keeps
+  the image-only path on the live database. Candidate images carry
   `org.opencontainers.image.version` so the frontend release evidence is real.
   Targeted `up` uses `--no-build --pull never` and `--force-recreate` where
-  required. `REHEARSAL_STRICT=false` is diagnostic only. It writes
-  `summary.env`, `summary.json`, logs and checkpoint hashes to the private work
-  directory; `cleanup` removes only rehearsal resources and preserves
+  required. It writes `summary.env`, `summary.json`, logs and checkpoint
+  hashes to the private work directory (extended keys:
+  `REHEARSAL_PREVIOUS_HEAD`, `REHEARSAL_UPGRADE_*`, `REHEARSAL_FALLBACK_MODE`,
+  `REHEARSAL_FALLBACK_LOST_WRITES`; legacy same-head evidence without them
+  still verifies); `cleanup` removes only rehearsal resources and preserves
   evidence. It never pulls candidate images or touches production mounts,
   queues, or networks.
 
@@ -139,17 +188,21 @@ remain owned by `.github/workflows/` and their respective domains.
 - Stop a running dev stack (`./nukelabctl dev stop`) before `start`; the dev and
   production stacks share container names and `nukelabctl start` refuses to run
   while the other mode is active.
-- The workspace browser job builds `conda-base` and `workspace` and runs the
-  `@workspace` tag before image publication.
+- The workspace browser job builds `conda-base`, `workspace`, `dev`, and the
+  toolchain fixture, runs the manifest-generator smoke, and runs the
+  `@workspace` tag (including the `@dev`/`@toolchain` environment-image
+  specs) before image publication, so environment images are gated by the
+  same lane that gates the compose images.
 
 ## Verification
 
 ```bash
-bash -n scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh scripts/ci/upgrade-rehearsal.sh
-shellcheck -x scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh scripts/ci/upgrade-rehearsal.sh
-shfmt -d scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh scripts/ci/upgrade-rehearsal.sh
+bash -n scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh scripts/ci/upgrade-rehearsal.sh scripts/ci/toolchain-manifest-smoke.sh
+shellcheck -x scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh scripts/ci/upgrade-rehearsal.sh scripts/ci/toolchain-manifest-smoke.sh
+shfmt -d scripts/ci/e2e-stack.sh scripts/ci/jobs-drill.sh scripts/ci/upgrade-rehearsal.sh scripts/ci/toolchain-manifest-smoke.sh
 python3 -m py_compile scripts/ci/seed-jobs-fixture.py
 ./scripts/tests/test_rehearsal_contract.sh
+./scripts/tests/run.sh toolchain
 ```
 
 `upgrade-rehearsal.sh` is exercised by the opt-in `Upgrade Rehearsal`
@@ -158,10 +211,10 @@ workflow with Compose 2.26.1. Reproduce it locally on a disposable Docker host:
 ```bash
 REHEARSAL_PROJECT=nukelab-rehearsal-local \
 REHEARSAL_WORK_DIR=/tmp/nukelab-rehearsal-local \
-REHEARSAL_PREVIOUS_BACKEND_IMAGE=ghcr.io/nukehub-dev/nukelab-backend:2.4.0 \
-REHEARSAL_PREVIOUS_FRONTEND_IMAGE=ghcr.io/nukehub-dev/nukelab-frontend:2.4.0 \
-REHEARSAL_CANDIDATE_BACKEND_IMAGE=nukelab-rehearsal-candidate-backend:2.4.1 \
-REHEARSAL_CANDIDATE_FRONTEND_IMAGE=nukelab-rehearsal-candidate-frontend:2.4.1 \
+REHEARSAL_PREVIOUS_BACKEND_IMAGE=ghcr.io/nukehub-dev/nukelab-backend:2.4.1 \
+REHEARSAL_PREVIOUS_FRONTEND_IMAGE=ghcr.io/nukehub-dev/nukelab-frontend:2.4.1 \
+REHEARSAL_CANDIDATE_BACKEND_IMAGE=nukelab-rehearsal-candidate-backend:2.5.0 \
+REHEARSAL_CANDIDATE_FRONTEND_IMAGE=nukelab-rehearsal-candidate-frontend:2.5.0 \
   ./scripts/ci/upgrade-rehearsal.sh all
 ```
 

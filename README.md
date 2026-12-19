@@ -14,9 +14,9 @@ and GPUs.
 
 - **Share compute.** Set resource plans, allocate GPUs, manage access by role, and queue launches when capacity is full. NUKE credits track and limit usage.
 - **Recreate workspaces.** Save launch provenance and match registry-verified environment revisions by image digest and configuration across installations.
-- **Recover data and interrupted work.** Back up offline private volumes, restore into new volumes, and give operators evidence to reconcile interrupted launches and recovery operations.
-- **Run batch jobs.** Submit one-shot CPU workloads against approved environments and private volumes, with bounded logs, cancellation, proof-backed recovery, and gated paid settlement.
-- **Operate the platform.** Monitor live resource usage, review audit logs, and inspect published image provenance and SBOM attestations.
+- **Recover data and interrupted work.** Back up offline private (and detached workspace-shared) volumes, restore into new volumes, and give operators evidence to reconcile interrupted launches and recovery operations.
+- **Run batch jobs.** Run batch jobs: one-shot, scheduled and recurring CPU/GPU workloads (with retries, parameter sweeps, saved templates, scoped-token access, and multi-volume inputs) against approved environments and private volumes, with bounded logs, cancellation, proof-backed recovery, and gated paid settlement.
+- **Operate the platform.** Monitor live resource usage, review audit logs, and inspect published image provenance and SBOM attestations, and verify keyless Cosign signatures on tagged-release images (CI-issued; first live verification at the next tag).
 
 ## Quick Start
 

@@ -97,6 +97,8 @@ export interface TestEnvironmentOptions {
   category?: string
   description?: string
   isPublic?: boolean
+  toolImage?: string
+  toolMounts?: string[]
 }
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' }
@@ -191,6 +193,8 @@ export interface CreateEnvironmentInput {
   description?: string
   category?: string
   is_public?: boolean
+  tool_image?: string
+  tool_mounts?: string[]
 }
 
 export async function createEnvironment(
@@ -223,6 +227,8 @@ export async function createTestEnvironment(
     description: options.description ?? 'Ephemeral environment created by a Playwright run.',
     category: options.category ?? 'simulation',
     is_public: options.isPublic ?? true,
+    tool_image: options.toolImage,
+    tool_mounts: options.toolMounts,
   })
 }
 

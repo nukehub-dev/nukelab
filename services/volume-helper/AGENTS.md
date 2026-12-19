@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Bounded capture and restore of detached private user volumes.
+Bounded capture and restore of detached user volumes (private, or workspace-shared under the backend shared-offline eligibility policy).
 
 ## Ownership
 

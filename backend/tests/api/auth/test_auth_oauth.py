@@ -19,6 +19,17 @@ def _make_oauth_mock():
     m = mock.MagicMock()
     m.is_configured = True
     m.generate_state = mock.Mock(return_value="state123")
+    m.generate_nonce = mock.Mock(return_value="nonce123")
+    m.verify_id_token = mock.AsyncMock(
+        return_value={
+            "sub": "oauth123",
+            "email": "test@example.com",
+            "iss": "https://auth.example.com",
+            "aud": "nukelab",
+            "exp": 9999999999,
+        }
+    )
+    m.get_provider_identifier = mock.Mock(return_value="https://auth.example.com")
     m.generate_pkce = mock.Mock(return_value=("verifier", "challenge"))
     m.get_authorize_url = mock.AsyncMock(return_value="http://oauth/authorize")
     m.exchange_code = mock.AsyncMock(return_value={"access_token": "at"})
@@ -200,6 +211,8 @@ class TestOAuthCallbackHappyPaths:
                 "first_name": "Linked",
                 "last_name": "User",
                 "extra_profile": {},
+                "email_verified": True,
+                "provider": "https://auth.example.com",
             }
         )
         with mock.patch("app.services.oauth_service.oauth_service", m):
@@ -282,18 +295,22 @@ class TestOAuthCallbackHappyPaths:
                 "first_name": "",
                 "last_name": "",
                 "extra_profile": {},
+                "email_verified": True,
+                "provider": "https://auth.example.com",
+            }
+        )
+        m.verify_id_token = mock.AsyncMock(
+            return_value={
+                "sub": "oauth999",
+                "email": "idtoken@example.com",
+                "preferred_username": "idtokenuser",
+                "iss": "https://auth.example.com",
+                "aud": "nukelab",
+                "exp": 9999999999,
             }
         )
         with (
             mock.patch("app.services.oauth_service.oauth_service", m),
-            mock.patch(
-                "app.api.auth.jwt.decode",
-                return_value={
-                    "sub": "oauth999",
-                    "email": "idtoken@example.com",
-                    "preferred_username": "idtokenuser",
-                },
-            ),
             mock.patch("app.api.auth.get_db") as mock_get_db,
         ):
             real_session = db_session

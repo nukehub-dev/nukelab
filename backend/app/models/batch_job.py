@@ -53,6 +53,12 @@ class BatchJob(Base):
             postgresql_where=sql_text("state = 'queued'"),
         ),
         Index(
+            "ix_batch_jobs_scheduled_due",
+            "scheduled_for",
+            "id",
+            postgresql_where=sql_text("state = 'queued' AND scheduled_for IS NOT NULL"),
+        ),
+        Index(
             "ix_batch_jobs_active_recovery",
             "state",
             "heartbeat_at",
@@ -66,6 +72,14 @@ class BatchJob(Base):
             "reserved_at",
             "id",
             postgresql_where=sql_text("reservation_active = true"),
+        ),
+        Index("ix_batch_jobs_root_chain", "root_id", "attempt_number", "id"),
+        Index("ix_batch_jobs_group", "group_id", "created_at", "id"),
+        Index(
+            "ix_batch_jobs_retry_spawn_pending",
+            "next_attempt_at",
+            "id",
+            postgresql_where=sql_text("retry_spawn_pending = true"),
         ),
     )
 
@@ -92,6 +106,14 @@ class BatchJob(Base):
     )
 
     argv = Column(JSONB, nullable=False)
+    # Frozen volume-relative output paths declared at submission, plus the
+    # terminal evidence recorded by the finalizer (null until a terminal
+    # result is proven; recovery-required rows never gain evidence).
+    declared_outputs = Column(JSONB, nullable=False, default=list, server_default="[]")
+    # Frozen read-only input mounts [{volume_id, mount_path, display_name,
+    # visibility, name, access}] beside the single RW /work output volume.
+    input_volumes = Column(JSONB, nullable=False, default=list, server_default="[]")
+    output_evidence = Column(JSONB, nullable=True)
     max_runtime_seconds = Column(Integer, nullable=False)
 
     # Public state plus the sanitized wait/proof reason.
@@ -99,7 +121,11 @@ class BatchJob(Base):
     reason_code = Column(String(64), nullable=True)
     state_changed_at = Column(DateTime, nullable=False, default=utc_now)
 
-    # Queue and execution checkpoints. Naive UTC.
+    # Queue and execution checkpoints. Naive UTC. A dormant scheduled job
+    # (scheduled_for set, activated_at null) has no queue deadline until
+    # admission activates it at or after scheduled_for.
+    scheduled_for = Column(DateTime, nullable=True)
+    activated_at = Column(DateTime, nullable=True)
     queue_expires_at = Column(DateTime, nullable=True)
     reserved_at = Column(DateTime, nullable=True)
     prepare_requested_at = Column(DateTime, nullable=True)
@@ -123,6 +149,12 @@ class BatchJob(Base):
     reserved_cpu = Column(Float, nullable=True)
     reserved_memory_mib = Column(Integer, nullable=True)
     reserved_disk_mib = Column(Integer, nullable=True)
+    # Journaled at admission in the same transaction as the exclusive GPU
+    # allocation rows, before any runtime create checkpoint. Devices are the
+    # allocator pool names (empty in shared/legacy mode); the count is the
+    # plan's gpu_limit. Retained until the fenced terminal release.
+    reserved_gpu = Column(Integer, nullable=True, default=0, server_default="0")
+    reserved_gpu_devices = Column(JSONB, nullable=True, default=list, server_default="[]")
     volume_fencing_token = Column(UUID(as_uuid=True), nullable=True)
 
     # Separately idempotent container cleanup after the terminal result is durable.
@@ -158,6 +190,96 @@ class BatchJob(Base):
     billing_rate_per_hour = Column(Integer, nullable=False, default=0, server_default="0")
     billing_state = Column(String(20), nullable=False, default="none", server_default="none")
     billing_transaction_id = Column(UUID(as_uuid=True), nullable=True)
+
+    # Retry lineage. Terminal rows are immutable: a retry is always a new
+    # child row (parent_id -> the terminal attempt that spawned it, root_id ->
+    # the chain root, attempt_number 1-based). retry_policy is the frozen
+    # snapshot submitted on the root and copied to every attempt. When a
+    # terminal result is retryable, the finalization transaction stamps
+    # retry_spawn_pending plus next_attempt_at (the backoff instant); the
+    # spawner then creates the child, clears the flag, links it in
+    # retry_spawned_child_id, or records retry_exhausted_reason when the
+    # chain can never spawn again (for example billing_unavailable).
+    parent_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("batch_jobs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    root_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("batch_jobs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    attempt_number = Column(Integer, nullable=False, default=1, server_default="1")
+    retry_policy = Column(JSONB, nullable=True)
+    next_attempt_at = Column(DateTime, nullable=True)
+    retry_spawn_pending = Column(Boolean, nullable=False, default=False, server_default="false")
+    retry_spawned_child_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("batch_jobs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    retry_exhausted_reason = Column(String(64), nullable=True)
+
+    # Owning parameter-sweep group, when this job was submitted as one member
+    # of an atomic group submission. Group children are chain roots.
+    group_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("batch_job_groups.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+    created_at = Column(DateTime, nullable=False, default=utc_now)
+    updated_at = Column(DateTime, nullable=False, default=utc_now, onupdate=utc_now)
+
+
+class BatchJobGroup(Base):
+    """One atomic parameter-sweep submission and its frozen member choices.
+
+    Children are ordinary batch_jobs rows carrying group_id, created in the
+    same transaction as this row; group status is derived from the children
+    at read time and never stored.
+    """
+
+    __tablename__ = "batch_job_groups"
+    __table_args__ = (
+        Index(
+            "uq_batch_job_groups_owner_idempotency",
+            "user_id",
+            "idempotency_key_hash",
+            unique=True,
+        ),
+        Index("ix_batch_job_groups_owner_history", "user_id", "created_at", "id"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    name = Column(String(120), nullable=False)
+    idempotency_key_hash = Column(String(64), nullable=False)
+    request_fingerprint = Column(String(64), nullable=False)
+
+    revision_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("environment_revisions.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    plan_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("server_plans.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    volume_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("volumes.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+    # Frozen member argv vectors in submission order.
+    parameters = Column(JSONB, nullable=False)
+    declared_outputs = Column(JSONB, nullable=False, default=list, server_default="[]")
+    input_volumes = Column(JSONB, nullable=False, default=list, server_default="[]")
+    retry_policy = Column(JSONB, nullable=True)
+    max_runtime_seconds = Column(Integer, nullable=False)
 
     created_at = Column(DateTime, nullable=False, default=utc_now)
     updated_at = Column(DateTime, nullable=False, default=utc_now, onupdate=utc_now)

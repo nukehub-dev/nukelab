@@ -8,8 +8,9 @@ Server API endpoints with RBAC and ownership enforcement.
 import logging
 import re
 from datetime import UTC, datetime, timedelta
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import select
@@ -500,13 +501,30 @@ async def _observe_server_runtime(server: Server, db: AsyncSession) -> None:
         and current.status not in ("starting", "stopping")
         and await get_active(db, server_id) is None
     ):
-        if actual == "running" and current.status != "running":
+        now = datetime.now(UTC).replace(tzinfo=None)
+        if actual == "paused" and current.status == "running":
+            # First-class mapping: an externally paused container is a
+            # paused server (billing frozen, reservations retained), not a
+            # tolerated unknown.
+            current.status = "paused"
+            current.paused_at = now
+            current.status_reason = None
+        elif actual == "running" and current.status == "paused":
+            # External unpause: fold the frozen interval so billing and the
+            # idle/max-runtime clocks stay continuous, keep started_at.
+            current.fold_pause(now)
             current.status = "running"
-            current.started_at = datetime.now(UTC).replace(tzinfo=None)
             current.stop_reason = current.stopped_at = None
-        elif actual in ("stopped", "exited") and current.status == "running":
+            current.status_reason = None
+        elif actual == "running" and current.status != "running":
+            current.status = "running"
+            current.started_at = now
+            current.stop_reason = current.stopped_at = None
+        elif actual in ("stopped", "exited") and current.status in ("running", "paused"):
+            if current.status == "paused":
+                current.fold_pause(now)
             current.status = "stopped"
-            current.stopped_at = datetime.now(UTC).replace(tzinfo=None)
+            current.stopped_at = now
     # Release admission before the next network probe in a list response.
     await db.commit()
 
@@ -708,7 +726,10 @@ async def _perform_server_start(
     except _LAUNCH_ERRORS as error:
         raise _launch_http_error(error) from error
     await NotificationService(db).server_started(
-        user_id=owner_id, server_name=name, action_url=f"/servers/{server_id}"
+        user_id=owner_id,
+        server_name=name,
+        action_url=f"/servers/{server_id}",
+        server_id=server_id,
     )
     await broadcast_server_status_change(owner_id, server_id, result.status)
     return {"message": "Server started", "server_id": server_id, "status": result.status}
@@ -731,7 +752,10 @@ async def _perform_server_stop(server: Server, db: AsyncSession, server_id: str)
             await CreditService(db).reconcile_server_billing(result, plan)
             await db.commit()
     await NotificationService(db).server_stopped(
-        user_id=owner_id, server_name=name, action_url=f"/servers/{server_id}"
+        user_id=owner_id,
+        server_name=name,
+        action_url=f"/servers/{server_id}",
+        server_id=server_id,
     )
     await broadcast_server_status_change(owner_id, server_id, "stopped")
     return {"message": "Server stopped", "server_id": server_id, "status": "stopped"}
@@ -747,6 +771,20 @@ async def _perform_server_restart(
         result = await ServerLifecycleService(db, await get_driver()).restart(uuid.UUID(server_id))
     except _LAUNCH_ERRORS as error:
         raise _launch_http_error(error) from error
+    # No owner-notification helper exists for restarts; the lifecycle has
+    # committed, so emit the bounded server.started system event directly.
+    from app.services.system_webhook_service import (
+        EVENT_SERVER_STARTED,
+        emit_server_system_webhook,
+    )
+
+    await emit_server_system_webhook(
+        db,
+        EVENT_SERVER_STARTED,
+        server_id=server_id,
+        state=result.status,
+        outcome_code="restarted",
+    )
     await broadcast_server_status_change(owner_id, server_id, result.status)
     return {"message": "Server restarted", "server_id": server_id, "status": result.status}
 
@@ -851,6 +889,94 @@ async def restart_server(
         await _audit_cross_user_access(server, current_user, db, "server.restart", body.reason)
 
     result = await _perform_server_restart(server, db, current_user, server_id)
+    await _invalidate_server_list_cache(str(server.user_id))
+    return result
+
+
+async def _perform_server_pause(server: Server, db: AsyncSession, server_id: str) -> dict:
+    import uuid
+
+    from app.services.server_pause_service import ServerPauseService
+
+    owner_id = server.user_id
+    try:
+        result = await ServerPauseService(db, await get_driver()).pause(uuid.UUID(server_id))
+    except _LAUNCH_ERRORS as error:
+        raise _launch_http_error(error) from error
+    await broadcast_server_status_change(owner_id, server_id, result.status)
+    return {"message": "Server paused", "server_id": server_id, "status": result.status}
+
+
+async def _perform_server_resume(server: Server, db: AsyncSession, server_id: str) -> dict:
+    import uuid
+
+    from app.services.server_pause_service import ServerPauseService
+
+    owner_id = server.user_id
+    try:
+        result = await ServerPauseService(db, await get_driver()).resume(uuid.UUID(server_id))
+    except _LAUNCH_ERRORS as error:
+        raise _launch_http_error(error) from error
+    await broadcast_server_status_change(owner_id, server_id, result.status)
+    return {"message": "Server resumed", "server_id": server_id, "status": result.status}
+
+
+@router.post("/{server_id}/pause")
+async def pause_server(
+    server_id: str,
+    http_request: Request,
+    body: ReasonRequest = ReasonRequest(),
+    current_user: User = Depends(get_current_user),
+    _=Depends(require_permissions(Permission.SERVERS_WRITE_OWN)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Pause a running server: billing freezes, reservations are retained."""
+    server = await get_server_with_permission_check(
+        server_id,
+        current_user,
+        db,
+        http_request,
+        admin_permissions=[Permission.SERVERS_WRITE_ALL, Permission.SERVERS_ACCESS_OTHERS],
+    )
+
+    checker = PermissionChecker(current_user)
+    checker.require(Permission.SERVERS_WRITE_OWN)
+
+    if str(server.user_id) != str(current_user.id):
+        checker.require_any([Permission.SERVERS_WRITE_ALL, Permission.SERVERS_ACCESS_OTHERS])
+        await _audit_cross_user_access(server, current_user, db, "server.pause", body.reason)
+
+    result = await _perform_server_pause(server, db, server_id)
+    await _invalidate_server_list_cache(str(server.user_id))
+    return result
+
+
+@router.post("/{server_id}/resume")
+async def resume_server(
+    server_id: str,
+    http_request: Request,
+    body: ReasonRequest = ReasonRequest(),
+    current_user: User = Depends(get_current_user),
+    _=Depends(require_permissions(Permission.SERVERS_WRITE_OWN)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Resume a paused server in place; paused time is not billed."""
+    server = await get_server_with_permission_check(
+        server_id,
+        current_user,
+        db,
+        http_request,
+        admin_permissions=[Permission.SERVERS_WRITE_ALL, Permission.SERVERS_ACCESS_OTHERS],
+    )
+
+    checker = PermissionChecker(current_user)
+    checker.require(Permission.SERVERS_WRITE_OWN)
+
+    if str(server.user_id) != str(current_user.id):
+        checker.require_any([Permission.SERVERS_WRITE_ALL, Permission.SERVERS_ACCESS_OTHERS])
+        await _audit_cross_user_access(server, current_user, db, "server.resume", body.reason)
+
+    result = await _perform_server_resume(server, db, server_id)
     await _invalidate_server_list_cache(str(server.user_id))
     return result
 
@@ -1035,49 +1161,6 @@ async def ping_server_activity(
     }
 
 
-@router.get("/{server_id}/queue-status")
-async def get_server_queue_status(
-    server_id: str,
-    current_user: User = Depends(get_current_user),
-    _=Depends(require_permissions(Permission.SERVERS_READ_OWN, Permission.SERVERS_READ_ALL)),
-    db: AsyncSession = Depends(get_db),
-):
-    """Get queue status for a server that is waiting in queue."""
-    from app.models.server_queue import ServerQueue
-    from app.services.resource_pool_service import ResourcePoolService
-
-    result = await db.execute(
-        select(ServerQueue)
-        .where(ServerQueue.user_id == current_user.id, ServerQueue.status == "pending")
-        .order_by(ServerQueue.requested_at.desc())
-    )
-    entries = result.scalars().all()
-
-    if not entries:
-        return {"queued": False, "entries": []}
-
-    resource_pool = ResourcePoolService(db)
-
-    queue_data = []
-    for entry in entries:
-        position = await resource_pool.get_queue_position(str(entry.id))
-        queue_data.append(
-            {
-                "id": str(entry.id),
-                "server_name": entry.server_name,
-                "status": entry.status,
-                "priority": entry.priority,
-                "position": position,
-                "requested_at": entry.requested_at.isoformat() if entry.requested_at else None,
-            }
-        )
-
-    return {
-        "queued": True,
-        "entries": queue_data,
-    }
-
-
 @router.get("/{server_id}/logs")
 async def get_server_logs(
     server_id: str,
@@ -1148,6 +1231,68 @@ async def get_server_logs(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to retrieve logs. Please try again or contact support.",
         )
+
+
+@router.get("/{server_id}/logs/download")
+async def download_server_logs(
+    server_id: str,
+    request: Request,
+    tail: Annotated[int, Query(ge=1, le=100000)] = 1000,
+    since: str | None = None,
+    current_user: User = Depends(get_current_user),
+    _=Depends(require_permissions(Permission.SERVERS_READ_OWN, Permission.SERVERS_READ_ALL)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Download container logs as a plain-text attachment.
+
+    Owner-scoped like the JSON logs endpoint (cross-user read requires the
+    usual admin permissions). ``tail`` is bounded to 1..100000 lines and
+    ``since`` accepts the same ISO timestamp as the JSON endpoint.
+    """
+    server = await get_server_with_permission_check(
+        server_id,
+        current_user,
+        db,
+        request,
+        admin_permissions=[Permission.SERVERS_READ_ALL, Permission.SERVERS_ACCESS_OTHERS],
+    )
+
+    headers = {
+        "Content-Disposition": f'attachment; filename="server-{server_id}-logs.txt"',
+        "Cache-Control": "private, no-store",
+    }
+    if not server.container_id or server.status == "stopped":
+        return Response(content="", media_type="text/plain; charset=utf-8", headers=headers)
+
+    since_timestamp = None
+    if since:
+        try:
+            since_dt = datetime.fromisoformat(since.replace("Z", "+00:00"))
+            since_timestamp = int(since_dt.timestamp())
+        except ValueError:
+            since_timestamp = None
+
+    client = spawner.container_client or await spawner._get_container_client()
+    try:
+        logs = await client.get_container_logs(
+            container_id=server.container_id,
+            tail=tail,
+            since=since_timestamp,
+            timestamps=True,
+            stdout=True,
+            stderr=True,
+        )
+    except ContainerDriverError as exc:
+        if exc.status == 404:
+            raise HTTPException(status_code=404, detail={"code": "logs_unavailable"}) from exc
+        raise HTTPException(status_code=503, detail={"code": "logs_unavailable"}) from exc
+    except Exception:
+        logger.exception("Server log download failed")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to download logs. Please try again or contact support.",
+        )
+    return Response(content=logs or "", media_type="text/plain; charset=utf-8", headers=headers)
 
 
 def _parse_ps_time(value: str) -> int:

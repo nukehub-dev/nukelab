@@ -41,6 +41,9 @@ from app.models.batch_job import ACTIVE_JOB_STATES, TERMINAL_JOB_STATES, BatchJo
 from app.models.user import User
 from app.models.volume_operation import VolumeOperation
 from app.schemas.admin_jobs import (
+    AdminJobBulkCancelItem,
+    AdminJobBulkCancelRequest,
+    AdminJobBulkCancelResponse,
     AdminJobCancelRequest,
     AdminJobCancelResult,
     AdminJobEntry,
@@ -155,6 +158,29 @@ def _guard_key(job: BatchJob) -> tuple[UUID, UUID] | None:
     return (job.volume_operation_id or job.id, job.volume_id)
 
 
+def _guard_keys(job: BatchJob) -> list[tuple[UUID, UUID]]:
+    """Every mounted volume's guard key: the output plus each RO input."""
+    keys: list[tuple[UUID, UUID]] = []
+    output = _guard_key(job)
+    if output is not None:
+        keys.append(output)
+    operation_id = job.volume_operation_id or job.id
+    raw_inputs = getattr(job, "input_volumes", None)
+    if isinstance(raw_inputs, list):
+        for entry in raw_inputs:
+            if not isinstance(entry, dict) or not isinstance(entry.get("volume_id"), str):
+                continue
+            try:
+                keys.append((operation_id, UUID(entry["volume_id"])))
+            except ValueError:
+                continue
+    return keys
+
+
+def _any_guard_active(job: BatchJob, guards: set[tuple[UUID, UUID]]) -> bool:
+    return any(key in guards for key in _guard_keys(job))
+
+
 async def _owner_names(db: AsyncSession, jobs: list[BatchJob]) -> dict[UUID, tuple]:
     owner_ids = {job.user_id for job in jobs}
     if not owner_ids:
@@ -170,7 +196,7 @@ async def _owner_names(db: AsyncSession, jobs: list[BatchJob]) -> dict[UUID, tup
 
 
 async def _active_guards(db: AsyncSession, jobs: list[BatchJob]) -> set[tuple[UUID, UUID]]:
-    wanted = {key for job in jobs if (key := _guard_key(job)) is not None}
+    wanted = {key for job in jobs for key in _guard_keys(job)}
     if not wanted:
         return set()
     operation_ids = {operation_id for operation_id, _ in wanted}
@@ -224,6 +250,10 @@ def _entry(
         cleanup_attempts=min(max(int(job.cleanup_attempts or 0), 0), _MAX_CLEANUP_ATTEMPTS),
         can_reconcile=can_manage and state == "recovery_required",
         can_cancel=can_manage and state in _CANCELLABLE_STATES,
+        attempt_number=int(getattr(job, "attempt_number", 1) or 1),
+        parent_id=getattr(job, "parent_id", None),
+        root_id=getattr(job, "root_id", None),
+        group_id=getattr(job, "group_id", None),
     )
 
 
@@ -234,7 +264,7 @@ async def _entry_for_job(db: AsyncSession, job: BatchJob, *, can_manage: bool) -
     return _entry(
         job,
         owner=owners.get(job.user_id),
-        guard_active=_guard_key(job) in guards,
+        guard_active=_any_guard_active(job, guards),
         can_manage=can_manage,
     )
 
@@ -302,7 +332,7 @@ async def list_jobs(
         _entry(
             job,
             owner=owners.get(job.user_id),
-            guard_active=_guard_key(job) in guards,
+            guard_active=_any_guard_active(job, guards),
             can_manage=can_manage,
         )
         for job in jobs
@@ -688,30 +718,25 @@ async def reconcile_job(
     )
 
 
-@router.post(
-    "/{job_id}/cancel",
-    response_model=AdminJobCancelResult,
-    responses={409: {"description": "The row is recovery-only or otherwise not cancellable."}},
-)
-async def cancel_job(
+async def _admin_cancel_one(
+    db: AsyncSession,
+    *,
+    actor: User,
     job_id: UUID,
-    body: AdminJobCancelRequest,
-    response: Response,
-    db: Database,
-    current_user: User = Depends(require_admin_job_manage),
-):
-    """Request cancellation without releasing protection prematurely.
+    reason: str,
+) -> tuple[BatchJob, str, bool, str | None]:
+    """Run the audit-atomic admin cancellation for one job and commit it.
 
-    A queued job becomes terminal and releases its full credit hold. A
-    starting/running job records a stop request and keeps its reservation and
-    volume guard until runtime proof confirms termination. ``recovery_required``
-    is proof-only and cannot be cancelled.
+    Raises the same denials as the single-job endpoint (404 not found, 409
+    not cancellable, 500 audit/cancellation failure) after recording the
+    per-job audit row where the original endpoint does.
     """
-    no_store_cache(response)
-    actor_id = str(current_user.id)
-    can_manage = _can_manage(current_user)
+    actor_id = str(actor.id)
     denial: HTTPException | None = None
     applied = False
+    outcome = CANCEL_NOT_FOUND
+    previous_state: str | None = None
+    job: BatchJob | None = None
 
     async with AsyncExitStack() as stack:
         if not db.in_transaction():
@@ -753,7 +778,7 @@ async def cancel_job(
                 db,
                 actor_id=actor_id,
                 job_id=job_id,
-                reason=body.reason,
+                reason=reason,
                 outcome=outcome,
                 applied=applied,
                 previous_state=previous_state,
@@ -787,14 +812,122 @@ async def cancel_job(
         raise denial
     if job is None:  # Defensive: the not-found branch above always denies.
         raise _not_found()
-    if applied and job.user_id != current_user.id:
+    if applied and job.user_id != actor.id:
         await _notify_cancellation(
             db,
             job=job,
-            actor=current_user,
-            reason=body.reason,
+            actor=actor,
+            reason=reason,
             outcome=outcome,
         )
+    return job, outcome, applied, previous_state
+
+
+@router.post(
+    "/bulk-cancel",
+    response_model=AdminJobBulkCancelResponse,
+)
+async def bulk_cancel_jobs(
+    body: AdminJobBulkCancelRequest,
+    response: Response,
+    db: Database,
+    current_user: User = Depends(require_admin_job_manage),
+):
+    """Cancel many jobs, one audit-atomic transaction per job.
+
+    Ids are deduped preserving order; each item commits (or fails) on its
+    own so mixed outcomes are reported per job and one failure never rolls
+    back its siblings.
+    """
+    no_store_cache(response)
+    seen: set[UUID] = set()
+    unique_ids: list[UUID] = []
+    for job_id in body.job_ids:
+        if job_id not in seen:
+            seen.add(job_id)
+            unique_ids.append(job_id)
+
+    results: list[AdminJobBulkCancelItem] = []
+    succeeded: list[str] = []
+    failed: list[dict[str, str]] = []
+    for job_id in unique_ids:
+        try:
+            # A prior item's commit/rollback may expire the actor ORM object.
+            await db.refresh(current_user)
+            _job, outcome, applied, _previous = await _admin_cancel_one(
+                db,
+                actor=current_user,
+                job_id=job_id,
+                reason=body.reason,
+            )
+        except HTTPException as exc:
+            detail = exc.detail
+            code = (
+                detail.get("code", "cancellation_failed")
+                if isinstance(detail, dict)
+                else str(detail)
+            )
+            results.append(AdminJobBulkCancelItem(job_id=job_id, status="failed", error=str(code)))
+            failed.append({"job_id": str(job_id), "error": str(code)})
+            continue
+        except Exception:
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+            results.append(
+                AdminJobBulkCancelItem(job_id=job_id, status="failed", error="cancellation_failed")
+            )
+            failed.append({"job_id": str(job_id), "error": "cancellation_failed"})
+            continue
+        results.append(
+            AdminJobBulkCancelItem(
+                job_id=job_id,
+                status="ok",
+                outcome=outcome,
+                applied=applied,
+                already_terminal=outcome == CANCEL_ALREADY_TERMINAL,
+            )
+        )
+        succeeded.append(str(job_id))
+
+    return AdminJobBulkCancelResponse(
+        results=results,
+        succeeded=succeeded,
+        failed=failed,
+        total=len(unique_ids),
+        success_count=len(succeeded),
+        failure_count=len(failed),
+    )
+
+
+@router.post(
+    "/{job_id}/cancel",
+    response_model=AdminJobCancelResult,
+    responses={409: {"description": "The row is recovery-only or otherwise not cancellable."}},
+)
+async def cancel_job(
+    job_id: UUID,
+    body: AdminJobCancelRequest,
+    response: Response,
+    db: Database,
+    current_user: User = Depends(require_admin_job_manage),
+):
+    """Request cancellation without releasing protection prematurely.
+
+    A queued job becomes terminal and releases its full credit hold. A
+    starting/running job records a stop request and keeps its reservation and
+    volume guard until runtime proof confirms termination. ``recovery_required``
+    is proof-only and cannot be cancelled.
+    """
+    no_store_cache(response)
+    can_manage = _can_manage(current_user)
+    _job, outcome, applied, previous_state = await _admin_cancel_one(
+        db,
+        actor=current_user,
+        job_id=job_id,
+        reason=body.reason,
+    )
     current = await db.get(BatchJob, job_id, populate_existing=True)
     if current is None:
         raise _not_found()

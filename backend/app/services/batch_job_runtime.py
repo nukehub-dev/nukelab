@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import io
 import re
+import tarfile
 import uuid
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
@@ -35,14 +37,28 @@ from app.core.time_utils import utc_now
 from app.models.batch_job import TERMINAL_JOB_STATES, BatchJob
 from app.models.volume import Volume
 from app.models.worker_heartbeat import WorkerHeartbeat
+from app.models.workload_secret import (
+    USE_AUTHORIZED,
+    USE_DELIVERED,
+    USE_STAGED,
+    BatchJobSecretUse,
+)
+from app.services.activity_service import ActivityService
 from app.services.admission_service import acquire_admission_lock
 from app.services.batch_job_admission_service import (
     BatchJobAdmissionService,
 )
 from app.services.batch_job_evidence import ExecutionDisposition, JobExecutionEvidence
 from app.services.batch_job_finalizer import BatchJobFinalizer, JobReleaseProof, journal_matches
+from app.services.job_input_volumes import parse_input_volumes
 from app.services.operation_heartbeat import operation_heartbeat
 from app.services.worker_heartbeat import current_executor_id
+from app.services.workload_secret_service import (
+    SecretPinUnavailable,
+    decrypt_pinned_secret,
+    load_secret_use,
+    validate_pinned_secret,
+)
 
 logger = get_logger(__name__)
 
@@ -110,6 +126,12 @@ class JobStateSnapshot:
     prepared_at: datetime | None = None
     state_changed_at: datetime | None = None
     billing_mode: str = "free"
+    # Exclusive GPU reservation journaled at admission (None/empty for CPU
+    # jobs and for rows admitted before GPU jobs existed).
+    reserved_gpu: int | None = None
+    reserved_gpu_devices: tuple[str, ...] = ()
+    # Frozen read-only input mounts ({volume_id, mount_path, name, ...}).
+    input_volumes: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +181,33 @@ class _Prepared:
     mounts: list[dict]
     env: dict[str, str]
     limits: dict
+    # Decrypted pinned secret held only in worker memory between prepare and
+    # delivery; never persisted, logged, or placed in env/argv/labels.
+    secret_value: bytes | None = None
+    # Read-only /inputs/<slug> mounts, passed to the driver separately.
+    input_mounts: list[dict] = field(default_factory=list)
+
+
+def _secret_tar(plaintext: bytes) -> bytes:
+    """Build the one-file ``secret`` archive delivered to /tmp/.nukelab-secret."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        info = tarfile.TarInfo(name="secret")
+        info.size = len(plaintext)
+        info.mode = 0o400
+        info.mtime = 0
+        archive.addfile(info, io.BytesIO(plaintext))
+    return buffer.getvalue()
+
+
+def _snapshot_template_id(snapshot: JobStateSnapshot) -> uuid.UUID | None:
+    raw = snapshot.revision_snapshot.get("environment_id")
+    if not isinstance(raw, str):
+        return None
+    try:
+        return uuid.UUID(raw)
+    except ValueError:
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -440,12 +489,19 @@ def _bounded_limits(snapshot: JobStateSnapshot) -> dict:
     memory_mib = int(snapshot.reserved_memory_mib or 0)
     if memory_mib <= 0:
         memory_mib = 512
-    return {
+    limits = {
         "cpu": max(0.1, float(snapshot.reserved_cpu or 1.0)),
         "memory_bytes": memory_mib * 1024**2,
         "pids_limit": settings.batch_jobs_pids_limit,
         "tmpfs_bytes": settings.batch_jobs_tmpfs_bytes,
     }
+    # GPU keys are threaded only for GPU jobs so CPU job limits (and every
+    # driver fake keyed on them) stay byte-identical to before.
+    gpu_count = int(snapshot.reserved_gpu or 0)
+    if gpu_count > 0:
+        limits["gpu_limit"] = gpu_count
+        limits["gpu_devices"] = list(snapshot.reserved_gpu_devices)
+    return limits
 
 
 def capture_tail(logs: str, *, now: datetime | None = None) -> LogCapture:
@@ -600,6 +656,11 @@ class BatchJobRuntimeService:
         liveness = await executor_liveness(self.db, snapshot, driver=self.driver)
         if liveness != "stopped":
             return RuntimeStartResult(job_id=job_id, action="noop", detail="executor_unconfirmed")
+        # Adopt path: a previously staged secret is never re-staged; only a
+        # never-staged pin (crash between create and delivery) is delivered.
+        delivery = await self._deliver_secret(snapshot, container_id, None)
+        if isinstance(delivery, RuntimeStartResult):
+            return delivery
         checkpoint = await self._checkpoint_start(snapshot)
         if checkpoint.action == "cancelled":
             return await self.cancel_before_start(checkpoint.snapshot or snapshot)
@@ -609,10 +670,28 @@ class BatchJobRuntimeService:
             return RuntimeStartResult(job_id=job_id, action="noop", detail=checkpoint.action)
         return await self._start_container(checkpoint.snapshot, container_id)
 
+    async def _validate_secret_pin(self, snapshot: JobStateSnapshot) -> bytes | None:
+        """Decrypt the pinned secret if this job has one (pre-create gate)."""
+        return await decrypt_pinned_secret(
+            self.db,
+            job_id=snapshot.job_id,
+            owner_id=snapshot.owner_id,
+            template_id=_snapshot_template_id(snapshot),
+        )
+
     async def _prepare(self, snapshot: JobStateSnapshot) -> _Prepared | RuntimeStartResult | None:
         image = _runtime_image(snapshot)
         if image is None:
             return await self._fail_terminal(snapshot, "runtime_unverifiable", _PROOF_CONTROL)
+        # Final start authorization for the secret pin, before any helper or
+        # container I/O: revoked/rotated/re-scoped secrets fail the job here
+        # with no runtime created, mirroring the artifact-missing path.
+        try:
+            secret_value = await self._validate_secret_pin(snapshot)
+        except SecretPinUnavailable:
+            await self._clean_session()
+            return await self._fail_terminal(snapshot, "secret_unavailable", _PROOF_CONTROL)
+        await self._clean_session()
         volume_name = snapshot.volume_name
         if not isinstance(volume_name, str) or not volume_name:
             return await self._fail_terminal(snapshot, "volume_unavailable", _PROOF_CONTROL)
@@ -626,6 +705,35 @@ class BatchJobRuntimeService:
             return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
         if volume is None:
             return await self._fail_terminal(snapshot, "volume_unavailable", _PROOF_CONTROL)
+
+        # Every frozen read-only input must still exist in the daemon before
+        # any helper I/O runs against the work volume. Admission already
+        # revalidated access and holds every guard; a vanished input volume
+        # fails this job truthfully instead of starting without its inputs.
+        input_mounts: list[dict] = []
+        for entry in snapshot.input_volumes:
+            input_name = entry.get("name") if isinstance(entry, dict) else None
+            mount_path = entry.get("mount_path") if isinstance(entry, dict) else None
+            if not isinstance(input_name, str) or not input_name or not isinstance(mount_path, str):
+                return await self._fail_terminal(snapshot, "volume_unavailable", _PROOF_CONTROL)
+            try:
+                input_volume = await self.driver.get_volume(input_name)
+            except Exception as exc:
+                logger.warning(
+                    "Batch job input volume inspection deferred",
+                    extra={"job_id": str(snapshot.job_id), "error_class": type(exc).__name__},
+                )
+                return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
+            if input_volume is None:
+                return await self._fail_terminal(snapshot, "volume_unavailable", _PROOF_CONTROL)
+            input_mounts.append(
+                {
+                    "Type": "volume",
+                    "Source": input_name,
+                    "Target": "/" + mount_path,
+                    "ReadOnly": True,
+                }
+            )
 
         mounts = [
             {
@@ -689,7 +797,13 @@ class BatchJobRuntimeService:
             )
             return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
 
-        return _Prepared(mounts=mounts, env=environment, limits=_bounded_limits(snapshot))
+        return _Prepared(
+            mounts=mounts,
+            env=environment,
+            limits=_bounded_limits(snapshot),
+            secret_value=secret_value,
+            input_mounts=input_mounts,
+        )
 
     async def _prepare_toolchain(
         self,
@@ -886,6 +1000,125 @@ class BatchJobRuntimeService:
             job.updated_at = now
             return _Checkpoint("start", _snapshot(job, volume_name=snapshot.volume_name))
 
+    async def _fail_secret_before_start(self, snapshot: JobStateSnapshot) -> RuntimeStartResult:
+        """Remove the exact unstarted object, then journal secret_unavailable."""
+        evidence = await self._resolve_created_object(snapshot, witness=True)
+        if isinstance(evidence, RuntimeStartResult):
+            return evidence
+        if evidence.state != "absent":
+            return await self.mark_recovery(snapshot, reason="secret_unavailable")
+        proof = await self.build_release_proof(snapshot, evidence=evidence, witness=True)
+        if proof is None:
+            return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
+        result = await self.finalizer.finalize(
+            snapshot.job_id,
+            fencing_token=snapshot.fencing_token,
+            state="failed",
+            outcome_code="failed",
+            reason_code="secret_unavailable",
+            proof_class=_PROOF_CONTROL,
+            executor_terminated=True,
+            started_at=None,
+            finished_at=utc_now(),
+            log_state="unavailable",
+            proof=proof,
+        )
+        return _finalized_result(snapshot, "failed", result)
+
+    async def _deliver_secret(
+        self,
+        snapshot: JobStateSnapshot,
+        container_id: str,
+        plaintext: bytes | None,
+    ) -> RuntimeStartResult | None:
+        """Stage the pinned secret into a created container, once.
+
+        Returns None when delivery is complete or no secret is pinned. A
+        use row already staged/delivered is never re-staged (worker-crash
+        adoption), so delivery is idempotent across executors.
+        """
+        await self._clean_session()
+        use = await load_secret_use(self.db, snapshot.job_id)
+        if use is None:
+            await self._clean_session()
+            return None
+        if use.state in (USE_STAGED, USE_DELIVERED, "cleaned"):
+            await self._clean_session()
+            return None
+        if use.state != USE_AUTHORIZED:
+            await self._clean_session()
+            return await self._fail_secret_before_start(snapshot)
+        # Revalidate the pin at the delivery point in every path: prepare may
+        # have finished long before (toolchain prep), and a revocation landing
+        # in between must still fail before start.
+        try:
+            await validate_pinned_secret(
+                self.db,
+                job_id=snapshot.job_id,
+                owner_id=snapshot.owner_id,
+                template_id=_snapshot_template_id(snapshot),
+            )
+        except SecretPinUnavailable:
+            await self._clean_session()
+            return await self._fail_secret_before_start(snapshot)
+        await self._clean_session()
+        if plaintext is None:
+            # Adopt/uncertain-create paths arrive without prepared plaintext:
+            # decrypt the (just revalidated) pin at the delivery point.
+            try:
+                plaintext = await self._validate_secret_pin(snapshot)
+            except SecretPinUnavailable:
+                await self._clean_session()
+                return await self._fail_secret_before_start(snapshot)
+            await self._clean_session()
+            if plaintext is None:
+                return None
+        try:
+            async with self._heartbeat(snapshot):
+                await self.driver.put_batch_secret(container_id, _secret_tar(plaintext))
+        except Exception as exc:
+            logger.warning(
+                "Batch job secret delivery deferred",
+                extra={"job_id": str(snapshot.job_id), "error_class": type(exc).__name__},
+            )
+            return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
+        # Mark staged (with the use-authorization audit) in one transaction.
+        # put_archive already happened, so a marking failure retains the
+        # reservation for recovery instead of starting an unmarked job; the
+        # audit is transactional with the staged marking, not with the
+        # external archive write itself.
+        try:
+            await self._clean_session()
+            async with self.db.begin():
+                await acquire_admission_lock(self.db)
+                row = await self.db.scalar(
+                    select(BatchJobSecretUse)
+                    .where(BatchJobSecretUse.job_id == snapshot.job_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                if row is None or row.state != USE_AUTHORIZED:
+                    return None
+                now = utc_now()
+                row.state = USE_STAGED
+                row.staged_at = now
+                row.updated_at = now
+                ActivityService(self.db).record(
+                    action="workload_secret.delivered",
+                    target_type="workload_secret",
+                    target_id=str(row.secret_id),
+                    actor_id=str(snapshot.owner_id),
+                    details={"job_id": str(snapshot.job_id), "version": int(row.secret_version)},
+                )
+                await self.db.flush()
+        except Exception as exc:
+            logger.warning(
+                "Batch job secret staging mark deferred",
+                extra={"job_id": str(snapshot.job_id), "error_class": type(exc).__name__},
+            )
+            return await self.mark_recovery(snapshot, reason="runtime_unverifiable")
+        return None
+
     async def _create_and_start(
         self, snapshot: JobStateSnapshot, prepared: _Prepared
     ) -> RuntimeStartResult:
@@ -909,6 +1142,7 @@ class BatchJobRuntimeService:
                     env=prepared.env,
                     workdir="/work",
                     timeout_seconds=snapshot.max_runtime_seconds,
+                    input_mounts=prepared.input_mounts,
                 )
         except TimeoutError:
             return await self._resolve_uncertain_create(snapshot)
@@ -935,6 +1169,11 @@ class BatchJobRuntimeService:
             return RuntimeStartResult(job_id=snapshot.job_id, action="noop", detail="fenced_out")
         if persisted.state == "cancelling" or persisted.stop_requested_at is not None:
             return await self.cancel_before_start(persisted)
+        # Deliver after create, before the start checkpoint: put_archive
+        # works on the created-not-started container.
+        delivery = await self._deliver_secret(persisted, container_id, prepared.secret_value)
+        if isinstance(delivery, RuntimeStartResult):
+            return delivery
         checkpoint = await self._checkpoint_start(persisted)
         if checkpoint.action == "cancelled":
             return await self.cancel_before_start(checkpoint.snapshot or persisted)
@@ -970,6 +1209,9 @@ class BatchJobRuntimeService:
                 )
             if persisted.state == "cancelling" or persisted.stop_requested_at is not None:
                 return await self.cancel_before_start(persisted)
+            delivery = await self._deliver_secret(persisted, lookup.container_id, None)
+            if isinstance(delivery, RuntimeStartResult):
+                return delivery
             checkpoint = await self._checkpoint_start(persisted)
             if checkpoint.action == "cancelled":
                 return await self.cancel_before_start(checkpoint.snapshot or persisted)
@@ -1392,6 +1634,14 @@ class BatchJobRuntimeService:
             job.deadline_at = job.deadline_at or deadline_at
             job.heartbeat_at = observed_at
             job.updated_at = observed_at
+            secret_use = await self.db.scalar(
+                select(BatchJobSecretUse)
+                .where(BatchJobSecretUse.job_id == job.id)
+                .execution_options(populate_existing=True)
+            )
+            if secret_use is not None and secret_use.state == USE_STAGED:
+                secret_use.state = USE_DELIVERED
+                secret_use.updated_at = observed_at
             updated = _snapshot(job, volume_name=snapshot.volume_name)
         if updated.stop_requested_at is not None or updated.state == "cancelling":
             if updated.container_id:
@@ -1710,6 +1960,7 @@ class BatchJobRuntimeService:
         )
 
     async def mark_recovery(self, snapshot: JobStateSnapshot, *, reason: str) -> RuntimeStartResult:
+        changed = False
         try:
             await self._clean_session()
             async with self.db.begin():
@@ -1722,11 +1973,42 @@ class BatchJobRuntimeService:
                         job.reason_code = reason
                         job.state_changed_at = now
                         job.updated_at = now
+                        changed = True
         except Exception as exc:
             logger.warning(
                 "Batch job recovery handoff deferred",
                 extra={"job_id": str(snapshot.job_id), "error_class": type(exc).__name__},
             )
+        if changed:
+            # Post-commit system webhook, best-effort (see emit helper).
+            try:
+                from app.services.system_webhook_service import (
+                    EVENT_JOB_RECOVERY_REQUIRED,
+                    emit_system_webhook,
+                )
+
+                safe_reason = (
+                    reason
+                    if isinstance(reason, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,99}\Z", reason)
+                    else "recovery_required"
+                )
+                await emit_system_webhook(
+                    self.db,
+                    EVENT_JOB_RECOVERY_REQUIRED,
+                    {
+                        "job_id": str(snapshot.job_id),
+                        "state": "recovery_required",
+                        "outcome_code": safe_reason,
+                    },
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Batch job recovery webhook deferred",
+                    extra={
+                        "job_id": str(snapshot.job_id),
+                        "error_class": type(exc).__name__,
+                    },
+                )
         return RuntimeStartResult(
             job_id=snapshot.job_id,
             action="recovery_required",
@@ -1778,6 +2060,37 @@ def _runtime_image(snapshot: JobStateSnapshot) -> str | None:
     return None
 
 
+def _snapshot_input_volumes(job: BatchJob) -> tuple[dict, ...]:
+    """Frozen input entries (with daemon names) for the runtime snapshot."""
+    raw = getattr(job, "input_volumes", None)
+    if not isinstance(raw, list) or not raw:
+        return ()
+    try:
+        parsed = parse_input_volumes(raw, output_volume_id=job.volume_id)
+    except ValueError:
+        return ()
+    frozen_by_id: dict[uuid.UUID, dict] = {}
+    for entry in raw:
+        if isinstance(entry, dict) and isinstance(entry.get("volume_id"), str):
+            try:
+                frozen_by_id[uuid.UUID(entry["volume_id"])] = entry
+            except ValueError:
+                continue
+    resolved: list[dict] = []
+    for entry in parsed:
+        frozen = frozen_by_id.get(entry["volume_id"]) or {}
+        resolved.append(
+            {
+                "volume_id": entry["volume_id"],
+                "mount_path": entry["mount_path"],
+                "name": frozen.get("name"),
+                "display_name": frozen.get("display_name"),
+                "visibility": frozen.get("visibility"),
+            }
+        )
+    return tuple(resolved)
+
+
 def _snapshot(job: BatchJob, *, volume_name: str | None) -> JobStateSnapshot:
     return JobStateSnapshot(
         job_id=job.id,
@@ -1827,6 +2140,15 @@ def _snapshot(job: BatchJob, *, volume_name: str | None) -> JobStateSnapshot:
         prepared_at=job.prepared_at,
         state_changed_at=job.state_changed_at,
         billing_mode=job.billing_mode,
+        reserved_gpu=getattr(job, "reserved_gpu", None),
+        reserved_gpu_devices=tuple(
+            entry
+            for entry in (getattr(job, "reserved_gpu_devices", None) or [])
+            if isinstance(entry, str)
+        )
+        if isinstance(getattr(job, "reserved_gpu_devices", None), list)
+        else (),
+        input_volumes=_snapshot_input_volumes(job),
     )
 
 

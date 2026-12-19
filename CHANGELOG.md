@@ -14,6 +14,256 @@ section.
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-17
+
+### Added
+
+- First-run onboarding: durable per-user checklist state (plan/environment/
+  volume/launch/open checked from real signals, dismissible/reopenable),
+  starter plan/environment defaults resolved server-side (exactly one eligible
+  starter wins, stale saved defaults fall back), a `/getting-started`
+  quick-start page, a best-effort welcome email on account creation, and an
+  admin activation report (`GET /admin/analytics/activation`: started/opened
+  percentages and median time-to-first-start by registration cohort).
+- Environment image assurance: the workspace browser lane now live-smoke-tests
+  the `dev` image and a workspace server composed with a fixture toolchain
+  (manifest values asserted in-runtime), `toolchain-manifest-smoke.sh` asserts
+  the conda-base manifest generator output, and a scheduled Environment Image
+  Scan Trivy-scans all four environment images and reports findings in one
+  tracked issue.
+
+- Saved job templates: owners can save a reusable batch-job payload (revision,
+  plan, volumes, command, declared outputs, retry policy, and logical workload
+  secret) from the new-job dialog via “Save as template”, list/use/delete them
+  from the Jobs page, and prefill a new submission from one. Templates store
+  current logical ids only — no frozen snapshots and no start time — name
+  conflicts return 409, and every choice is revalidated at submission.
+- GPU batch jobs: plans with `gpu_limit > 0` and `allow_batch_jobs` can now
+  run batch jobs. Admission reserves exclusive devices from the shared GPU
+  pool inside the admission transaction (journaled as
+  `batch_jobs.reserved_gpu`/`reserved_gpu_devices` before any runtime
+  create), waits as `gpu_wait` when the pool is exhausted, fails as
+  `gpu_unavailable` when GPU support is disabled, and counts reserved GPUs
+  toward the owner's GPU quota. Devices release only in the fenced terminal
+  path after executor-termination proof (recovery-required rows retain
+  them); the batch container profile carries the same CDI (Podman) /
+  NVIDIA (Docker) device requests as interactive servers. A real-GPU smoke
+  test remains an open hardware gate.
+- Multi-volume batch jobs: a submission can mount up to four additional volumes
+  read-only at `/inputs/<name>` beside the single read/write `/work` output
+  volume. Inputs may be the owner's private volumes or workspace-shared
+  volumes the submitter can read (write access is not required); the output
+  volume stays owner-private only. Admission revalidates every input and
+  holds an exclusive writer guard on all mounted volumes, so revoking access
+  while queued fails the job before it starts. Clone, retry children,
+  parameter sweeps, and recurring schedules carry the same frozen inputs,
+  and job detail lists each input mount.
+
+- Server pause/resume: running servers can be paused in place and resumed
+  without losing their container, mounts or GPU devices. Paused servers are
+  not billed hourly compute credits (and paused time is excluded from final
+  billing reconciliation and from idle/max-runtime clocks), but their quota,
+  host-pool and GPU reservations are retained until they are resumed and
+  stopped or stopped directly. Schedules treat start as resume, stop as
+  stop-and-release and restart as unpause-then-restart on paused servers.
+  Externally paused containers are reported with the first-class `paused`
+  status.
+- Composed server snapshots: plans with snapshots enabled can capture a
+  stopped or paused server as verified launch provenance plus one offline
+  backup per mounted volume (`POST /servers/{id}/snapshots`), and restore a
+  ready snapshot to a new server from freshly restored volumes through the
+  approved recreation flow. Deleting a snapshot does not delete its volume
+  backups, which follow normal backup retention.
+- Shared-but-offline volume backups: a workspace-shared volume can now be
+  backed up while detached/offline by its owner or any member with effective
+  read-write access (read-only members are rejected). Backups are owned by
+  their creator and record the source visibility/workspace; restores still
+  create a new private volume owned by the requester and are never
+  re-shared. Live capture of attached volumes is unchanged (still refused).
+- Log downloads: `GET /servers/{id}/logs/download` and
+  `GET /jobs/{id}/logs/download` stream bounded plain-text attachments with
+  the same ownership/scope rules as the JSON log endpoints; the server and
+  job log viewers now download through these endpoints.
+- System webhooks: admins can configure platform webhook endpoints in Admin →
+  Settings (job/server/recovery/alert event families, enable/disable, one-time
+  signing secret with rotation, last-delivery status). Deliveries are signed
+  per endpoint from celery-worker after the originating commit, so a broken
+  receiver never changes a job, recovery, or alert result. Cloud-metadata
+  and link-local targets are blocked; private/internal receivers are
+  allowed. Alert rules' webhook URLs now actually deliver. Server lifecycle
+  events (`server.started`, `server.stopped`, `server.failed`) now emit to
+  `notify_servers` endpoints after the lifecycle commit, with payloads
+  bounded to the server id, state, and outcome code.
+- Cosign image signing: tagged release builds now keyless-sign all eight
+  GHCR images (backend, frontend, auth-sidecar, volume-helper, and the four
+  environment images) by digest with Cosign via GitHub OIDC (no secrets),
+  alongside the build-provenance/SBOM attestations. The release workflow
+  verifies every signature fail-closed, bound to this repo's CI workflow
+  identity and the GitHub Actions issuer. First live verification happens
+  on the next tagged release.
+- Scoped workload secrets pilot for batch jobs (disabled by default):
+  owners can store named secrets (optionally scoped to one environment
+  template) through JWT-only `POST/GET /workload-secrets` routes with
+  rotate/revoke; values are AES-256-GCM encrypted with dedicated
+  `WORKLOAD_SECRET_ENCRYPTION_KEYS` and are write-only (metadata-only
+  responses, `no-store`). A job submission (`secret_id`) pins the resolved
+  version; admission and the worker revalidate the pin before start and
+  deliver the value to `/tmp/.nukelab-secret/secret` in the created container
+  just before start, removing it with container cleanup. Enable with
+  `BATCH_JOBS_SECRETS_ENABLED=true` plus configured keys on both the backend
+  and celery-worker.
+
+- Queue start estimates: owner queue entries now report a fit-based estimate
+  (`eta_seconds`, `blocking_reason`, `ahead_count`) simulated against currently
+  available capacity/GPU/volumes. An estimate is only shown when the request
+  fits the current pool; otherwise the UI reports the estimate as unknown with
+  the blocking reason. Optional aging promotion (`QUEUE_AGING_*`, off by
+  default) can promote long-waiting entries at dispatch time.
+- Scheduled batch submission: jobs can be submitted with a future start time
+  and stay dormant (no queue deadline, no credit hold) until admission
+  activates them and rechecks revision, plan, volume, cohort, and paid-plan
+  policy. Recurring job schedules submit a frozen job payload on a cron
+  cadence from the scheduler beat, with per-occurrence idempotency so retries
+  cannot double-fire.
+- Batch job retries and parameter sweeps: submissions can freeze a retry
+  policy (total attempts with capped exponential backoff). A proof-backed
+  failure or timeout respawns as a new child job after its backoff — terminal
+  rows are never rewritten, cancelled/expired/recovery-required/policy
+  failures never retry, each attempt bills separately under a worst-case
+  per-chain credit cap, and a periodic scan re-drives spawn intents after a
+  crash without duplicating children. Parameter sweeps submit a group of argv
+  variants atomically (all-or-nothing under the owner's queue caps) with
+  derived group status and one group-cancel action; job detail shows the
+  full attempt chain.
+- Schedule-engine fixes: server and job schedules now compute next runs in
+  their named timezone (DST-aware, stored as naive UTC), skip occurrences
+  missed beyond a grace window with a counted `missed_count`, back off
+  exponentially after failures instead of refiring every scheduler tick, and
+  record bounded per-run fired/skipped/failed history.
+
+- Volume file transfers and declared job outputs: owners can upload files into
+  a volume folder (streamed to a hidden temp file and renamed into place under
+  the volume writer guard, with upload-size and volume-quota caps) and download
+  a whole folder as a bounded tar.gz snapshot. Batch jobs can declare expected
+  output files under `/work` at submission; the terminal result records whether
+  each declared file exists and its size, shown on the job page with per-file
+  downloads and deep links into the volume browser.
+- Password recovery and email verification: enumeration-safe reset requests
+  with hashed, single-use, expiring tokens delivered by the celery worker;
+  reset confirmation revokes existing sessions; admins can issue a reset for
+  a user with a reason. Email changes clear verification and issue a fresh
+  verification token (login is not gated on verification). OIDC ID tokens are
+  verified against the provider JWKS, email-based account linking requires a
+  verified email claim, and OAuth users store their real issuer/provider.
+- Programmatic batch-job access: API tokens can carry `jobs:read`, `jobs:submit`,
+  and `jobs:cancel` scopes for owner-only job routes (admin routes stay
+  JWT-only); owners can bulk-cancel up to 50 jobs with per-item results, admins
+  can bulk-cancel with one audited reason per job, and jobs can be
+  cloned/resubmitted with optional argv/runtime overrides (blocked while a job
+  needs operator verification).
+- `./nukelabctl upgrade` is a shipped controller for pinned upgrades: it runs
+  the documented cutover phases (preflight, stage, drain, barrier, verified
+  checkpoint, migrate, local readiness, public open) as a detached,
+  SSH-independent job holding a cross-phase lock, with a durable record
+  (releases, image/container identities, revisions, checkpoint + SHA-256),
+  a mutation-free `--dry-run`, `--status`, agreement-checked `--resume`,
+  and image-only `--rollback`. It composes the existing `update`, `doctor`,
+  and `db-migrate` primitives; the manual runbook remains the reference and
+  fallback.
+- Shipped host-scheduled database backups: `scripts/systemd/` units (systemd
+  service/timer and a cron.d variant) run `./nukelabctl backup
+  --retention-days 30` daily. `backup` now verifies the plain-SQL dump header,
+  records and self-checks a sha256 sidecar, prunes expired routine and
+  pre-migration backups (never the newest), and records the last-success
+  epoch in `backups/.last-backup-success` plus an optional Prometheus textfile
+  gauge (`nukelab_backup_last_success`).
+- Monitoring coverage: generalized `NukeLabTargetDown` across all scrape
+  jobs, Celery queue-backlog, batch recovery/cleanup, and stale-backup alerts;
+  a provisioned **NukeLab Jobs & Recovery** Grafana dashboard (read-only
+  provider in the NukeLab folder); and an Alertmanager webhook alongside
+  email on the critical route (`ALERTMANAGER_WEBHOOK_URL`).
+- TOTP two-factor authentication (admin-first): users can enroll an
+  authenticator app from Profile settings (secret + setup URI shown once,
+  eight single-use recovery codes), confirm with a live code, and disable
+  again with their current password. Password sign-in then requires the
+  second factor through a short-lived pending-token challenge with replay
+  and recovery-code protection. Setting `AUTH_REQUIRE_2FA_FOR_ADMINS=true`
+  forces ADMIN_ACCESS accounts through enrollment at sign-in (via the
+  pending-token setup flow, never a lockout); it defaults to off.
+- Hermetic shell regressions cover the signed-commit, base-image pinning,
+  base-image drift, backup, and monitoring-config helpers.
+- Admin audit coverage is explicit and fail-closed for plan mutations and
+  user administration: creates, updates, activation/deactivation,
+  per-user/workspace plan access, role changes, disable/enable, deletion,
+  and impersonation issuance stage an audit row in the mutation transaction
+  (an audit outage blocks the change). Permanent plan deletion now requires
+  a bounded reason, prompted in Admin → Plans. The generic audit middleware
+  no longer duplicates these pockets and resolves nested and
+  `/api/admin/...` targets correctly.
+- Bundle-size budget check: `frontend/scripts/check-bundle-size.mjs`
+  (`npm run bundle:check`) reports dist assets by class (entry, shared
+  vendor, route chunks, CSS) against per-class budgets calibrated from the
+  2.5.0 baseline build. It runs report-only in the Lint Frontend CI job
+  (warnings, never blocking); `--enforce` makes violations fail the check.
+  Vite warns past 400 kB chunks, sourcemaps are emitted hidden and deleted
+  from the frontend image build, so maps no longer ship in the runtime
+  image (they were ~9.7 MB of the tested dist).
+- Accessibility gates: `eslint-plugin-jsx-a11y` runs at warn level in the
+  frontend lint, and a Playwright axe spec (`e2e/accessibility.spec.ts`)
+  covers login, dashboard, the deploy dialog, jobs, and admin jobs. Icon-only
+  controls across the shell (sidebar, headers, notifications, server-row
+  actions, mobile table selection) gained accessible names, the login page
+  gained a main landmark, and volume-size inputs are labelled. The spec
+  waives only `color-contrast`, with the dark-theme palette rationale
+  recorded in the spec.
+- Playwright flake reporting: CI browser jobs emit a JSON report and
+  publish a non-blocking retry-then-pass flake list per job
+  (`frontend/scripts/report-flakes.mjs`, `playwright-flakes-*` artifacts).
+  Required-gate semantics are unchanged.
+- Load baseline revalidated: Locust smoke (1 user/60s) and baseline
+  (50 users/5m) ran against a local dev stack with zero failures (baseline
+  p95 16 ms over 2,657 requests); results and run caveats are recorded in
+  `backend/tests/load/README.md`.
+
+### Changed
+
+- Removed the legacy `GET /api/servers/{id}/queue-status` endpoint; queue
+  discovery is served by the owner-scoped `/api/server-queue` routes.
+- Signed-commit CI now checks only the event range (pull-request base..head or
+  push before..after) instead of full branch history, so legacy unsigned
+  commits are excluded; the check remains advisory until PENT-NKL-007 signing
+  adoption and branch protection are enabled.
+- Release attestation verification now covers all eight published images,
+  including every environment image, and `scripts/bump-version.sh` prints a
+  signed tag command (`git tag -s`).
+- The upgrade rehearsal's strict forward phase now drives the shipped
+  `./nukelabctl upgrade` controller against the disposable stack instead of
+  hand-stepped commands, and its fallback restores the controller checkpoint
+  (`restore --stamp`) when the previous and candidate Alembic heads differ,
+  keeping the image-only fallback only for matching heads. `restore` now
+  resolves PostgreSQL through the active Compose project and can stamp from
+  a one-off backend when the application is stopped.
+- The upgrade rehearsal can inject controller faults inside the strict
+  forward phase (`REHEARSAL_INJECT=writer-failure,migration-kill,session-loss`):
+  a poisoned candidate backend must fail the migrate gate closed with the
+  checkpoint intact, a SIGKILLed Alembic migration must terminate failed
+  without starting candidate writers and resume to the candidate head
+  exactly once, and a detached controller must survive SIGHUP to its
+  launcher session (SSH loss) and finish `--status`-visible and complete.
+
+### Fixed
+
+- Secret Scan false failure on every pull request: full-history gitleaks
+  scans failed on one historic example access token in the deleted
+  `docs/phase1-completion.md` (expired dev token). Its fingerprint is now
+  recorded in `.gitleaksignore`; verified locally with no leaks over the
+  full history.
+- Notification events are reconciled end to end: batch-job completion/cancellation,
+  volume-recovery completion/failure, schedule execution, and queue expiry now
+  deliver through the preference-gated notification service with registered
+  event keys and in-app-only defaults, and the settings page lists the same
+  catalogue. Dead queue-position and server-backup preferences were removed.
+
 ## [2.4.1] - 2026-12-12
 
 ### Added

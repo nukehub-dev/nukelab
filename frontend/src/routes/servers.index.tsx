@@ -8,6 +8,7 @@ import {
   Cpu,
   MemoryStick,
   Play,
+  Pause,
   Square,
   RotateCcw,
   Trash2,
@@ -36,6 +37,7 @@ import { DataTable } from '../components/data/data-table'
 import { EmptyState } from '../components/feedback/empty-state'
 import { StatusBadge } from '../components/data/status-badge'
 import { useServers, useServerActions, useBulkServerActions } from '../hooks/use-servers'
+import { saveOnboardingPatch } from '../hooks/use-onboarding'
 import { useReasonDialog } from '../hooks/use-reason-dialog'
 import { useEnvironments } from '../hooks/use-environments'
 import { usePlans } from '../hooks/use-plans'
@@ -91,6 +93,8 @@ function ServersPage() {
     startServer,
     stopServer,
     restartServer,
+    pauseServer,
+    resumeServer,
     deleteServer,
     isOperationPending,
   } = useServerActions()
@@ -374,7 +378,7 @@ function ServersPage() {
           const status = row.getValue('status') as string
           return (
             <StatusBadge
-              status={status as 'running' | 'stopped' | 'pending' | 'error'}
+              status={status as 'running' | 'paused' | 'stopped' | 'pending' | 'error'}
               pulse={status === 'running'}
             />
           )
@@ -450,6 +454,7 @@ function ServersPage() {
             <div className="flex items-center gap-1">
               <Tooltip content="View Details">
                 <Link
+                  aria-label="View Details"
                   to="/servers/$serverId"
                   params={{ serverId: server.id }}
                   className="p-1.5 rounded-lg hover:bg-primary/10 text-primary transition-colors inline-flex"
@@ -459,6 +464,7 @@ function ServersPage() {
               </Tooltip>
               <Tooltip content="Edit Server">
                 <button
+                  aria-label="Edit Server"
                   onClick={() => openEditDialog(server)}
                   className="p-1.5 rounded-lg hover:bg-primary/10 text-primary transition-all duration-100 inline-flex hover:-translate-y-[1px] active:translate-y-[1px]"
                 >
@@ -467,6 +473,7 @@ function ServersPage() {
               </Tooltip>
               <Tooltip content="Schedules">
                 <button
+                  aria-label="Schedules"
                   onClick={() => openScheduleDialog(server)}
                   className="p-1.5 rounded-lg hover:bg-primary/10 text-primary transition-all duration-100 inline-flex hover:-translate-y-[1px] active:translate-y-[1px]"
                 >
@@ -476,6 +483,7 @@ function ServersPage() {
               {server.status === 'stopped' && (
                 <Tooltip content={isOperationPending(server.id, 'start') ? 'Starting...' : 'Start'}>
                   <button
+                    aria-label="Start"
                     onClick={() => startServer.mutate({ serverId: server.id })}
                     disabled={isOperationPending(server.id, 'start')}
                     className="p-1.5 rounded-lg hover:bg-emerald-500/10 text-emerald-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
@@ -490,8 +498,25 @@ function ServersPage() {
               )}
               {server.status === 'running' && (
                 <>
+                  <Tooltip
+                    content={isOperationPending(server.id, 'pause') ? 'Pausing...' : 'Pause'}
+                  >
+                    <button
+                      aria-label="Pause"
+                      onClick={() => pauseServer.mutate({ serverId: server.id })}
+                      disabled={isOperationPending(server.id, 'pause')}
+                      className="p-1.5 rounded-lg hover:bg-amber-500/10 text-amber-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
+                    >
+                      {isOperationPending(server.id, 'pause') ? (
+                        <RotateCcw className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Pause className="w-4 h-4" />
+                      )}
+                    </button>
+                  </Tooltip>
                   <Tooltip content={isOperationPending(server.id, 'stop') ? 'Stopping...' : 'Stop'}>
                     <button
+                      aria-label="Stop"
                       onClick={() => stopServer.mutate({ serverId: server.id })}
                       disabled={isOperationPending(server.id, 'stop')}
                       className="p-1.5 rounded-lg hover:bg-amber-500/10 text-amber-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
@@ -507,6 +532,7 @@ function ServersPage() {
                     content={isOperationPending(server.id, 'restart') ? 'Restarting...' : 'Restart'}
                   >
                     <button
+                      aria-label="Restart"
                       onClick={() => restartServer.mutate({ serverId: server.id })}
                       disabled={isOperationPending(server.id, 'restart')}
                       className="p-1.5 rounded-lg hover:bg-primary/10 text-primary transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
@@ -520,8 +546,43 @@ function ServersPage() {
                   </Tooltip>
                 </>
               )}
+              {server.status === 'paused' && (
+                <>
+                  <Tooltip
+                    content={isOperationPending(server.id, 'resume') ? 'Resuming...' : 'Resume'}
+                  >
+                    <button
+                      aria-label="Resume"
+                      onClick={() => resumeServer.mutate({ serverId: server.id })}
+                      disabled={isOperationPending(server.id, 'resume')}
+                      className="p-1.5 rounded-lg hover:bg-emerald-500/10 text-emerald-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
+                    >
+                      {isOperationPending(server.id, 'resume') ? (
+                        <RotateCcw className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Play className="w-4 h-4" />
+                      )}
+                    </button>
+                  </Tooltip>
+                  <Tooltip content={isOperationPending(server.id, 'stop') ? 'Stopping...' : 'Stop'}>
+                    <button
+                      aria-label="Stop"
+                      onClick={() => stopServer.mutate({ serverId: server.id })}
+                      disabled={isOperationPending(server.id, 'stop')}
+                      className="p-1.5 rounded-lg hover:bg-amber-500/10 text-amber-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
+                    >
+                      {isOperationPending(server.id, 'stop') ? (
+                        <RotateCcw className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Square className="w-4 h-4" />
+                      )}
+                    </button>
+                  </Tooltip>
+                </>
+              )}
               <Tooltip content={isOperationPending(server.id, 'delete') ? 'Deleting...' : 'Delete'}>
                 <button
+                  aria-label="Delete"
                   onClick={async () => {
                     const confirmed = await confirm({
                       title: 'Delete Server',
@@ -553,6 +614,8 @@ function ServersPage() {
       startServer,
       stopServer,
       restartServer,
+      pauseServer,
+      resumeServer,
       deleteServer,
       confirm,
       openEditDialog,
@@ -667,6 +730,7 @@ function ServersPage() {
       label: 'Status',
       options: [
         { label: 'Running', value: 'running' },
+        { label: 'Paused', value: 'paused' },
         { label: 'Stopped', value: 'stopped' },
         { label: 'Pending', value: 'pending' },
         { label: 'Error', value: 'error' },
@@ -679,7 +743,7 @@ function ServersPage() {
       <div className="flex items-center justify-between">
         <div className="font-medium">{server.name}</div>
         <StatusBadge
-          status={server.status as 'running' | 'stopped' | 'pending' | 'error'}
+          status={server.status as 'running' | 'paused' | 'stopped' | 'pending' | 'error'}
           pulse={server.status === 'running'}
         />
       </div>
@@ -734,6 +798,7 @@ function ServersPage() {
         <div className="flex items-center gap-1 ml-auto">
           <Tooltip content="View Details">
             <Link
+              aria-label="View Details"
               to="/servers/$serverId"
               params={{ serverId: server.id }}
               className="p-1.5 rounded-lg hover:bg-primary/10 text-primary transition-colors inline-flex"
@@ -743,6 +808,7 @@ function ServersPage() {
           </Tooltip>
           <Tooltip content="Edit Server">
             <button
+              aria-label="Edit Server"
               onClick={() => openEditDialog(server)}
               className="p-1.5 rounded-lg hover:bg-primary/10 text-primary transition-all duration-100 inline-flex"
             >
@@ -751,6 +817,7 @@ function ServersPage() {
           </Tooltip>
           <Tooltip content="Schedules">
             <button
+              aria-label="Schedules"
               onClick={() => openScheduleDialog(server)}
               className="p-1.5 rounded-lg hover:bg-primary/10 text-primary transition-all duration-100 inline-flex"
             >
@@ -760,6 +827,7 @@ function ServersPage() {
           {server.status === 'stopped' && (
             <Tooltip content={isOperationPending(server.id, 'start') ? 'Starting...' : 'Start'}>
               <button
+                aria-label="Start"
                 onClick={() => startServer.mutate({ serverId: server.id })}
                 disabled={isOperationPending(server.id, 'start')}
                 className="p-1.5 rounded-lg hover:bg-emerald-500/10 text-emerald-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
@@ -774,8 +842,23 @@ function ServersPage() {
           )}
           {server.status === 'running' && (
             <>
+              <Tooltip content={isOperationPending(server.id, 'pause') ? 'Pausing...' : 'Pause'}>
+                <button
+                  aria-label="Pause"
+                  onClick={() => pauseServer.mutate({ serverId: server.id })}
+                  disabled={isOperationPending(server.id, 'pause')}
+                  className="p-1.5 rounded-lg hover:bg-amber-500/10 text-amber-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
+                >
+                  {isOperationPending(server.id, 'pause') ? (
+                    <RotateCcw className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Pause className="w-4 h-4" />
+                  )}
+                </button>
+              </Tooltip>
               <Tooltip content={isOperationPending(server.id, 'stop') ? 'Stopping...' : 'Stop'}>
                 <button
+                  aria-label="Stop"
                   data-testid={`stop-server-${server.id}`}
                   onClick={() => stopServer.mutate({ serverId: server.id })}
                   disabled={isOperationPending(server.id, 'stop')}
@@ -792,6 +875,7 @@ function ServersPage() {
                 content={isOperationPending(server.id, 'restart') ? 'Restarting...' : 'Restart'}
               >
                 <button
+                  aria-label="Restart"
                   onClick={() => restartServer.mutate({ serverId: server.id })}
                   disabled={isOperationPending(server.id, 'restart')}
                   className="p-1.5 rounded-lg hover:bg-primary/10 text-primary transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
@@ -805,8 +889,41 @@ function ServersPage() {
               </Tooltip>
             </>
           )}
+          {server.status === 'paused' && (
+            <>
+              <Tooltip content={isOperationPending(server.id, 'resume') ? 'Resuming...' : 'Resume'}>
+                <button
+                  aria-label="Resume"
+                  onClick={() => resumeServer.mutate({ serverId: server.id })}
+                  disabled={isOperationPending(server.id, 'resume')}
+                  className="p-1.5 rounded-lg hover:bg-emerald-500/10 text-emerald-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
+                >
+                  {isOperationPending(server.id, 'resume') ? (
+                    <RotateCcw className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Play className="w-4 h-4" />
+                  )}
+                </button>
+              </Tooltip>
+              <Tooltip content={isOperationPending(server.id, 'stop') ? 'Stopping...' : 'Stop'}>
+                <button
+                  aria-label="Stop"
+                  onClick={() => stopServer.mutate({ serverId: server.id })}
+                  disabled={isOperationPending(server.id, 'stop')}
+                  className="p-1.5 rounded-lg hover:bg-amber-500/10 text-amber-400 transition-all duration-100 inline-flex disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-[1px] active:translate-y-[1px]"
+                >
+                  {isOperationPending(server.id, 'stop') ? (
+                    <RotateCcw className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Square className="w-4 h-4" />
+                  )}
+                </button>
+              </Tooltip>
+            </>
+          )}
           <Tooltip content={isOperationPending(server.id, 'delete') ? 'Deleting...' : 'Delete'}>
             <button
+              aria-label="Delete"
               onClick={async () => {
                 const confirmed = await confirm({
                   title: 'Delete Server',
@@ -1012,6 +1129,14 @@ function ServersPage() {
           createServer.mutate(data, {
             onSuccess: (result) => {
               if (useAuthStore.getState().user?.id !== user?.id) return
+              // Durable onboarding progress: plan/environment/volume were
+              // chosen in the dialog; launch counts once a server (not just
+              // a queue acceptance) exists. Best-effort, never blocks deploy.
+              const accepted = isQueuedServer(result)
+              void saveOnboardingPatch({
+                quick_start_accepted: true,
+                checklist: { plan: true, environment: true, volume: true, launch: !accepted },
+              }).catch(() => {})
               setDialogOpen(false)
               if (isQueuedServer(result)) {
                 void navigate({ search: { tab: 'queue', request: result.queue_id } })
@@ -1195,6 +1320,7 @@ function ServersPage() {
                         </span>
                         <Input
                           type="number"
+                          aria-label="Volume size in GB"
                           min={1}
                           max={500}
                           value={mount.max_size_gb}

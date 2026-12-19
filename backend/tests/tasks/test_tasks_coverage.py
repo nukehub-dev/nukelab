@@ -358,8 +358,9 @@ class TestUpdatePrometheusBusinessMetrics:
         m_users.assert_called_once_with(5)
         m_nuke.assert_called_once_with(0)
         m_servers.assert_any_call("running", 2)
-        # All six known statuses are reset/set
-        assert m_servers.call_count == 6
+        # All seven known statuses (incl. paused) are reset/set
+        assert m_servers.call_count == 7
+        m_servers.assert_any_call("paused", 0)
         m_collect.assert_awaited_once_with(db)
         m_publish.assert_called_once_with(recovery_snapshot)
 

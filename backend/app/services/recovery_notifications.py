@@ -12,7 +12,11 @@ environment values, container identities, tokens, or raw paths/exceptions.
 Deduplication is persisted in the existing notification rows:
 
 - one attention notification per operation and terminal state;
-- one completion notification per operation, only after an attention event;
+- one completion notification per operation: launch completions only after
+  an attention event (a routine launch success is already notified through
+  the ordinary server events), while volume backup/restore completions
+  notify whether or not an attention event preceded them, because the
+  operation's outcome is the result the owner asked for;
 - at most one reminder per operation per ``RECOVERY_REMINDER_AFTER`` window.
 """
 
@@ -94,6 +98,8 @@ class _Target:
     action_url: str
     destination: dict[str, str]
     reason_code: str | None
+    # Launch action; selects the server-family event. None for volumes.
+    server_action: str | None = None
 
 
 def _safe_reason_code(value) -> str | None:
@@ -219,13 +225,16 @@ class RecoveryNotifier:
             if state in _ATTENTION_STATES[kind]:
                 event = RECOVERY_EVENT_ATTENTION
             elif state == _COMPLETED_STATES[kind]:
-                if not await self._exists(
+                if kind is OperationKind.LAUNCH and not await self._exists(
                     user_id=target.user_id,
                     kind=kind,
                     operation_id=operation_id,
                     event=RECOVERY_EVENT_ATTENTION,
                 ):
-                    # Routine successes are not recovery events.
+                    # Routine launch successes are not recovery events; they
+                    # already notify through the ordinary server events.
+                    # Volume backup/restore completions notify either way
+                    # (preference-gated) so a proved success is never silent.
                     return False
                 event = RECOVERY_EVENT_COMPLETED
             else:
@@ -337,6 +346,7 @@ class RecoveryNotifier:
                 action_url=f"/servers/{row.server_id}",
                 destination={"server_id": str(row.server_id)},
                 reason_code=_safe_reason_code(row.reason_code),
+                server_action=row.action if isinstance(row.action, str) else None,
             )
         model = VolumeBackup if kind is OperationKind.BACKUP else VolumeRestore
         row = await self.db.get(model, operation_id, populate_existing=True)
@@ -390,6 +400,89 @@ class RecoveryNotifier:
         )
         if notification is None:
             return False
+        # Post-commit system webhook (best-effort): the dedupe checks above
+        # guarantee this fires once per owner notification, and the payload
+        # carries only bounded ids/codes already present in extra_data.
+        try:
+            from app.services.system_webhook_service import (
+                EVENT_RECOVERY_ATTENTION,
+                EVENT_RECOVERY_COMPLETED,
+                EVENT_RECOVERY_REMINDER,
+                emit_system_webhook,
+            )
+
+            system_event = {
+                RECOVERY_EVENT_ATTENTION: EVENT_RECOVERY_ATTENTION,
+                RECOVERY_EVENT_COMPLETED: EVENT_RECOVERY_COMPLETED,
+                RECOVERY_EVENT_REMINDER: EVENT_RECOVERY_REMINDER,
+            }[event]
+            system_payload: dict[str, object] = {
+                "operation_id": str(operation_id),
+                "operation_kind": kind.value,
+                "state": state,
+                "outcome_code": state,
+                **target.destination,
+            }
+            if reason is not None:
+                system_payload["reason_code"] = reason
+            await emit_system_webhook(self.db, system_event, system_payload)
+        except Exception as exc:
+            logger.warning(
+                "Recovery system webhook deferred",
+                extra={
+                    "kind": kind.value,
+                    "operation_id": str(operation_id),
+                    "error_class": type(exc).__name__,
+                },
+            )
+        # Server-family counterpart for launch transitions, emitted under
+        # the same once-per-owner-notification gate as the recovery event
+        # above. Uncertain/reminder states and offline-update failures keep
+        # their prior server status, so they emit no server.* event; a
+        # completed delete is likewise covered by recovery.completed only.
+        try:
+            server_fields: tuple[str, str, str] | None = None
+            if kind is OperationKind.LAUNCH:
+                if event == RECOVERY_EVENT_COMPLETED:
+                    if target.server_action == "stop":
+                        server_fields = ("stopped", "stopped", "succeeded")
+                    elif target.server_action != "delete":
+                        server_fields = ("started", "running", "succeeded")
+                elif (
+                    event == RECOVERY_EVENT_ATTENTION
+                    and state == "failed"
+                    and target.server_action in ("create", "start", "restart")
+                ):
+                    server_fields = ("failed", "error", reason or "failed")
+            if server_fields is not None:
+                from app.services.system_webhook_service import (
+                    EVENT_SERVER_FAILED,
+                    EVENT_SERVER_STARTED,
+                    EVENT_SERVER_STOPPED,
+                    emit_server_system_webhook,
+                )
+
+                server_event = {
+                    "started": EVENT_SERVER_STARTED,
+                    "stopped": EVENT_SERVER_STOPPED,
+                    "failed": EVENT_SERVER_FAILED,
+                }[server_fields[0]]
+                await emit_server_system_webhook(
+                    self.db,
+                    server_event,
+                    server_id=target.destination.get("server_id"),
+                    state=server_fields[1],
+                    outcome_code=server_fields[2],
+                )
+        except Exception as exc:
+            logger.warning(
+                "Server system webhook deferred",
+                extra={
+                    "kind": kind.value,
+                    "operation_id": str(operation_id),
+                    "error_class": type(exc).__name__,
+                },
+            )
         logger.info(
             "Recovery notification created",
             extra={

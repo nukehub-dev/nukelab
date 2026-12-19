@@ -54,7 +54,10 @@ from app.services.volume_operation_service import (
 )
 from app.services.worker_heartbeat import current_executor_id
 
-COMPUTE_STATES = ("running", "starting", "stopping")
+# Paused servers retain their compute reservation (quota/pool/GPU), so they
+# count as compute-active for fit checks and replacement accounting exactly
+# like running servers; only billing and the idle/max-runtime clocks freeze.
+COMPUTE_STATES = ("running", "starting", "stopping", "paused")
 
 
 async def discard_offline_update(db, driver, operation_id, token, *, executor_id, reason):
@@ -584,8 +587,11 @@ class ServerLifecycleService(ServerLaunchService):
                     raise
             after = await self.driver.get_container_info(container_id)
             state = after.get("State") or {}
-            if after.get("Image") != before.get("Image") or not (
-                state.get("Running") or state.get("Status") == "running"
+            if (
+                after.get("Image") != before.get("Image")
+                or state.get("Paused") is True
+                or state.get("Status") == "paused"
+                or not (state.get("Running") or state.get("Status") == "running")
             ):
                 raise LaunchError("runtime_verification_failed", 503)
             async with self.db.begin():
@@ -602,6 +608,8 @@ class ServerLifecycleService(ServerLaunchService):
                     raise LaunchError("launch_in_progress")
                 server.status = "running"
                 server.status_reason = None
+                server.paused_at = None
+                server.paused_seconds = 0.0
                 server.started_at = server.last_activity = server.last_billed_at = utc_now()
                 owner = await self.db.get(User, owner_id)
                 prefs = owner.preferences or {}
@@ -644,6 +652,18 @@ class ServerLifecycleService(ServerLaunchService):
         action="start",
         expected_version=None,
     ):
+        # Paused semantics: plain start resumes the frozen container in
+        # place; restart/update (and start-with-new-configuration) thaw it
+        # first, then run the normal replacement flow.
+        await self._clear_read_transaction()
+        peek = await self._server(server_id, owner_id)
+        if peek.status == "paused":
+            from app.services.server_pause_service import ServerPauseService
+
+            resumed = await ServerPauseService(self.db, self.driver).resume(server_id, owner_id)
+            if action == "start" and request is None:
+                return resumed
+            expected_version = resumed.updated_at
         reservation = await self.reserve_existing(
             server_id,
             owner_id=owner_id,

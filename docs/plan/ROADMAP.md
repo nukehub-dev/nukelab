@@ -1,13 +1,13 @@
 # NukeLab Roadmap
 
-**Current release baseline** is `v2.4.1`. The patch adds preflight, maintenance and readiness gates for pinned upgrades and rehearses image-only rollback on a shared schema. Tagged CI and release image attestations are verified. Batch job submission and paid plans start disabled. Operators can enable a cohort after completing deployment checks.
+**Current release baseline** is `v2.5.0`. It expands batch jobs (GPU, multi-volume inputs, retries/sweeps, scheduled/recurring submission, saved templates, scoped-token access, and a flag-off scoped-secrets pilot), adds server pause/snapshots, password reset/OIDC hardening and TOTP, ships the `./nukelabctl upgrade` controller, and Cosign-signs release images (first live signature verification at this tag). Batch submission and paid plans still start disabled; operators enable a cohort after completing deployment checks.
 
 ## Product priorities
 
 | Work | Status | Next outcome |
 | --- | --- | --- |
-| Scientific batch jobs | Partial | Owner jobs, proof-backed recovery, optional paid settlement, and XFS enforcement passed disposable Docker verification. Complete target-host mixed-load and private-volume recovery checks before expanding the pilot. [Batch jobs](../architecture/BATCH-JOBS.md) |
-| Scoped workload secrets | Deferred | Not implemented. Define credential ownership, authorized injection, rotation, and redaction before workloads can access private data or services. |
+| Scientific batch jobs | Partial | Owner jobs, proof-backed recovery, optional paid settlement, and XFS enforcement passed disposable Docker verification; the 2.5.0 surfaces (GPU, sweeps, scheduling, templates, multi-volume) shipped behind the existing flags. Complete target-host mixed-load, private-volume recovery, real-GPU, and Podman checks before expanding the pilot. [Batch jobs](../architecture/BATCH-JOBS.md) |
+| Scoped workload secrets | Partial | Pilot shipped flag-off in 2.5.0 (JWT-only API, dedicated AES-GCM keys, version-pinned delivery, proof-based cleanup). Next: enable on staging with dedicated keys and verify delivery/cleanup on a real runtime before any Vault integration decision. |
 
 ## Operational readiness
 
@@ -15,18 +15,20 @@
 | --- | --- | --- |
 | Registry verification rollout | In Progress | Configure target registry credentials and allowlists, verify approved revisions, and retain exact-digest artifacts required by `preload_only` deployments. |
 | Data recovery drills | In Progress | An off-host copy of the production database passed an isolated migration and rollback rehearsal. Verify private-volume recovery and cutover with a fresh snapshot in the target environment. [Backup and restore](../operations/BACKUP-RESTORE.md) |
-| Deployment health verification | Partial | The read-only verifier checks the API version, service images, schema, current worker heartbeat and recovery rows. A disposable Docker rehearsal exercised closed-ingress verification and an image-only fallback. The tagged patch passed release verification. Run the recorded gates at the target cutover. [Upgrade runbook](../operations/PRODUCTION-DEPLOYMENT.md#upgrade-runbook) |
+| Deployment health verification | Partial | The shipped `./nukelabctl upgrade` controller drives the read-only verifiers (API version, service images, schema, current worker heartbeat, recovery rows) through the rehearsed cutover; the manual runbook remains the reference/fallback. First live controller cutover and Cosign verification are pending this tagged release. [Upgrade runbook](../operations/PRODUCTION-DEPLOYMENT.md#upgrade-runbook) |
 | Repository rules | Partial | Confirm required `CI Gate` and `Security Gate` checks, signed commits on `main`, and protected release tags. The CI signing check remains advisory. [Security workflow](../../.github/workflows/security.yml) |
-| Podman verification | Partial | Verify exact-digest registry pulls, hardening, and crash recovery on Podman. The recorded runtime exercises used Docker. |
+| Podman verification | Partial | Verify exact-digest registry pulls, hardening, crash recovery, CDI GPU jobs, and pause on Podman. The recorded runtime exercises used Docker. |
 | Independent security assessment | Future | Complete an external assessment and retest before public launch, alongside verification of the deployment and recovery procedure. [Assessment plan](../security/PENETRATION-TEST-PLAN.md) |
 
 ## Deferred work
 
-- **Batch retries and parameter sweeps** follow reliable single-job execution.
-- **Blue-green cutover and automatic rollback** remain deferred. Operators use
-  pinned images for a compatible schema and select a recovery point when
-  database restoration is required.
-- **Vault or sealed-secrets integration** follows agreement on workload credential requirements.
+- **Blue-green cutover and automatic rollback** remain deferred. The upgrade
+  controller automates the maintenance-window phases and image-only rollback on
+  a compatible schema; database restoration stays operator-selected.
+- **Vault or sealed-secrets integration** remains deferred; evaluate the shipped
+  flag-off pilot on staging first.
+- **WebAuthn/passkeys** follow TOTP; **admin queue mutations and per-owner
+  round-robin**, and **admin sweep-group endpoints**, remain deferred.
 - **Kubernetes migration** follows measured saturation of a large single host (32+ cores, 128 GB+ RAM) and evidence that workloads need to be distributed.
 - **Marketplace and plugins** remain deferred.
 

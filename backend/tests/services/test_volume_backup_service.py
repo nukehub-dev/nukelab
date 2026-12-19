@@ -10,11 +10,16 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import delete, func, select
 
+from app.api.auth import get_password_hash
 from app.core.time_utils import utc_now
+from app.models.server import Server
+from app.models.shared_workspace import SharedWorkspace, WorkspaceMember
+from app.models.user import User
 from app.models.volume import Volume
 from app.models.volume_backup import VolumeBackup
 from app.models.volume_operation import VolumeOperation
 from app.models.volume_restore import VolumeRestore
+from app.models.workspace_volume import WorkspaceVolume
 from app.services.operation_reconciliation import Liveness
 from app.services.volume_backup_service import BackupError, RecoveryPolicy, VolumeBackupService
 from app.services.volume_operation_service import VolumeOperationError, acquire_volume_operations
@@ -489,7 +494,7 @@ async def test_revoked_restore_permission_releases_only_safe_preflight_resources
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("visibility,status", [("public", "active"), ("private", "restoring")])
-async def test_source_eligibility_and_reservation_share_private_offline_contract(
+async def test_source_eligibility_and_reservation_share_backup_policy_contract(
     db_session, test_user, recovery, visibility, status
 ):
     owner = test_user.id
@@ -764,3 +769,346 @@ async def test_retention_page_skips_pinned_and_unsupported_backups(db_session, t
     assert (await recovery.get_restore(owner, restore.id)).status == "pending"
     await recovery.execute_restore(restore.id)
     assert await recovery.retention_candidates(limit=1) == [completed.id]
+
+
+async def extra_user(db, label):
+    user = User(
+        username=f"{label}-{uuid4().hex[:8]}",
+        email=f"{label}-{uuid4().hex[:8]}@example.com",
+        password_hash=get_password_hash("testpass123"),
+        role="user",
+        is_active=True,
+        is_verified=True,
+        nuke_balance=100,
+    )
+    db.add(user)
+    await db.commit()
+    await db.refresh(user)
+    return user
+
+
+async def shared_source(
+    db,
+    owner_id,
+    *,
+    member_id=None,
+    member_role="read_write",
+    volume_role="read_write",
+    workspace_owner_id=None,
+):
+    volume_id = await source(db, owner_id)
+    workspace = SharedWorkspace(
+        id=uuid4(),
+        name="shared-" + uuid4().hex[:8],
+        owner_id=workspace_owner_id or owner_id,
+    )
+    db.add(workspace)
+    await db.flush()
+    db.add(
+        WorkspaceVolume(
+            workspace_id=workspace.id,
+            volume_id=volume_id,
+            role=volume_role,
+            added_by=owner_id,
+        )
+    )
+    if member_id is not None:
+        db.add(WorkspaceMember(workspace_id=workspace.id, user_id=member_id, role=member_role))
+    await db.commit()
+    return volume_id, workspace.id
+
+
+@pytest.mark.asyncio
+async def test_private_owner_backup_records_unshared_source_context(
+    db_session, test_user, recovery
+):
+    owner = test_user.id
+    volume_id = await source(db_session, owner)
+    eligible = await recovery.eligibility(owner, volume_id)
+    assert eligible.eligible and "private volume" in eligible.message
+    pending = await recovery.reserve_backup(owner, volume_id)
+    assert pending.source_visibility == "private"
+    assert pending.source_workspace_id is None
+    row = await db_session.get(VolumeBackup, pending.id)
+    assert row.source_visibility == "private" and row.source_workspace_id is None
+    assert row.source_metadata["shared"] is False
+
+
+@pytest.mark.asyncio
+async def test_volume_owner_can_backup_own_shared_volume_and_restore_privately(
+    db_session, test_user, recovery
+):
+    owner = test_user.id
+    volume_id, workspace_id = await shared_source(db_session, owner)
+    eligible = await recovery.eligibility(owner, volume_id)
+    assert eligible.eligible and "shared volume" in eligible.message
+    pending = await recovery.reserve_backup(owner, volume_id)
+    assert pending.source_workspace_id == workspace_id
+    done = await recovery.execute_backup(pending.id)
+    assert done.status == "completed"
+    row = await db_session.get(VolumeBackup, pending.id)
+    assert row.source_workspace_id == workspace_id
+    assert row.source_metadata["shared"] is True
+    restored = await recovery.reserve_restore(owner, done.id, "Owner copy", 1024**2)
+    assert (await recovery.execute_restore(restored.id)).status == "completed"
+    destination = await db_session.get(Volume, restored.destination_volume_id)
+    assert destination.owner_id == owner and destination.visibility == "private"
+    assert (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(WorkspaceVolume)
+            .where(WorkspaceVolume.volume_id == destination.id)
+        )
+        == 0
+    )
+
+
+@pytest.mark.asyncio
+async def test_read_write_member_backup_is_creator_owned_and_restores_privately(
+    db_session, test_user, recovery
+):
+    owner = test_user.id
+    member = await extra_user(db_session, "rwmember")
+    volume_id, workspace_id = await shared_source(db_session, owner, member_id=member.id)
+    eligible = await recovery.eligibility(member.id, volume_id)
+    assert eligible.eligible
+    pending = await recovery.reserve_backup(member.id, volume_id)
+    assert pending.source_workspace_id == workspace_id
+    assert pending.source_visibility == "private"
+    done = await recovery.execute_backup(pending.id)
+    assert done.status == "completed"
+    row = await db_session.get(VolumeBackup, pending.id)
+    assert row.user_id == member.id and row.source_workspace_id == workspace_id
+    # Backups belong to their creator: the volume owner cannot see or
+    # restore a member-created backup, and vice versa.
+    with pytest.raises(BackupError, match="backup_not_found"):
+        await recovery.get_backup(owner, done.id)
+    restored = await recovery.reserve_restore(member.id, done.id, "Member copy", 1024**2)
+    assert (await recovery.execute_restore(restored.id)).status == "completed"
+    destination = await db_session.get(Volume, restored.destination_volume_id)
+    assert destination.owner_id == member.id
+    assert destination.visibility == "private" and destination.status == "active"
+    assert (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(WorkspaceVolume)
+            .where(WorkspaceVolume.volume_id == destination.id)
+        )
+        == 0
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "member_role,volume_role",
+    [("read_only", "read_write"), ("read_write", "read_only")],
+)
+async def test_read_only_member_cannot_backup_shared_volume(
+    db_session, test_user, recovery, member_role, volume_role
+):
+    owner = test_user.id
+    member = await extra_user(db_session, "romember")
+    volume_id, _ = await shared_source(
+        db_session,
+        owner,
+        member_id=member.id,
+        member_role=member_role,
+        volume_role=volume_role,
+    )
+    eligible = await recovery.eligibility(member.id, volume_id)
+    assert not eligible.eligible and eligible.reason_code == "permission_revoked"
+    with pytest.raises(BackupError, match="permission_revoked") as rejected:
+        await recovery.reserve_backup(member.id, volume_id)
+    assert rejected.value.status_code == 403
+    assert await db_session.scalar(select(func.count()).select_from(VolumeBackup)) == 0
+    recovery.runtime.capture.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_non_member_gets_indistinguishable_not_found_for_shared_volume(
+    db_session, test_user, recovery
+):
+    owner = test_user.id
+    stranger = await extra_user(db_session, "stranger")
+    volume_id, _ = await shared_source(db_session, owner)
+    with pytest.raises(BackupError, match="volume_not_found") as missing:
+        await recovery.eligibility(stranger.id, volume_id)
+    assert missing.value.status_code == 404
+    with pytest.raises(BackupError, match="volume_not_found"):
+        await recovery.reserve_backup(stranger.id, volume_id)
+    assert await db_session.scalar(select(func.count()).select_from(VolumeBackup)) == 0
+    recovery.runtime.capture.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_shared_volume_attached_to_running_server_is_busy(db_session, test_user, recovery):
+    owner = test_user.id
+    member = await extra_user(db_session, "attachedrw")
+    volume_id, _ = await shared_source(db_session, owner, member_id=member.id)
+    db_session.add(
+        Server(
+            id=uuid4(),
+            name="attached-" + uuid4().hex[:8],
+            user_id=owner,
+            status="running",
+            volume_id=volume_id,
+        )
+    )
+    await db_session.commit()
+    eligible = await recovery.eligibility(member.id, volume_id)
+    assert not eligible.eligible and eligible.reason_code == "volume_busy"
+    with pytest.raises(BackupError, match="volume_busy"):
+        await recovery.reserve_backup(member.id, volume_id)
+    assert await db_session.scalar(select(func.count()).select_from(VolumeBackup)) == 0
+    recovery.runtime.capture.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_shared_volume_under_job_writer_guard_is_busy(db_session, test_user, recovery):
+    owner = test_user.id
+    member = await extra_user(db_session, "guardedrw")
+    volume_id, _ = await shared_source(db_session, owner, member_id=member.id)
+    async with db_session.begin():
+        await acquire_volume_operations(
+            db_session,
+            volume_ids=[volume_id],
+            owner_id=member.id,
+            operation_id=uuid4(),
+            kind="job_writer",
+        )
+    eligible = await recovery.eligibility(member.id, volume_id)
+    assert not eligible.eligible and eligible.reason_code == "volume_busy"
+    with pytest.raises(BackupError, match="volume_busy"):
+        await recovery.reserve_backup(member.id, volume_id)
+    assert await db_session.scalar(select(func.count()).select_from(VolumeBackup)) == 0
+    recovery.runtime.capture.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "revocation,expected",
+    [("remove", "volume_not_found"), ("downgrade", "permission_revoked")],
+)
+async def test_membership_revoked_between_eligibility_and_reserve_fails(
+    db_session, test_user, recovery, revocation, expected
+):
+    owner = test_user.id
+    member = await extra_user(db_session, "revokedrw")
+    volume_id, workspace_id = await shared_source(db_session, owner, member_id=member.id)
+    assert (await recovery.eligibility(member.id, volume_id)).eligible
+    membership = await db_session.get(WorkspaceMember, (workspace_id, member.id))
+    if revocation == "remove":
+        await db_session.delete(membership)
+    else:
+        membership.role = "read_only"
+    await db_session.commit()
+    with pytest.raises(BackupError, match=expected):
+        await recovery.reserve_backup(member.id, volume_id)
+    assert await db_session.scalar(select(func.count()).select_from(VolumeBackup)) == 0
+    recovery.runtime.capture.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_membership_downgraded_before_execution_fails_pending_backup(
+    db_session, test_user, recovery
+):
+    owner = test_user.id
+    member = await extra_user(db_session, "execrw")
+    volume_id, workspace_id = await shared_source(db_session, owner, member_id=member.id)
+    pending = await recovery.reserve_backup(member.id, volume_id)
+    membership = await db_session.get(WorkspaceMember, (workspace_id, member.id))
+    membership.role = "read_only"
+    await db_session.commit()
+    result = await recovery.execute_backup(pending.id)
+    assert result.status == "failed" and result.reason_code == "permission_revoked"
+    assert (await db_session.get(VolumeOperation, (pending.id, volume_id))).state == "failed"
+    recovery.runtime.capture.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_owner_capped_read_only_by_workspace_role_cannot_backup(
+    db_session, test_user, recovery
+):
+    owner = test_user.id
+    volume_id, _ = await shared_source(db_session, owner, volume_role="read_only")
+    eligible = await recovery.eligibility(owner, volume_id)
+    assert not eligible.eligible and eligible.reason_code == "permission_revoked"
+    with pytest.raises(BackupError, match="permission_revoked"):
+        await recovery.reserve_backup(owner, volume_id)
+    assert await db_session.scalar(select(func.count()).select_from(VolumeBackup)) == 0
+
+
+@pytest.mark.asyncio
+async def test_public_shared_volume_stays_ineligible(db_session, test_user, recovery):
+    owner = test_user.id
+    member = await extra_user(db_session, "publicrw")
+    volume_id, _ = await shared_source(db_session, owner, member_id=member.id)
+    volume = await db_session.get(Volume, volume_id)
+    volume.visibility = "public"
+    await db_session.commit()
+    eligible = await recovery.eligibility(member.id, volume_id)
+    assert not eligible.eligible and eligible.reason_code == "private_volume_required"
+    with pytest.raises(BackupError, match="private_volume_required"):
+        await recovery.reserve_backup(member.id, volume_id)
+    assert await db_session.scalar(select(func.count()).select_from(VolumeBackup)) == 0
+
+
+@pytest.mark.asyncio
+async def test_snapshot_create_accepts_shared_mount_via_backup_policy(
+    db_session, test_user, recovery
+):
+    from app.models.server_plan import ServerPlan
+    from app.models.server_volume import ServerVolume
+    from app.services.server_snapshot_service import ServerSnapshotService
+
+    owner = test_user.id
+    volume_id, workspace_id = await shared_source(db_session, owner)
+    plan = ServerPlan(
+        id=uuid4(),
+        name="Shared Snap Plan",
+        slug=f"shared-snap-{uuid4().hex[:8]}",
+        cpu_limit=1.0,
+        memory_limit="1g",
+        disk_limit="1g",
+        gpu_limit=0,
+        allow_snapshots=True,
+    )
+    db_session.add(plan)
+    await db_session.flush()
+    server = Server(
+        id=uuid4(),
+        name="shared-snap-srv",
+        user_id=owner,
+        plan_id=plan.id,
+        status="stopped",
+        volume_id=volume_id,
+    )
+    db_session.add(server)
+    await db_session.flush()
+    db_session.add(
+        ServerVolume(
+            server_id=server.id,
+            volume_id=volume_id,
+            mount_path=f"/home/{test_user.username}",
+            mode="read_write",
+            is_primary=True,
+        )
+    )
+    await db_session.commit()
+    dispatched = []
+    snapshots = ServerSnapshotService(
+        db_session,
+        backup_service=recovery,
+        dispatch=lambda kind, oid: dispatched.append((kind, oid)),
+    )
+    created = await snapshots.create_snapshot(owner, server.id)
+    assert created.status == "pending"
+    assert created.volumes and created.volumes[0].backup_id is not None
+    from app.models.server_snapshot import ServerSnapshot
+
+    snapshot_row = await db_session.get(ServerSnapshot, created.id)
+    binding = next(iter(snapshot_row.volume_backups.values()))
+    backup = await db_session.get(VolumeBackup, binding["backup_id"])
+    assert backup.source_volume_id == volume_id
+    assert backup.source_workspace_id == workspace_id
+    assert dispatched == [("backup", backup.id)]

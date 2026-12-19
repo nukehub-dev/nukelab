@@ -29,6 +29,7 @@ import {
 } from 'lucide-react'
 
 import { AvatarEditDialog } from './avatar-edit-dialog'
+import { TwoFactorSection } from './two-factor-section'
 import { useAuthStore } from '../../stores/auth-store'
 import { useToast } from '../../stores/toast-store'
 import { cn, formatBytes, parseMemoryString, parseUtcDate } from '../../lib/utils'
@@ -925,6 +926,9 @@ export function ProfilePage() {
               </SectionCard>
             </div>
           </div>
+
+          {/* Security: TOTP two-factor authentication */}
+          <TwoFactorSection />
         </motion.div>
       </div>
     </>

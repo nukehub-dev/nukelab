@@ -34,6 +34,12 @@ export const E2E_RUNTIME_IMAGE_B = process.env.E2E_RUNTIME_IMAGE_B || 'nukelab-e
 export const E2E_WORKSPACE_IMAGE =
   process.env.E2E_WORKSPACE_IMAGE || 'nukelab-environment-workspace:latest'
 
+/** Dev/ttyd image used by the environment-image smoke spec. */
+export const E2E_DEV_IMAGE = process.env.E2E_DEV_IMAGE || 'nukelab-environment-dev:latest'
+
+/** Toolchain fixture image mounted into the workspace runtime by the composition spec. */
+export const E2E_TOOLCHAIN_IMAGE = process.env.E2E_TOOLCHAIN_IMAGE || 'nukelab-e2e-toolchain:latest'
+
 /**
  * Build a unique, backend-safe identifier for users, servers, volumes, and
  * environment templates. Server names only accept [A-Za-z0-9_-] and must start

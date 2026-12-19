@@ -28,6 +28,13 @@ describe('truthful recovery state', () => {
       expect(() => restoreCapacity(size, 1)).toThrow('positive size')
     expect(() => restoreCapacity('1', 2 * 1024 ** 3)).toThrow('logical data')
   })
+  it('describes the shared-volume backup path without promising private-only sources', () => {
+    const message = recoveryErrorMessage(
+      Object.assign(new Error('x'), { code: 'private_volume_required' })
+    )
+    expect(message).toContain('workspace-shared')
+    expect(message).not.toContain('without workspace')
+  })
   it('does not echo raw backend details for unknown operation codes', () => {
     expect(
       recoveryErrorMessage(Object.assign(new Error('/private/storage/path'), { code: 'unknown' }))

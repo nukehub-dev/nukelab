@@ -5,9 +5,30 @@
 Email notification service with SMTP and templates.
 """
 
+import logging
 from typing import Any
 
 from app.config import settings
+
+logger = logging.getLogger(__name__)
+
+
+def enqueue_welcome_email(to_email: str, username: str, credits: int) -> bool:
+    """Hand a welcome email to the celery worker; never raise.
+
+    Mirrors ``enqueue_account_email``: the account row is already committed
+    by the caller, SMTP settings are shared with the celery-worker
+    container, and any broker failure is logged so account creation is
+    never blocked by welcome delivery.
+    """
+    try:
+        from app.tasks import send_welcome_email
+
+        send_welcome_email.delay(to_email=to_email, username=username, credits=int(credits or 0))
+        return True
+    except Exception:
+        logger.exception("Failed to enqueue welcome email for %s", username)
+        return False
 
 
 class EmailService:
@@ -72,6 +93,8 @@ class EmailService:
             "server_ready": self._server_ready_template,
             "server_stopped": self._server_stopped_template,
             "maintenance": self._maintenance_template,
+            "password_reset": self._password_reset_template,
+            "email_verification": self._email_verification_template,
         }
 
         template_func = templates.get(template_name)
@@ -125,6 +148,32 @@ class EmailService:
             <p>Hello {ctx.get("username", "there")},</p>
             <p>Your server <strong>{ctx.get("server_name", "Unknown")}</strong> has been stopped.</p>
             <p>Reason: {ctx.get("reason", "Unknown")}</p>
+        </body>
+        </html>
+        """
+
+    def _password_reset_template(self, ctx: dict[str, Any]) -> str:
+        return f"""
+        <html>
+        <body>
+            <h1>Password Reset</h1>
+            <p>Hello {ctx.get("username", "there")},</p>
+            <p>We received a request to reset your password. Use the link below to choose a new password. It expires shortly and can only be used once.</p>
+            <p><a href="{ctx.get("link", "#")}">Reset your password</a></p>
+            <p>If you did not request this, ignore this email — your password will not change.</p>
+        </body>
+        </html>
+        """
+
+    def _email_verification_template(self, ctx: dict[str, Any]) -> str:
+        return f"""
+        <html>
+        <body>
+            <h1>Verify Your Email</h1>
+            <p>Hello {ctx.get("username", "there")},</p>
+            <p>Confirm this email address belongs to you using the link below. It expires shortly and can only be used once.</p>
+            <p><a href="{ctx.get("link", "#")}">Verify email address</a></p>
+            <p>If you did not expect this, ignore this email.</p>
         </body>
         </html>
         """

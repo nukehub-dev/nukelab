@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.batch_job import ACTIVE_JOB_STATES, BatchJob
 from app.models.resource_quota import ResourceQuota
-from app.models.server import Server
+from app.models.server import RESERVED_SERVER_STATES, Server
 from app.models.server_plan import ServerPlan
 from app.models.volume import Volume
 
@@ -191,10 +191,11 @@ class QuotaService:
 
         quota = await self.get_or_create_user_quota(user_id, commit=commit)
 
-        # Get all active servers for user
+        # Get all active servers for user. Paused servers count as active
+        # usage: pausing freezes compute billing but retains the reservation.
         conditions = [
             Server.user_id == uuid.UUID(user_id),
-            Server.status.in_(["running", "starting", "stopping"]),
+            Server.status.in_(RESERVED_SERVER_STATES),
         ]
         if exclude_server_id:
             conditions.append(Server.id != uuid.UUID(exclude_server_id))
@@ -231,6 +232,7 @@ class QuotaService:
                 select(
                     BatchJob.reserved_cpu,
                     BatchJob.reserved_memory_mib,
+                    BatchJob.reserved_gpu,
                 ).where(
                     BatchJob.user_id == uuid.UUID(user_id),
                     BatchJob.reservation_active.is_(True),
@@ -240,6 +242,11 @@ class QuotaService:
         ).all()
         total_cpu += sum(float(job.reserved_cpu or 0) for job in jobs)
         total_memory_mb += sum(int(job.reserved_memory_mib or 0) for job in jobs)
+        # Reserved job GPUs consume the same per-user GPU quota as servers;
+        # check_spawn_allowed's user-quota GPU check below then covers jobs
+        # exactly like launches (physical pool scarcity stays admission's
+        # explicit allocator check, so it can wait as gpu_wait).
+        total_gpu += sum(int(job.reserved_gpu or 0) for job in jobs)
         total_servers += len(jobs)
 
         quota.usage_cpu = total_cpu
@@ -325,7 +332,7 @@ class QuotaService:
         plan_conditions = [
             Server.user_id == uuid.UUID(user_id),
             Server.plan_id == uuid.UUID(plan_id),
-            Server.status.in_(["running", "starting", "stopping"]),
+            Server.status.in_(RESERVED_SERVER_STATES),
         ]
         if exclude_server_id:
             plan_conditions.append(Server.id != uuid.UUID(exclude_server_id))

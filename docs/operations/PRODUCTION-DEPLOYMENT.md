@@ -157,6 +157,16 @@ When neither variable is pinned, deploys keep the source-build behavior.
 
 ## Upgrade runbook
 
+**Preferred path:** `./nukelabctl upgrade --target-version <target>` runs
+this procedure as a detached, resumable controller job (preflight → stage →
+drain → barrier → checkpoint → migrate → readiness → open) with a durable
+record under `/var/backups/nukelab/upgrades/`; `--dry-run` previews it
+without mutation, `--status` shows progress, `--resume` continues after
+agreement checks, and `--rollback` performs the image-only rollback below.
+The manual procedure that follows remains the reference for the exact
+guarantees, gates, and stop conditions the controller implements, and the
+fallback if the controller cannot run.
+
 Use this procedure for a pinned upgrade where the deployed and candidate
 images use the same Alembic head. Keep ingress closed until local readiness
 passes. For a release that changes the schema, use its reviewed migration
@@ -746,18 +756,48 @@ worker and Beat image IDs to `$RECORD_DIR/cutover.txt`.
 `scripts/ci/upgrade-rehearsal.sh` runs the documented forward and fallback path
 on an isolated Docker stack with the production Compose CLI version, PgBouncer,
 the previous release images, the candidate images, and a seeded PostgreSQL and
-volume fixture. It runs in strict mode by default: the shipped
-`doctor --pre-upgrade`, `db-migrate` and `doctor --post-upgrade` paths are
-mandatory, and a skip, fallback or failure fails the rehearsal. It checks that
-the live-work guard blocks the busy fixture before drain, starts the candidate
-cold with persisted maintenance and ingress closed, passes local verification,
-clears maintenance through the private path, then verifies public recovery. It
-covers a fresh install and an upgrade from the selected previous release and
-preserves fixture writes across the image fallback. It uses a dedicated
-project, network, named volumes and high host ports, refuses to run against the production project, and
-records the Compose executable/version, image identities, Alembic revisions,
-checkpoint hashes, phase timings and check results in its work directory. The
-opt-in `Upgrade Rehearsal` workflow runs the same script before a release and
+volume fixture. It runs in strict mode by default: after preparing and
+verifying the previous stack, the forward phase drives the shipped
+`./nukelabctl upgrade` controller (foreground, private record directory under
+the rehearsal work directory) through its preflight, stage, drain, barrier,
+checkpoint, migrate, readiness and open phases, and a skip, fallback to the
+hand-stepped path, or failure fails the rehearsal. The harness pre-stages the
+pinned local images, so the controller's stage pull/build is skipped while
+its local candidate verification still runs. Optional controller fault
+injections (`REHEARSAL_INJECT=session-loss,migration-kill,writer-failure`,
+strict mode only) run as bounded attempts inside the forward phase before
+the one successful completion: `writer-failure` recreates the candidate
+backend with a missing user-auth private-key path (so production startup
+validation fails after recreate) and requires the migrate gate to
+fail closed with ingress still closed and the checkpoint hash intact (the
+fallback later boots the previous release as the recovery proof);
+`migration-kill` SIGKILLs the in-container Alembic upgrade mid-migration
+and requires the record to terminate failed at the previous or candidate
+revision with no candidate writers started, then an agreement-checked
+resume to reach the candidate head exactly once with fixture counts
+unchanged; `session-loss` launches the controller detached (as production
+does), SIGHUPs the launcher session to simulate SSH disconnect, and
+requires the job to survive, keep advancing its record, answer `--status`,
+and complete (or finish via `--resume`). It checks that the live-work
+guard blocks the busy fixture before drain, that the checkpoint is verified
+before a candidate writer starts, and that the candidate starts cold with
+persisted maintenance and ingress closed, passes local verification, clears
+maintenance through the private path, then verifies public recovery; the
+harness independently re-verifies the fixture write, schema head, worker
+heartbeat and public result. Prepare seeds the fixture at the previous
+release's Alembic head (`REHEARSAL_PREVIOUS_HEAD`) and the candidate must
+reach `REHEARSAL_EXPECTED_HEAD`. When those heads differ, fallback stops the
+application services, restores the controller checkpoint with
+`./nukelabctl restore --yes --stamp <checkpoint-revision>`, and boots the
+previous images; fixture rows seeded and drained before the checkpoint and
+the fixture volume file survive, while database writes made after the
+checkpoint are discarded and recorded in the summary. When the heads match,
+fallback keeps the image-only path on the live database and volumes. It uses
+a dedicated project, network, named volumes and high host ports, refuses to
+run against the production project, and records the Compose
+executable/version, image identities, Alembic revisions, checkpoint hashes,
+phase timings and check results in its work directory. The opt-in
+`Upgrade Rehearsal` workflow runs the same script before a release and
 uploads that evidence. Run it with `./scripts/ci/upgrade-rehearsal.sh --help`
 for the available subcommands and environment inputs.
 
@@ -802,8 +842,11 @@ BATCH_JOBS_SUBMISSION_ENABLED=true
 BATCH_JOBS_ALLOWED_USER_IDS=<owner-uuid>[,<owner-uuid>]
 ```
 
-Keep the `BATCH_JOBS_*` runtime, interval and limit values consistent across the
-backend, worker and Beat; Beat schedules using the interval settings. An empty
+Keep submission/admission caps, retry-policy bounds (`BATCH_JOBS_RETRY_*`), sweep
+bounds (`BATCH_JOBS_SWEEP_*`), and the secrets pilot settings identical on backend
+and celery-worker; on Beat only the dispatch/monitor/recovery/log-purge and
+retry-spawn intervals (`*_INTERVAL_SECONDS`) have effect — a value set only on
+Beat outside those intervals does nothing. An empty
 cohort falls back to `jobs:write_own`. Paid plans require
 `BATCH_JOBS_ALLOW_PAID_PLANS=true` and `CREDITS_ENABLED=true`; restrict the paid
 plan through its visibility/role rules. Mark the plan **Batch jobs** in Admin →
@@ -825,6 +868,17 @@ ambiguous evidence releases nothing. Safe cancellation is also available there
 for queued/starting/running jobs and keeps a started job's protection until
 verified termination.
 
+2.5.0 surfaces ride the same gates: automatic retries spawn child jobs from
+celery-worker with per-attempt holds (cancelled, expired, `recovery_required`,
+and policy failures never respawn); parameter sweeps are atomic groups whose
+members count against per-owner caps and run sequentially per volume;
+future-scheduled jobs stay dormant with no deadline or hold until activation
+revalidates them; GPU plans reserve exclusive devices at admission
+(`GPU_ENABLED`/`GPU_DEVICES` on backend+worker, `gpu_wait` when exhausted);
+multi-volume jobs hold a `job_writer` guard on every mounted volume; and the
+scoped-secrets pilot stays off until `BATCH_JOBS_SECRETS_ENABLED` and
+`WORKLOAD_SECRET_ENCRYPTION_KEYS` are set on backend+celery-worker.
+
 The full rollout, verification and drain procedure is in
 [OPERATIONS.md](OPERATIONS.md#115-batch-job-rollout-and-drain), and the lifecycle is
 documented in [BATCH-JOBS.md](../architecture/BATCH-JOBS.md).
@@ -832,6 +886,18 @@ documented in [BATCH-JOBS.md](../architecture/BATCH-JOBS.md).
 ---
 
 ## Rollback runbook
+
+**Decide by Alembic heads first.** If the live schema matches the previous
+release's verified head (the previous release can run on the live schema),
+use image-only rollback below — `./nukelabctl upgrade --rollback` performs
+exactly this path and never migrates or restores. If the heads differ, or the
+previous release cannot use the live schema, do **not** use `--rollback`:
+close ingress and restore the controller checkpoint instead
+(`./nukelabctl restore --yes --stamp <checkpoint-revision> <checkpoint>`),
+discarding writes after the checkpoint, then run the previous release's local
+and public readiness gates. The controller checkpoint lives in the upgrade
+record directory (`/var/backups/nukelab/upgrades/<ts>-<target>/checkpoint-*.dump`),
+distinct from manual `backups/pre-migrate-*.dump` snapshots.
 
 ### Image-only rollback on a compatible schema
 
