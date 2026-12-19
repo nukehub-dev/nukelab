@@ -30,7 +30,7 @@ const STEPS: StepDefinition[] = [
   {
     key: 'volume',
     label: 'Private storage',
-    detail: 'Your server gets a private volume, created or reused when you launch.',
+    detail: 'A private volume is created for your server, or an existing one is reused at launch.',
   },
   {
     key: 'launch',

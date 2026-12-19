@@ -600,7 +600,16 @@ test('long owner/target labels wrap inside their column instead of overlapping p
   const environment = row.getByText(/^Environment Approved runtime/)
   await expect(environment).toHaveCSS('white-space', 'normal')
 
-  const protectionCell = row.getByRole('cell').nth(3)
+  // The manage-gated select column (bulk cancel) shifts Protection past the
+  // scope column, so derive its index from the header row instead of
+  // hard-coding a column position that predates that column.
+  const protectionIndex = await page
+    .getByRole('columnheader', { name: 'Protection' })
+    .evaluate((header) =>
+      header.parentElement ? Array.from(header.parentElement.children).indexOf(header) : -1
+    )
+  expect(protectionIndex).toBeGreaterThanOrEqual(0)
+  const protectionCell = row.getByRole('cell').nth(protectionIndex)
   const [environmentBox, protectionBox] = await Promise.all([
     environment.boundingBox(),
     protectionCell.boundingBox(),

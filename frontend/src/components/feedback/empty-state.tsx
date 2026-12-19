@@ -49,14 +49,14 @@ export function EmptyState({
         <Icon className="w-8 h-8 text-muted-foreground" />
       </motion.div>
 
-      <motion.h3
+      <motion.h2
         initial={{ opacity: 0, y: 10 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ delay: 0.2 }}
         className="text-lg font-semibold mb-2"
       >
         {title}
-      </motion.h3>
+      </motion.h2>
 
       {description && (
         <motion.p
