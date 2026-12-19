@@ -276,7 +276,7 @@ class TestSecretValidators:
     def test_validate_secret_value_returns_utf8_bytes(self):
         from app.services.workload_secret_service import validate_secret_value
 
-        assert validate_secret_value("héllo") == "héllo".encode("utf-8")
+        assert validate_secret_value("héllo") == "héllo".encode()
 
     @pytest.mark.parametrize("name", [None, 42, "   ", "x" * 121, "bad\nname"])
     def test_validate_secret_name_rejects(self, name):
@@ -505,9 +505,7 @@ async def test_rotate_encrypt_unavailable_rolls_back(db_session, test_user, monk
 
     monkeypatch.setattr(secret_module, "encrypt_secret_value", no_keyring)
     with pytest.raises(SecretError) as raised:
-        await WorkloadSecretService(db_session).rotate_secret(
-            test_user, secret_id, value="rotated"
-        )
+        await WorkloadSecretService(db_session).rotate_secret(test_user, secret_id, value="rotated")
     assert raised.value.code == "secret_unavailable"
     assert raised.value.status_code == 503
     owner = await db_session.get(User, owner_id, populate_existing=True)

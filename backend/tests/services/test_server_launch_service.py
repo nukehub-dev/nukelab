@@ -985,8 +985,24 @@ async def test_template_change_during_image_resolution_cannot_approve_stale_conf
         )
     from app.models.environment_revision import EnvironmentRevision
 
-    assert await db_session.scalar(select(func.count()).select_from(EnvironmentRevision)) == 0
-    assert await db_session.scalar(select(func.count()).select_from(Server)) == 0
+    # Scope to this fixture: other tests' committed revisions/servers may
+    # exist in the shared full-suite database.
+    assert (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(EnvironmentRevision)
+            .where(EnvironmentRevision.template_id == launch_fixture.environment_id)
+        )
+        == 0
+    )
+    assert (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(Server)
+            .where(Server.user_id == launch_fixture.owner_id)
+        )
+        == 0
+    )
 
 
 @pytest.mark.asyncio

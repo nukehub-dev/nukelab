@@ -289,14 +289,25 @@ async def test_update_schedule_replaces_frozen_fields(db_session, test_user, job
     # (which would collide on the per-user resource quota).
     marker = uuid.uuid4().hex[:12]
     plan2 = ServerPlan(
-        name=f"sched-plan2-{marker}", slug=f"sched-plan2-{marker}", cpu_limit=1.0,
-        memory_limit="1g", disk_limit="2g", gpu_limit=0, cost_per_hour=0,
-        allow_batch_jobs=True, is_active=True, is_public=True,
+        name=f"sched-plan2-{marker}",
+        slug=f"sched-plan2-{marker}",
+        cpu_limit=1.0,
+        memory_limit="1g",
+        disk_limit="2g",
+        gpu_limit=0,
+        cost_per_hour=0,
+        allow_batch_jobs=True,
+        is_active=True,
+        is_public=True,
     )
     template2 = EnvironmentTemplate(
-        name=f"sched-env2-{marker}", slug=f"sched-env2-{marker}",
-        image="approved:latest", tool_image=None, tool_mounts=[],
-        is_active=True, is_public=True,
+        name=f"sched-env2-{marker}",
+        slug=f"sched-env2-{marker}",
+        image="approved:latest",
+        tool_image=None,
+        tool_mounts=[],
+        is_active=True,
+        is_public=True,
     )
     db_session.add_all([plan2, template2])
     await db_session.flush()
@@ -395,9 +406,7 @@ async def test_update_input_volumes_without_output_volume_is_unavailable(
             test_user,
             schedule.id,
             JobScheduleUpdateRequest(
-                input_volumes=[
-                    JobInputVolume(volume_id=input_volume.id, mount_path="inputs/data")
-                ]
+                input_volumes=[JobInputVolume(volume_id=input_volume.id, mount_path="inputs/data")]
             ),
         )
     assert error.value.code == "volume_unavailable"

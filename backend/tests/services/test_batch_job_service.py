@@ -1249,8 +1249,7 @@ class TestSafeHelpers:
             is None
         )
         assert (
-            _safe_image_reference({"registry_verified": True, "verified_reference": "evil"})
-            is None
+            _safe_image_reference({"registry_verified": True, "verified_reference": "evil"}) is None
         )
         assert (
             _safe_image_reference(
@@ -1272,10 +1271,9 @@ class TestSafeHelpers:
         assert _safe_memory_mib("garbage") == 0
         assert _safe_memory_mib("2g") == 2048
         assert _display_label("Env", None) == "Env — approved unknown"
-        assert (
-            _display_label("Env", utc_now().replace(hour=0, minute=0, second=0, microsecond=0))
-            .endswith("approved " + utc_now().strftime("%Y-%m-%d"))
-        )
+        assert _display_label(
+            "Env", utc_now().replace(hour=0, minute=0, second=0, microsecond=0)
+        ).endswith("approved " + utc_now().strftime("%Y-%m-%d"))
 
     def test_snapshot_uuid_fallbacks(self):
         from app.services.batch_job_service import _snapshot_uuid
@@ -1291,9 +1289,12 @@ class TestSafeHelpers:
         from app.services.batch_job_service import _effective_log_state
 
         def job(**overrides):
-            base = dict(
-                state="queued", log_state="pending", log_truncated=False, log_expires_at=None
-            )
+            base = {
+                "state": "queued",
+                "log_state": "pending",
+                "log_truncated": False,
+                "log_expires_at": None,
+            }
             base.update(overrides)
             return SimpleNamespace(**base)
 
@@ -1302,21 +1303,15 @@ class TestSafeHelpers:
         assert _effective_log_state(job(log_state="expired"), None) == "expired"
         assert _effective_log_state(job(log_expires_at=past), None) == "expired"
         assert (
-            _effective_log_state(
-                job(), SimpleNamespace(expires_at=past, truncated=True)
-            )
+            _effective_log_state(job(), SimpleNamespace(expires_at=past, truncated=True))
             == "expired"
         )
         assert (
-            _effective_log_state(
-                job(), SimpleNamespace(expires_at=future, truncated=True)
-            )
+            _effective_log_state(job(), SimpleNamespace(expires_at=future, truncated=True))
             == "truncated"
         )
         assert (
-            _effective_log_state(
-                job(), SimpleNamespace(expires_at=future, truncated=False)
-            )
+            _effective_log_state(job(), SimpleNamespace(expires_at=future, truncated=False))
             == "available"
         )
         assert _effective_log_state(job(state="succeeded"), None) == "unavailable"
@@ -1366,10 +1361,14 @@ class TestSafeHelpers:
         from app.services.batch_job_service import _result
 
         def job(**overrides):
-            base = dict(
-                state="succeeded", outcome_code="succeeded", started_at=None,
-                finished_at=None, exit_code=0, proof_class="runtime",
-            )
+            base = {
+                "state": "succeeded",
+                "outcome_code": "succeeded",
+                "started_at": None,
+                "finished_at": None,
+                "exit_code": 0,
+                "proof_class": "runtime",
+            }
             base.update(overrides)
             return SimpleNamespace(**base)
 
@@ -1436,7 +1435,9 @@ async def test_submit_storage_enforcement_required_but_unavailable(
 
 
 @pytest.mark.asyncio
-async def test_submit_secret_id_while_secrets_disabled(db_session, test_user, enabled_jobs, monkeypatch):
+async def test_submit_secret_id_while_secrets_disabled(
+    db_session, test_user, enabled_jobs, monkeypatch
+):
     monkeypatch.setattr(settings, "batch_jobs_secrets_enabled", False)
     monkeypatch.setattr(settings, "workload_secret_encryption_keys", "")
     _, revision, plan, volume = await make_resources(db_session, test_user)
@@ -1498,7 +1499,9 @@ async def test_require_volume_rejections(db_session, test_user):
     foreign = User(
         username=f"foreign-{uuid.uuid4().hex[:8]}",
         email=f"foreign-{uuid.uuid4().hex[:8]}@example.test",
-        role="user", is_active=True, is_verified=True,
+        role="user",
+        is_active=True,
+        is_verified=True,
     )
     db_session.add(foreign)
     await db_session.flush()
@@ -1539,7 +1542,9 @@ async def test_require_input_volumes_rejections(db_session, test_user):
     foreign = User(
         username=f"foreign-{uuid.uuid4().hex[:8]}",
         email=f"foreign-{uuid.uuid4().hex[:8]}@example.test",
-        role="user", is_active=True, is_verified=True,
+        role="user",
+        is_active=True,
+        is_verified=True,
     )
     db_session.add(foreign)
     await db_session.flush()
@@ -1622,7 +1627,9 @@ async def test_submit_secret_revoked_between_precheck_and_lock(
 
 
 @pytest.mark.asyncio
-async def test_submit_secret_audit_failure_rolls_back(db_session, test_user, enabled_jobs, monkeypatch):
+async def test_submit_secret_audit_failure_rolls_back(
+    db_session, test_user, enabled_jobs, monkeypatch
+):
     from app.services import batch_job_service as job_module
     from app.services.workload_secret_service import WorkloadSecretService
 
@@ -1717,8 +1724,12 @@ async def test_bulk_cancel_dedupes_and_isolates_generic_failures(
     _, revision, plan, volume = await make_resources(db_session, test_user)
     await db_session.commit()
     service = BatchJobService(db_session)
-    first = await service.submit(test_user, uuid.uuid4().hex, submit_request(revision, plan, volume))
-    second = await service.submit(test_user, uuid.uuid4().hex, submit_request(revision, plan, volume))
+    first = await service.submit(
+        test_user, uuid.uuid4().hex, submit_request(revision, plan, volume)
+    )
+    second = await service.submit(
+        test_user, uuid.uuid4().hex, submit_request(revision, plan, volume)
+    )
 
     original = service.cancel_transition
 
@@ -1786,7 +1797,9 @@ async def test_clone_inherits_retry_policy(db_session, test_user, enabled_jobs):
         test_user,
         uuid.uuid4().hex,
         submit_request(
-            revision, plan, volume,
+            revision,
+            plan,
+            volume,
             retry_policy=RetryPolicy(max_attempts=3, backoff_base_seconds=0, backoff_cap_seconds=0),
         ),
     )
@@ -1805,11 +1818,17 @@ async def test_submit_sweep_rejects_empty_and_oversized_parameters(
     _, revision, plan, volume = await make_resources(db_session, test_user)
     await db_session.commit()
     service = BatchJobService(db_session)
-    base = dict(
-        name=None, revision_id=revision.id, plan_id=plan.id, volume_id=volume.id,
-        max_runtime_seconds=600, outputs=[], retry_policy=None, input_volumes=None,
-        secret_id=None,
-    )
+    base = {
+        "name": None,
+        "revision_id": revision.id,
+        "plan_id": plan.id,
+        "volume_id": volume.id,
+        "max_runtime_seconds": 600,
+        "outputs": [],
+        "retry_policy": None,
+        "input_volumes": None,
+        "secret_id": None,
+    }
     with pytest.raises(JobError) as empty:
         await service.submit_sweep(
             test_user, uuid.uuid4().hex, SimpleNamespace(**{**base, "parameters": []})
@@ -1852,10 +1871,7 @@ async def test_submit_sweep_queue_full_refuses_whole_group(
     assert raised.value.status_code == 409
     from sqlalchemy import func as _func
 
-    assert (
-        await db_session.scalar(select(_func.count()).select_from(BatchJobGroup))
-        == 0
-    )
+    assert await db_session.scalar(select(_func.count()).select_from(BatchJobGroup)) == 0
     assert (
         await db_session.scalar(
             select(_func.count()).select_from(BatchJob).where(BatchJob.user_id == owner_id)

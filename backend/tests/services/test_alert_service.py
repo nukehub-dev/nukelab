@@ -402,13 +402,14 @@ class TestAlertServiceEvaluateRule:
         assert alert is not None and alert.metric_value == 95.0
 
     @pytest.mark.asyncio
-    async def test_evaluate_rule_below_threshold_resolves_active_alert(
-        self, db_session, test_user
-    ):
+    async def test_evaluate_rule_below_threshold_resolves_active_alert(self, db_session, test_user):
         server, rule, _ = await _alert_world(db_session, test_user, metric_cpu=10.0)
         active = AlertHistory(
-            rule_id=rule.id, server_id=server.id, status="fired",
-            metric_value=99.0, threshold=50.0,
+            rule_id=rule.id,
+            server_id=server.id,
+            status="fired",
+            metric_value=99.0,
+            threshold=50.0,
         )
         db_session.add(active)
         await db_session.commit()
@@ -435,8 +436,12 @@ class TestAlertServiceEvaluateRule:
     ):
         server, rule, _ = await _alert_world(db_session, test_user, metric_cpu=95.0)
         broken = AlertRule(
-            name="Broken", operator="gt", metric_type="cpu", scope="global",
-            threshold=1.0, is_active=True,
+            name="Broken",
+            operator="gt",
+            metric_type="cpu",
+            scope="global",
+            threshold=1.0,
+            is_active=True,
         )
         db_session.add(broken)
         await db_session.commit()
@@ -463,8 +468,13 @@ class TestAlertServiceEvaluateRule:
     @pytest.mark.asyncio
     async def test_get_metrics_user_scope_without_servers_is_empty(self, db_session):
         rule = AlertRule(
-            name="User Alert", operator="gt", metric_type="cpu", scope="user",
-            target_id=str(uuid_mod.uuid4()), threshold=80.0, is_active=True,
+            name="User Alert",
+            operator="gt",
+            metric_type="cpu",
+            scope="user",
+            target_id=str(uuid_mod.uuid4()),
+            threshold=80.0,
+            is_active=True,
         )
         assert await AlertService(db_session)._get_metrics_for_rule(rule) == []
 
@@ -479,21 +489,31 @@ class TestAlertServiceSendNotifications:
         )
         await db_session.flush()
         rule = AlertRule(
-            name="CPU Alert", operator="gt", metric_type="cpu", scope="global",
-            threshold=50.0, is_active=True, **rule_kwargs,
+            name="CPU Alert",
+            operator="gt",
+            metric_type="cpu",
+            scope="global",
+            threshold=50.0,
+            is_active=True,
+            **rule_kwargs,
         )
         db_session.add(rule)
         await db_session.flush()
         alert = AlertHistory(
-            rule_id=rule.id, server_id=test_user.id, status="fired",
-            metric_value=75.0, threshold=50.0,
+            rule_id=rule.id,
+            server_id=test_user.id,
+            status="fired",
+            metric_value=75.0,
+            threshold=50.0,
         )
         db_session.add(alert)
         await db_session.commit()
         return rule, alert
 
     @pytest.mark.asyncio
-    async def test_notify_user_creates_in_app_notification(self, db_session, test_user, monkeypatch):
+    async def test_notify_user_creates_in_app_notification(
+        self, db_session, test_user, monkeypatch
+    ):
         from unittest.mock import AsyncMock
 
         rule, alert = await self._alert_for_user(
@@ -508,9 +528,7 @@ class TestAlertServiceSendNotifications:
             "app.services.notification_service.NotificationService.create", fake_create
         )
         # Keep the system-webhook fan-out out of this test's scope.
-        monkeypatch.setattr(
-            "app.services.system_webhook_service.emit_system_webhook", AsyncMock()
-        )
+        monkeypatch.setattr("app.services.system_webhook_service.emit_system_webhook", AsyncMock())
         await AlertService(db_session)._send_notifications(rule, alert)
         assert alert.user_notified is True
         assert alert.admin_notified is True
@@ -523,9 +541,7 @@ class TestAlertServiceSendNotifications:
     async def test_email_sent_marks_alert(self, db_session, test_user, monkeypatch):
         from unittest.mock import AsyncMock
 
-        rule, alert = await self._alert_for_user(
-            db_session, test_user, email_enabled=True
-        )
+        rule, alert = await self._alert_for_user(db_session, test_user, email_enabled=True)
         sent = {}
 
         class FakeEmailService:
@@ -540,9 +556,7 @@ class TestAlertServiceSendNotifications:
                 return {"success": True}
 
         monkeypatch.setattr("app.services.email_service.EmailService", FakeEmailService)
-        monkeypatch.setattr(
-            "app.services.system_webhook_service.emit_system_webhook", AsyncMock()
-        )
+        monkeypatch.setattr("app.services.system_webhook_service.emit_system_webhook", AsyncMock())
         await AlertService(db_session)._send_notifications(rule, alert)
         assert alert.email_sent is True
         assert sent["to_email"] == test_user.email
@@ -553,9 +567,7 @@ class TestAlertServiceSendNotifications:
     async def test_email_failure_does_not_mark_alert(self, db_session, test_user, monkeypatch):
         from unittest.mock import AsyncMock
 
-        rule, alert = await self._alert_for_user(
-            db_session, test_user, email_enabled=True
-        )
+        rule, alert = await self._alert_for_user(db_session, test_user, email_enabled=True)
 
         class FailingEmailService:
             enabled = True
@@ -567,9 +579,7 @@ class TestAlertServiceSendNotifications:
                 return {"success": False}
 
         monkeypatch.setattr("app.services.email_service.EmailService", FailingEmailService)
-        monkeypatch.setattr(
-            "app.services.system_webhook_service.emit_system_webhook", AsyncMock()
-        )
+        monkeypatch.setattr("app.services.system_webhook_service.emit_system_webhook", AsyncMock())
         await AlertService(db_session)._send_notifications(rule, alert)
         assert not alert.email_sent
 
@@ -580,9 +590,7 @@ class TestAlertServiceSendNotifications:
         rule, alert = await self._alert_for_user(
             db_session, test_user, webhook_url="http://169.254.169.254/latest/meta-data"
         )
-        monkeypatch.setattr(
-            "app.services.system_webhook_service.emit_system_webhook", AsyncMock()
-        )
+        monkeypatch.setattr("app.services.system_webhook_service.emit_system_webhook", AsyncMock())
         await AlertService(db_session)._send_notifications(rule, alert)
         assert alert.webhook_sent is False
 
@@ -593,14 +601,10 @@ class TestAlertServiceSendNotifications:
         rule, alert = await self._alert_for_user(
             db_session, test_user, webhook_url="https://hooks.example.com/alert"
         )
-        monkeypatch.setattr(
-            "app.services.system_webhook_service.emit_system_webhook", AsyncMock()
-        )
+        monkeypatch.setattr("app.services.system_webhook_service.emit_system_webhook", AsyncMock())
         # URL policy (SSRF/DNS) is covered by webhook service tests; stub the
         # resolver here so the delivery wiring is what is exercised.
-        monkeypatch.setattr(
-            "app.services.webhook_service.validate_webhook_url", AsyncMock()
-        )
+        monkeypatch.setattr("app.services.webhook_service.validate_webhook_url", AsyncMock())
         calls = []
 
         async def fake_dispatch(self, url, event_type, payload, allow_redirects=False):

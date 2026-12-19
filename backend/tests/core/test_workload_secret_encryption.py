@@ -172,24 +172,29 @@ def test_oversized_value_rejected_at_bound():
     with pytest.raises(ValueError, match="size bound"):
         encrypt_secret_value(
             "x" * (MAX_SECRET_VALUE_BYTES + 1),
-            owner_id=OWNER, secret_id=SECRET, version=1, keyring=ring,
+            owner_id=OWNER,
+            secret_id=SECRET,
+            version=1,
+            keyring=ring,
         )
 
 
 def test_decrypt_without_keyring_is_unavailable(monkeypatch):
     monkeypatch.setattr(settings, "workload_secret_encryption_keys", "")
     with pytest.raises(SecretUnavailableError):
-        decrypt_secret_value(
-            "AAAA", key_id="k1", owner_id=OWNER, secret_id=SECRET, version=1
-        )
+        decrypt_secret_value("AAAA", key_id="k1", owner_id=OWNER, secret_id=SECRET, version=1)
 
 
 def test_malformed_ciphertext_fails_closed():
     ring = parse_keyring(f"k1:{KEY_A}")
     with pytest.raises(SecretDecryptError, match="malformed"):
         decrypt_secret_value(
-            "!!!not-base64!!!", key_id="k1", owner_id=OWNER, secret_id=SECRET,
-            version=1, keyring=ring,
+            "!!!not-base64!!!",
+            key_id="k1",
+            owner_id=OWNER,
+            secret_id=SECRET,
+            version=1,
+            keyring=ring,
         )
     # Valid base64 but shorter than a nonce: still malformed, never a crash.
     short = base64.b64encode(b"tiny").decode()

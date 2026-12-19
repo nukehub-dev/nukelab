@@ -332,7 +332,9 @@ async def test_pause_requires_clean_session(db_session, paused_server_fixture):
     db_session.add(Server(id=uuid4(), name="dirty", user_id=fixture["owner_id"], status="stopped"))
     driver = FakePauseDriver(fixture["server_id"], fixture["owner_id"])
     with pytest.raises(RuntimeError, match="clean session"):
-        await ServerPauseService(db_session, driver).pause(fixture["server_id"], fixture["owner_id"])
+        await ServerPauseService(db_session, driver).pause(
+            fixture["server_id"], fixture["owner_id"]
+        )
 
 
 @pytest.mark.asyncio
@@ -343,7 +345,9 @@ async def test_pause_refused_while_starting(db_session, paused_server_fixture):
     await db_session.commit()
     driver = FakePauseDriver(fixture["server_id"], fixture["owner_id"])
     with pytest.raises(LaunchError, match="launch_in_progress"):
-        await ServerPauseService(db_session, driver).pause(fixture["server_id"], fixture["owner_id"])
+        await ServerPauseService(db_session, driver).pause(
+            fixture["server_id"], fixture["owner_id"]
+        )
 
 
 @pytest.mark.asyncio
@@ -367,7 +371,9 @@ async def test_pause_refused_with_active_operation(db_session, test_user, paused
         )
     driver = FakePauseDriver(fixture["server_id"], fixture["owner_id"])
     with pytest.raises(LaunchError, match="launch_in_progress"):
-        await ServerPauseService(db_session, driver).pause(fixture["server_id"], fixture["owner_id"])
+        await ServerPauseService(db_session, driver).pause(
+            fixture["server_id"], fixture["owner_id"]
+        )
 
 
 @pytest.mark.asyncio
@@ -378,7 +384,9 @@ async def test_pause_without_container_is_runtime_unavailable(db_session, paused
     await db_session.commit()
     driver = FakePauseDriver(fixture["server_id"], fixture["owner_id"])
     with pytest.raises(LaunchError, match="runtime_unavailable") as error:
-        await ServerPauseService(db_session, driver).pause(fixture["server_id"], fixture["owner_id"])
+        await ServerPauseService(db_session, driver).pause(
+            fixture["server_id"], fixture["owner_id"]
+        )
     assert error.value.status_code == 503
 
 
@@ -403,7 +411,9 @@ async def test_resume_refused_while_volume_backup_active(db_session, paused_serv
     driver = FakePauseDriver(fixture["server_id"], fixture["owner_id"])
     driver.paused = True
     with pytest.raises(LaunchError, match="volume_busy"):
-        await ServerPauseService(db_session, driver).resume(fixture["server_id"], fixture["owner_id"])
+        await ServerPauseService(db_session, driver).resume(
+            fixture["server_id"], fixture["owner_id"]
+        )
     assert driver.unpause_calls == 0
 
 
@@ -417,7 +427,9 @@ async def test_claim_failure_is_launch_in_progress(db_session, paused_server_fix
     )
     driver = FakePauseDriver(fixture["server_id"], fixture["owner_id"])
     with pytest.raises(LaunchError, match="launch_in_progress"):
-        await ServerPauseService(db_session, driver).pause(fixture["server_id"], fixture["owner_id"])
+        await ServerPauseService(db_session, driver).pause(
+            fixture["server_id"], fixture["owner_id"]
+        )
 
 
 async def _assert_uncertain(db_session, fixture, action="pause"):
@@ -439,7 +451,9 @@ async def test_pause_runtime_missing_marks_uncertain(db_session, paused_server_f
     driver = FakePauseDriver(fixture["server_id"], fixture["owner_id"])
     driver.deleted = True
     with pytest.raises(LaunchError, match="recovery_required"):
-        await ServerPauseService(db_session, driver).pause(fixture["server_id"], fixture["owner_id"])
+        await ServerPauseService(db_session, driver).pause(
+            fixture["server_id"], fixture["owner_id"]
+        )
     server, _ = await _assert_uncertain(db_session, fixture)
     assert server.status == "running"  # prior status kept while uncertain
 
@@ -454,7 +468,9 @@ async def test_pause_runtime_unverified_marks_uncertain(db_session, paused_serve
     fixture = paused_server_fixture
     driver = BoomDriver(fixture["server_id"], fixture["owner_id"])
     with pytest.raises(LaunchError, match="recovery_required"):
-        await ServerPauseService(db_session, driver).pause(fixture["server_id"], fixture["owner_id"])
+        await ServerPauseService(db_session, driver).pause(
+            fixture["server_id"], fixture["owner_id"]
+        )
     await _assert_uncertain(db_session, fixture)
 
 
@@ -470,7 +486,9 @@ async def test_pause_identity_mismatch_marks_uncertain(db_session, paused_server
     fixture = paused_server_fixture
     driver = WrongIdDriver(fixture["server_id"], fixture["owner_id"])
     with pytest.raises(LaunchError, match="recovery_required"):
-        await ServerPauseService(db_session, driver).pause(fixture["server_id"], fixture["owner_id"])
+        await ServerPauseService(db_session, driver).pause(
+            fixture["server_id"], fixture["owner_id"]
+        )
     await _assert_uncertain(db_session, fixture)
 
 
@@ -486,7 +504,9 @@ async def test_pause_label_mismatch_marks_uncertain(db_session, paused_server_fi
     fixture = paused_server_fixture
     driver = WrongLabelsDriver(fixture["server_id"], fixture["owner_id"])
     with pytest.raises(LaunchError, match="recovery_required"):
-        await ServerPauseService(db_session, driver).pause(fixture["server_id"], fixture["owner_id"])
+        await ServerPauseService(db_session, driver).pause(
+            fixture["server_id"], fixture["owner_id"]
+        )
     await _assert_uncertain(db_session, fixture)
 
 
@@ -502,7 +522,9 @@ async def test_pause_running_flag_not_bool_marks_uncertain(db_session, paused_se
     fixture = paused_server_fixture
     driver = RunningNotBoolDriver(fixture["server_id"], fixture["owner_id"])
     with pytest.raises(LaunchError, match="recovery_required"):
-        await ServerPauseService(db_session, driver).pause(fixture["server_id"], fixture["owner_id"])
+        await ServerPauseService(db_session, driver).pause(
+            fixture["server_id"], fixture["owner_id"]
+        )
     await _assert_uncertain(db_session, fixture)
 
 
@@ -524,7 +546,9 @@ async def test_pause_not_running_runtime_marks_uncertain(db_session, paused_serv
     driver = FakePauseDriver(fixture["server_id"], fixture["owner_id"])
     driver.running = False
     with pytest.raises(LaunchError, match="recovery_required"):
-        await ServerPauseService(db_session, driver).pause(fixture["server_id"], fixture["owner_id"])
+        await ServerPauseService(db_session, driver).pause(
+            fixture["server_id"], fixture["owner_id"]
+        )
     await _assert_uncertain(db_session, fixture)
 
 
@@ -546,7 +570,9 @@ async def test_pause_container_error_marks_uncertain(db_session, paused_server_f
     fixture = paused_server_fixture
     driver = PauseBoomDriver(fixture["server_id"], fixture["owner_id"], status=500)
     with pytest.raises(LaunchError, match="recovery_required"):
-        await ServerPauseService(db_session, driver).pause(fixture["server_id"], fixture["owner_id"])
+        await ServerPauseService(db_session, driver).pause(
+            fixture["server_id"], fixture["owner_id"]
+        )
     await _assert_uncertain(db_session, fixture)
 
 
@@ -570,7 +596,9 @@ async def test_pause_unverified_after_call_marks_uncertain(db_session, paused_se
     fixture = paused_server_fixture
     driver = NoopPauseDriver(fixture["server_id"], fixture["owner_id"])
     with pytest.raises(LaunchError, match="recovery_required"):
-        await ServerPauseService(db_session, driver).pause(fixture["server_id"], fixture["owner_id"])
+        await ServerPauseService(db_session, driver).pause(
+            fixture["server_id"], fixture["owner_id"]
+        )
     await _assert_uncertain(db_session, fixture)
 
 
@@ -618,7 +646,9 @@ async def test_unpause_container_error_marks_uncertain(db_session, paused_server
     driver = UnpauseBoomDriver(fixture["server_id"], fixture["owner_id"], status=500)
     driver.paused = True
     with pytest.raises(LaunchError, match="recovery_required"):
-        await ServerPauseService(db_session, driver).resume(fixture["server_id"], fixture["owner_id"])
+        await ServerPauseService(db_session, driver).resume(
+            fixture["server_id"], fixture["owner_id"]
+        )
     server, _ = await _assert_uncertain(db_session, fixture)
     assert server.status == "paused"
 
@@ -647,7 +677,9 @@ async def test_unpause_unverified_after_call_marks_uncertain(db_session, paused_
     driver = NoopUnpauseDriver(fixture["server_id"], fixture["owner_id"])
     driver.paused = True
     with pytest.raises(LaunchError, match="recovery_required"):
-        await ServerPauseService(db_session, driver).resume(fixture["server_id"], fixture["owner_id"])
+        await ServerPauseService(db_session, driver).resume(
+            fixture["server_id"], fixture["owner_id"]
+        )
     await _assert_uncertain(db_session, fixture)
 
 
@@ -684,7 +716,9 @@ async def test_finalize_finish_failure_surfaces_launch_in_progress(
     )
     driver = FakePauseDriver(fixture["server_id"], fixture["owner_id"])
     with pytest.raises(LaunchError, match="launch_in_progress"):
-        await ServerPauseService(db_session, driver).pause(fixture["server_id"], fixture["owner_id"])
+        await ServerPauseService(db_session, driver).pause(
+            fixture["server_id"], fixture["owner_id"]
+        )
 
 
 @pytest.mark.asyncio

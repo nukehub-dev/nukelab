@@ -334,7 +334,9 @@ async def test_create_without_plan_is_not_allowed(db_session, snapshot_world):
 
 
 @pytest.mark.asyncio
-async def test_create_with_inactive_actor_is_permission_revoked(db_session, snapshot_world, test_user):
+async def test_create_with_inactive_actor_is_permission_revoked(
+    db_session, snapshot_world, test_user
+):
     test_user.is_active = False
     await db_session.commit()
     service, _ = make_service(db_session, FakeBackupService())
@@ -357,7 +359,9 @@ async def test_create_refused_while_launch_in_progress(db_session, snapshot_worl
 @pytest.mark.asyncio
 async def test_create_without_any_volume_is_unavailable(db_session, snapshot_world):
     world = snapshot_world
-    mount = await db_session.scalar(select(ServerVolume).where(ServerVolume.server_id == world.server_id))
+    mount = await db_session.scalar(
+        select(ServerVolume).where(ServerVolume.server_id == world.server_id)
+    )
     await db_session.delete(mount)
     server = await db_session.get(Server, world.server_id, populate_existing=True)
     server.volume_id = None
@@ -370,7 +374,9 @@ async def test_create_without_any_volume_is_unavailable(db_session, snapshot_wor
 @pytest.mark.asyncio
 async def test_create_falls_back_to_server_volume_mount(db_session, snapshot_world):
     world = snapshot_world
-    mount = await db_session.scalar(select(ServerVolume).where(ServerVolume.server_id == world.server_id))
+    mount = await db_session.scalar(
+        select(ServerVolume).where(ServerVolume.server_id == world.server_id)
+    )
     await db_session.delete(mount)
     await db_session.commit()
     service, _ = make_service(db_session, FakeBackupService())
@@ -514,7 +520,9 @@ async def test_describe_tolerates_malformed_bindings(db_session, snapshot_world)
         },
     }
     await db_session.commit()
-    fetched = await service.get_snapshot(snapshot_world.owner_id, snapshot_world.server_id, created.id)
+    fetched = await service.get_snapshot(
+        snapshot_world.owner_id, snapshot_world.server_id, created.id
+    )
     assert len(fetched.volumes) == 1
     binding = fetched.volumes[0]
     assert binding.mount_path == "/home/testuser"
@@ -531,7 +539,9 @@ async def test_refresh_marks_failed_when_backup_failed(db_session, snapshot_worl
     fake_row = backup.backups[created.volumes[0].backup_id]
     fake_row.status = "failed"
     fake_row.reason_code = "backup_corrupt"
-    fetched = await service.get_snapshot(snapshot_world.owner_id, snapshot_world.server_id, created.id)
+    fetched = await service.get_snapshot(
+        snapshot_world.owner_id, snapshot_world.server_id, created.id
+    )
     assert fetched.status == "failed"
     assert fetched.reason_code == "backup_corrupt"
     assert fetched.completed_at is not None
@@ -551,7 +561,9 @@ async def test_refresh_marks_failed_on_unusable_binding(db_session, snapshot_wor
     row = await db_session.get(ServerSnapshot, created.id, populate_existing=True)
     row.volume_backups = bindings
     await db_session.commit()
-    fetched = await service.get_snapshot(snapshot_world.owner_id, snapshot_world.server_id, created.id)
+    fetched = await service.get_snapshot(
+        snapshot_world.owner_id, snapshot_world.server_id, created.id
+    )
     assert fetched.status == "failed"
     assert fetched.reason_code == "backup_failed"
 
@@ -562,7 +574,9 @@ async def test_refresh_marks_failed_when_backup_artifact_missing(db_session, sna
     service, _ = make_service(db_session, backup)
     created = await service.create_snapshot(snapshot_world.owner_id, snapshot_world.server_id)
     del backup.backups[created.volumes[0].backup_id]
-    fetched = await service.get_snapshot(snapshot_world.owner_id, snapshot_world.server_id, created.id)
+    fetched = await service.get_snapshot(
+        snapshot_world.owner_id, snapshot_world.server_id, created.id
+    )
     assert fetched.status == "failed"
     assert fetched.reason_code == "artifact_missing"
 
@@ -579,7 +593,9 @@ async def test_backup_status_falls_through_to_missing_row_on_generic_error(
     service, _ = make_service(db_session, FakeBackupService())
     created = await service.create_snapshot(snapshot_world.owner_id, snapshot_world.server_id)
     falling = ServerSnapshotService(db_session, backup_service=GenericErrorBackupService())
-    fetched = await falling.get_snapshot(snapshot_world.owner_id, snapshot_world.server_id, created.id)
+    fetched = await falling.get_snapshot(
+        snapshot_world.owner_id, snapshot_world.server_id, created.id
+    )
     assert fetched.status == "failed"
     assert fetched.reason_code == "artifact_missing"
 
@@ -603,7 +619,9 @@ async def test_backup_status_reads_direct_row_without_get_backup(db_session, sna
     await db_session.commit()
     # A backup service without get_backup falls back to the direct row read.
     direct = ServerSnapshotService(db_session, backup_service=object())
-    fetched = await direct.get_snapshot(snapshot_world.owner_id, snapshot_world.server_id, created.id)
+    fetched = await direct.get_snapshot(
+        snapshot_world.owner_id, snapshot_world.server_id, created.id
+    )
     assert fetched.status == "ready"
 
 
@@ -639,7 +657,9 @@ async def test_module_finalize_hook(db_session, snapshot_world):
 async def test_refresh_of_missing_snapshot_returns_stale_row(db_session, snapshot_world):
     service, _ = make_service(db_session, FakeBackupService())
     created = await service.create_snapshot(snapshot_world.owner_id, snapshot_world.server_id)
-    await db_session.delete(await db_session.get(ServerSnapshot, created.id, populate_existing=True))
+    await db_session.delete(
+        await db_session.get(ServerSnapshot, created.id, populate_existing=True)
+    )
     await db_session.commit()
     # A stale in-memory row whose DB record is gone: refresh() re-reads by id,
     # finds nothing, and hands the stale row back unchanged.
@@ -652,18 +672,27 @@ async def test_refresh_of_missing_snapshot_returns_stale_row(db_session, snapsho
 async def test_list_snapshots_paginates_and_refreshes(db_session, snapshot_world):
     backup = FakeBackupService()
     service, _ = make_service(db_session, backup)
-    first = await service.create_snapshot(snapshot_world.owner_id, snapshot_world.server_id, "first")
+    first = await service.create_snapshot(
+        snapshot_world.owner_id, snapshot_world.server_id, "first"
+    )
     first_backup_id = first.volumes[0].backup_id
-    second = await service.create_snapshot(snapshot_world.owner_id, snapshot_world.server_id, "second")
+    await service.create_snapshot(snapshot_world.owner_id, snapshot_world.server_id, "second")
     backup.backups[first_backup_id].status = "completed"
 
-    page1 = await service.list_snapshots(snapshot_world.owner_id, snapshot_world.server_id, page=1, page_size=1)
+    page1 = await service.list_snapshots(
+        snapshot_world.owner_id, snapshot_world.server_id, page=1, page_size=1
+    )
     assert page1.total == 2
     assert page1.page == 1 and page1.page_size == 1
     assert len(page1.items) == 1
 
-    page2 = await service.list_snapshots(snapshot_world.owner_id, snapshot_world.server_id, page=2, page_size=1)
-    statuses = {page1.items[0].name: page1.items[0].status, page2.items[0].name: page2.items[0].status}
+    page2 = await service.list_snapshots(
+        snapshot_world.owner_id, snapshot_world.server_id, page=2, page_size=1
+    )
+    statuses = {
+        page1.items[0].name: page1.items[0].status,
+        page2.items[0].name: page2.items[0].status,
+    }
     assert statuses == {"first": "ready", "second": "pending"}
 
 
@@ -674,7 +703,9 @@ async def _ready_snapshot(db_session, snapshot_world, backup):
     service, _ = make_service(db_session, backup)
     created = await service.create_snapshot(snapshot_world.owner_id, snapshot_world.server_id)
     backup.backups[created.volumes[0].backup_id].status = "completed"
-    ready = await service.get_snapshot(snapshot_world.owner_id, snapshot_world.server_id, created.id)
+    ready = await service.get_snapshot(
+        snapshot_world.owner_id, snapshot_world.server_id, created.id
+    )
     assert ready.status == "ready"
     row = await db_session.get(ServerSnapshot, created.id, populate_existing=True)
     row.provenance = {"source_launch_id": str(uuid4())}
@@ -687,7 +718,11 @@ async def test_restore_without_backup_service_is_storage_unavailable(db_session,
     service = ServerSnapshotService(db_session, backup_service=None)
     with pytest.raises(SnapshotError, match="storage_unavailable") as error:
         await service.restore_snapshot(
-            snapshot_world.owner_id, snapshot_world.server_id, uuid4(), name="x", plan_id=snapshot_world.plan_id
+            snapshot_world.owner_id,
+            snapshot_world.server_id,
+            uuid4(),
+            name="x",
+            plan_id=snapshot_world.plan_id,
         )
     assert error.value.status_code == 503
 
@@ -699,8 +734,11 @@ async def test_restore_pending_snapshot_is_not_ready(db_session, snapshot_world)
     created = await service.create_snapshot(snapshot_world.owner_id, snapshot_world.server_id)
     with pytest.raises(SnapshotError, match="snapshot_not_ready"):
         await service.restore_snapshot(
-            snapshot_world.owner_id, snapshot_world.server_id, created.id,
-            name="x", plan_id=snapshot_world.plan_id,
+            snapshot_world.owner_id,
+            snapshot_world.server_id,
+            created.id,
+            name="x",
+            plan_id=snapshot_world.plan_id,
         )
 
 
@@ -714,8 +752,11 @@ async def test_restore_ready_snapshot_without_bindings_is_incomplete(db_session,
     # refresh() on a ready row is a no-op, so restore reaches the bindings check.
     with pytest.raises(SnapshotError, match="snapshot_incomplete"):
         await service.restore_snapshot(
-            snapshot_world.owner_id, snapshot_world.server_id, created.id,
-            name="x", plan_id=snapshot_world.plan_id,
+            snapshot_world.owner_id,
+            snapshot_world.server_id,
+            created.id,
+            name="x",
+            plan_id=snapshot_world.plan_id,
         )
 
 
@@ -728,13 +769,18 @@ async def test_restore_without_provenance_is_unavailable(db_session, snapshot_wo
     await db_session.commit()
     with pytest.raises(SnapshotError, match="provenance_unavailable"):
         await service.restore_snapshot(
-            snapshot_world.owner_id, snapshot_world.server_id, created.id,
-            name="x", plan_id=snapshot_world.plan_id,
+            snapshot_world.owner_id,
+            snapshot_world.server_id,
+            created.id,
+            name="x",
+            plan_id=snapshot_world.plan_id,
         )
 
 
 @pytest.mark.asyncio
-async def test_restore_preview_error_maps_to_snapshot_error(db_session, snapshot_world, monkeypatch):
+async def test_restore_preview_error_maps_to_snapshot_error(
+    db_session, snapshot_world, monkeypatch
+):
     from app.services import server_recreation_service as recreation_module
     from app.services.server_recreation_service import ProvenanceError
 
@@ -747,14 +793,19 @@ async def test_restore_preview_error_maps_to_snapshot_error(db_session, snapshot
     monkeypatch.setattr(recreation_module.ServerRecreationService, "preview", failing_preview)
     with pytest.raises(SnapshotError, match="revision_unavailable") as error:
         await service.restore_snapshot(
-            snapshot_world.owner_id, snapshot_world.server_id, created.id,
-            name="x", plan_id=snapshot_world.plan_id,
+            snapshot_world.owner_id,
+            snapshot_world.server_id,
+            created.id,
+            name="x",
+            plan_id=snapshot_world.plan_id,
         )
     assert error.value.status_code == 410
 
 
 @pytest.mark.asyncio
-async def test_restore_preview_mount_mismatch_is_incomplete(db_session, snapshot_world, monkeypatch):
+async def test_restore_preview_mount_mismatch_is_incomplete(
+    db_session, snapshot_world, monkeypatch
+):
     from app.services import server_recreation_service as recreation_module
 
     backup = FakeBackupService()
@@ -768,8 +819,11 @@ async def test_restore_preview_mount_mismatch_is_incomplete(db_session, snapshot
     monkeypatch.setattr(recreation_module.ServerRecreationService, "preview", mismatched_preview)
     with pytest.raises(SnapshotError, match="snapshot_incomplete"):
         await service.restore_snapshot(
-            snapshot_world.owner_id, snapshot_world.server_id, created.id,
-            name="x", plan_id=snapshot_world.plan_id,
+            snapshot_world.owner_id,
+            snapshot_world.server_id,
+            created.id,
+            name="x",
+            plan_id=snapshot_world.plan_id,
         )
 
 
@@ -785,7 +839,9 @@ def _patch_preview(monkeypatch, mount_path="/home/testuser"):
 
 
 @pytest.mark.asyncio
-async def test_restore_binding_without_capacity_is_incomplete(db_session, snapshot_world, monkeypatch):
+async def test_restore_binding_without_capacity_is_incomplete(
+    db_session, snapshot_world, monkeypatch
+):
     backup = FakeBackupService()
     service, created = await _ready_snapshot(db_session, snapshot_world, backup)
     row = await db_session.get(ServerSnapshot, created.id, populate_existing=True)
@@ -801,26 +857,36 @@ async def test_restore_binding_without_capacity_is_incomplete(db_session, snapsh
     _patch_preview(monkeypatch)
     with pytest.raises(SnapshotError, match="snapshot_incomplete"):
         await service.restore_snapshot(
-            snapshot_world.owner_id, snapshot_world.server_id, created.id,
-            name="x", plan_id=snapshot_world.plan_id,
+            snapshot_world.owner_id,
+            snapshot_world.server_id,
+            created.id,
+            name="x",
+            plan_id=snapshot_world.plan_id,
         )
 
 
 class FailingRestoreService(FakeBackupService):
-    async def reserve_restore(self, owner_id, backup_id, display_name, max_size_bytes, request_id=None):
+    async def reserve_restore(
+        self, owner_id, backup_id, display_name, max_size_bytes, request_id=None
+    ):
         raise BackupError("backup_not_found", 404)
 
 
 @pytest.mark.asyncio
-async def test_restore_reserve_error_maps_to_snapshot_error(db_session, snapshot_world, monkeypatch):
+async def test_restore_reserve_error_maps_to_snapshot_error(
+    db_session, snapshot_world, monkeypatch
+):
     backup = FakeBackupService()
     service, created = await _ready_snapshot(db_session, snapshot_world, backup)
     service.backup_service = FailingRestoreService()
     _patch_preview(monkeypatch)
     with pytest.raises(SnapshotError, match="backup_not_found") as error:
         await service.restore_snapshot(
-            snapshot_world.owner_id, snapshot_world.server_id, created.id,
-            name="x", plan_id=snapshot_world.plan_id,
+            snapshot_world.owner_id,
+            snapshot_world.server_id,
+            created.id,
+            name="x",
+            plan_id=snapshot_world.plan_id,
         )
     assert error.value.status_code == 404
 
@@ -833,20 +899,27 @@ class StuckRestoreService(FakeBackupService):
 
 
 @pytest.mark.asyncio
-async def test_restore_incomplete_when_restore_does_not_complete(db_session, snapshot_world, monkeypatch):
+async def test_restore_incomplete_when_restore_does_not_complete(
+    db_session, snapshot_world, monkeypatch
+):
     backup = FakeBackupService()
     service, created = await _ready_snapshot(db_session, snapshot_world, backup)
     service.backup_service = StuckRestoreService()
     _patch_preview(monkeypatch)
     with pytest.raises(SnapshotError, match="snapshot_restore_incomplete"):
         await service.restore_snapshot(
-            snapshot_world.owner_id, snapshot_world.server_id, created.id,
-            name="x", plan_id=snapshot_world.plan_id,
+            snapshot_world.owner_id,
+            snapshot_world.server_id,
+            created.id,
+            name="x",
+            plan_id=snapshot_world.plan_id,
         )
 
 
 @pytest.mark.asyncio
-async def test_restore_prepare_error_maps_to_snapshot_error(db_session, snapshot_world, monkeypatch):
+async def test_restore_prepare_error_maps_to_snapshot_error(
+    db_session, snapshot_world, monkeypatch
+):
     from app.services import server_recreation_service as recreation_module
     from app.services.server_recreation_service import ProvenanceError
 
@@ -860,13 +933,18 @@ async def test_restore_prepare_error_maps_to_snapshot_error(db_session, snapshot
     monkeypatch.setattr(recreation_module.ServerRecreationService, "prepare", failing_prepare)
     with pytest.raises(SnapshotError, match="plan_unavailable"):
         await service.restore_snapshot(
-            snapshot_world.owner_id, snapshot_world.server_id, created.id,
-            name="x", plan_id=snapshot_world.plan_id,
+            snapshot_world.owner_id,
+            snapshot_world.server_id,
+            created.id,
+            name="x",
+            plan_id=snapshot_world.plan_id,
         )
 
 
 @pytest.mark.asyncio
-async def test_restore_without_driver_is_runtime_unavailable(db_session, snapshot_world, monkeypatch):
+async def test_restore_without_driver_is_runtime_unavailable(
+    db_session, snapshot_world, monkeypatch
+):
     from app.services import server_recreation_service as recreation_module
 
     backup = FakeBackupService()
@@ -880,8 +958,11 @@ async def test_restore_without_driver_is_runtime_unavailable(db_session, snapsho
     service.driver = None
     with pytest.raises(SnapshotError, match="runtime_unavailable") as error:
         await service.restore_snapshot(
-            snapshot_world.owner_id, snapshot_world.server_id, created.id,
-            name="x", plan_id=snapshot_world.plan_id,
+            snapshot_world.owner_id,
+            snapshot_world.server_id,
+            created.id,
+            name="x",
+            plan_id=snapshot_world.plan_id,
         )
     assert error.value.status_code == 503
 
@@ -908,11 +989,18 @@ async def test_restore_dispatch_failure_still_completes(db_session, snapshot_wor
 
     _patch_preview(monkeypatch)
     monkeypatch.setattr(recreation_module.ServerRecreationService, "prepare", fake_prepare)
-    monkeypatch.setattr(launch_module.ServerLaunchService, "submit_pinned", lambda self, o, n, r: fake_submit(o, n, r))
+    monkeypatch.setattr(
+        launch_module.ServerLaunchService,
+        "submit_pinned",
+        lambda self, o, n, r: fake_submit(o, n, r),
+    )
     service.driver = object()
     outcome = await service.restore_snapshot(
-        snapshot_world.owner_id, snapshot_world.server_id, created.id,
-        name="x", plan_id=snapshot_world.plan_id,
+        snapshot_world.owner_id,
+        snapshot_world.server_id,
+        created.id,
+        name="x",
+        plan_id=snapshot_world.plan_id,
     )
     assert outcome.status == "running"
 

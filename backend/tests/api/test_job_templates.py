@@ -632,8 +632,14 @@ async def test_create_template_retry_cost_cap(db_session, test_user, enabled_job
         await BatchJobTemplateService(db_session).create_template(
             test_user,
             _create_request(
-                revision, plan, volume,
-                retry_policy={"max_attempts": 3, "backoff_base_seconds": 0, "backoff_cap_seconds": 0},
+                revision,
+                plan,
+                volume,
+                retry_policy={
+                    "max_attempts": 3,
+                    "backoff_base_seconds": 0,
+                    "backoff_cap_seconds": 0,
+                },
             ),
         )
     assert raised.value.code == "retry_cost_cap_exceeded"
@@ -652,8 +658,12 @@ async def test_update_template_all_choice_fields(db_session, test_user, enabled_
     volume2 = await make_volume(db_session, test_user)
     plan2 = await make_plan(db_session)
     template2 = EnvironmentTemplate(
-        name=f"tpl-env2-{uuid.uuid4().hex[:8]}", slug=f"tpl-env2-{uuid.uuid4().hex[:8]}",
-        image="approved:latest", tool_mounts=[], is_active=True, is_public=True,
+        name=f"tpl-env2-{uuid.uuid4().hex[:8]}",
+        slug=f"tpl-env2-{uuid.uuid4().hex[:8]}",
+        image="approved:latest",
+        tool_mounts=[],
+        is_active=True,
+        is_public=True,
     )
     db_session.add(template2)
     await db_session.flush()
@@ -685,7 +695,9 @@ async def test_update_template_all_choice_fields(db_session, test_user, enabled_
     assert updated.plan_id == plan2.id
     assert updated.volume_id == volume2.id
     assert updated.retry_policy == {
-        "max_attempts": 2, "backoff_base_seconds": 5, "backoff_cap_seconds": 9
+        "max_attempts": 2,
+        "backoff_base_seconds": 5,
+        "backoff_cap_seconds": 9,
     }
 
     cleared = await service.update_template(
@@ -695,9 +707,7 @@ async def test_update_template_all_choice_fields(db_session, test_user, enabled_
 
 
 @pytest.mark.asyncio
-async def test_update_template_inputs_without_output_volume(
-    db_session, test_user, enabled_jobs
-):
+async def test_update_template_inputs_without_output_volume(db_session, test_user, enabled_jobs):
     from app.models.batch_job_template import BatchJobTemplate
     from app.schemas.batch_job import BatchJobTemplateUpdateRequest, JobInputVolume
     from app.services.batch_job_service import JobError
@@ -723,9 +733,7 @@ async def test_update_template_inputs_without_output_volume(
 
 
 @pytest.mark.asyncio
-async def test_update_template_secret_revalidation(
-    db_session, test_user, enabled_jobs, secrets_on
-):
+async def test_update_template_secret_revalidation(db_session, test_user, enabled_jobs, secrets_on):
     from app.schemas.batch_job import BatchJobTemplateUpdateRequest
     from app.services.batch_job_service import JobError
     from app.services.batch_job_template_service import BatchJobTemplateService
@@ -733,8 +741,12 @@ async def test_update_template_secret_revalidation(
     _, revision, plan, volume = await make_resources(db_session, test_user)
     await db_session.commit()
     secrets = WorkloadSecretService(db_session)
-    active = await secrets.create_secret(test_user, name="active-secret", value=SENTINEL, environment_template_id=None)
-    revoked = await secrets.create_secret(test_user, name="revoked-secret", value=SENTINEL, environment_template_id=None)
+    active = await secrets.create_secret(
+        test_user, name="active-secret", value=SENTINEL, environment_template_id=None
+    )
+    revoked = await secrets.create_secret(
+        test_user, name="revoked-secret", value=SENTINEL, environment_template_id=None
+    )
     await secrets.revoke_secret(test_user, revoked.id)
     await db_session.commit()
 
@@ -776,7 +788,11 @@ async def test_update_template_cost_cap_on_policy_change(
             test_user,
             created.id,
             BatchJobTemplateUpdateRequest(
-                retry_policy={"max_attempts": 3, "backoff_base_seconds": 0, "backoff_cap_seconds": 0}
+                retry_policy={
+                    "max_attempts": 3,
+                    "backoff_base_seconds": 0,
+                    "backoff_cap_seconds": 0,
+                }
             ),
         )
     assert raised.value.code == "retry_cost_cap_exceeded"

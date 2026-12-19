@@ -584,7 +584,17 @@ class TestParseInputVolumes:
 
     @pytest.mark.parametrize(
         "mount_path",
-        ["/inputs/x", "inputs/", "inputs/-bad", "inputs/UPPER", "inputs/a/b", "other/x", "", None, 42],
+        [
+            "/inputs/x",
+            "inputs/",
+            "inputs/-bad",
+            "inputs/UPPER",
+            "inputs/a/b",
+            "other/x",
+            "",
+            None,
+            42,
+        ],
     )
     def test_invalid_mount_paths_rejected(self, mount_path):
         from app.services.job_input_volumes import parse_input_volumes
@@ -612,9 +622,7 @@ class TestParseInputVolumes:
 
         assert frozen_input_volumes("garbage") == []
         assert frozen_input_volumes([{"volume_id": "bad", "mount_path": "inputs/x"}]) == []
-        good = frozen_input_volumes(
-            [{"volume_id": str(uuid.uuid4()), "mount_path": "inputs/ok"}]
-        )
+        good = frozen_input_volumes([{"volume_id": str(uuid.uuid4()), "mount_path": "inputs/ok"}])
         assert len(good) == 1 and good[0]["mount_path"] == "inputs/ok"
         # Output-volume collision in a frozen row also collapses to [] here;
         # admission revalidation (parse_input_volumes) is what fails the job.

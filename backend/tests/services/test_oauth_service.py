@@ -732,9 +732,13 @@ class TestOAuthServiceEdges:
         mock_session.get = mock.Mock(return_value=_make_async_context_manager(mock_response))
         with (
             mock.patch("app.services.oauth_service.settings") as mock_settings,
-            mock.patch("aiohttp.ClientSession", return_value=_make_async_context_manager(mock_session)),
+            mock.patch(
+                "aiohttp.ClientSession", return_value=_make_async_context_manager(mock_session)
+            ),
         ):
-            self._mock_settings(mock_settings, oauth_discovery_url="https://idp.example.com/.well-known")
+            self._mock_settings(
+                mock_settings, oauth_discovery_url="https://idp.example.com/.well-known"
+            )
             assert await svc._load_discovery() == {}
         assert svc._discovery_loaded is False
 
@@ -774,7 +778,10 @@ class TestOAuthServiceEdges:
 
     def _verify_svc(self, mock_settings, jwks_doc):
         svc = OAuthService()
-        svc.discovery_data = {"issuer": "https://auth.example.com", "jwks_uri": "https://auth.example.com/jwks"}
+        svc.discovery_data = {
+            "issuer": "https://auth.example.com",
+            "jwks_uri": "https://auth.example.com/jwks",
+        }
         svc._discovery_loaded = True
         self._mock_settings(
             mock_settings,
@@ -813,9 +820,7 @@ class TestOAuthServiceEdges:
     @pytest.mark.asyncio
     async def test_verify_invalid_signing_key_rejected(self):
         pem, _jwk = _rsa_keypair()
-        token = jwt.encode(
-            self._claims(), pem, algorithm="RS256", headers={"kid": "test-kid"}
-        )
+        token = jwt.encode(self._claims(), pem, algorithm="RS256", headers={"kid": "test-kid"})
         broken_jwk = {"kid": "test-kid", "kty": "oct", "k": "not-valid-key-material!!!"}
         with mock.patch("app.services.oauth_service.settings") as mock_settings:
             svc, session_ctx = self._verify_svc(mock_settings, {"keys": [broken_jwk]})
@@ -826,9 +831,7 @@ class TestOAuthServiceEdges:
     @pytest.mark.asyncio
     async def test_verify_issuer_falls_back_to_settings(self):
         pem, jwk = _rsa_keypair()
-        token = jwt.encode(
-            self._claims(), pem, algorithm="RS256", headers={"kid": "test-kid"}
-        )
+        token = jwt.encode(self._claims(), pem, algorithm="RS256", headers={"kid": "test-kid"})
         with mock.patch("app.services.oauth_service.settings") as mock_settings:
             svc, session_ctx = self._verify_svc(mock_settings, {"keys": [jwk]})
             # Discovery knows the JWKS URI but not the issuer; settings supply it.
@@ -860,9 +863,7 @@ class TestOAuthServiceEdges:
         svc = OAuthService()
         verifier, challenge = svc.generate_pkce()
         expected = (
-            _b64.urlsafe_b64encode(_hashlib.sha256(verifier.encode()).digest())
-            .decode()
-            .rstrip("=")
+            _b64.urlsafe_b64encode(_hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
         )
         assert challenge == expected
         assert len(verifier) >= 64

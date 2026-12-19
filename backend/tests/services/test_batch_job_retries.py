@@ -788,9 +788,12 @@ def test_normalize_retry_policy_rejects_bad_types_and_bounds(monkeypatch):
         with pytest.raises(ValueError, match="invalid_retry_policy"):
             normalize_retry_policy(raw)
     # Missing max_attempts in a present policy defaults to the no-retry 1.
-    assert normalize_retry_policy({"backoff_base_seconds": 0, "backoff_cap_seconds": 0})[
-        "max_attempts"
-    ] == 1
+    assert (
+        normalize_retry_policy({"backoff_base_seconds": 0, "backoff_cap_seconds": 0})[
+            "max_attempts"
+        ]
+        == 1
+    )
     # Object-style policy (attribute access) normalizes the same way.
     policy = normalize_retry_policy(
         SimpleNamespace(max_attempts=2, backoff_base_seconds=5, backoff_cap_seconds=9)
@@ -806,16 +809,16 @@ def test_normalize_retry_policy_rejects_bad_types_and_bounds(monkeypatch):
 
 def test_maybe_stamp_retry_intent_guards():
     now = utc_now()
-    base = dict(
-        retry_spawn_pending=False,
-        retry_spawned_child_id=None,
-        retry_policy=dict(ZERO_BACKOFF),
-        attempt_number=1,
-        state="failed",
-        outcome_code="failed",
-        exit_code=3,
-        reason_code="nonzero_exit",
-    )
+    base = {
+        "retry_spawn_pending": False,
+        "retry_spawned_child_id": None,
+        "retry_policy": dict(ZERO_BACKOFF),
+        "attempt_number": 1,
+        "state": "failed",
+        "outcome_code": "failed",
+        "exit_code": 3,
+        "reason_code": "nonzero_exit",
+    }
 
     def variant(**overrides):
         return SimpleNamespace(**{**base, **overrides})
@@ -896,7 +899,10 @@ async def test_spawn_retry_not_due_then_replayed(retries_enabled):
     try:
         parent = await _submit_committed(fixture, retry_policy=dict(ZERO_BACKOFF))
         assert await _stamp_terminal(
-            parent.id, state="failed", outcome_code="failed", exit_code=3,
+            parent.id,
+            state="failed",
+            outcome_code="failed",
+            exit_code=3,
             reason_code="nonzero_exit",
         )
         await set_job(parent.id, next_attempt_at=utc_now() + timedelta(hours=1))
@@ -931,7 +937,10 @@ async def test_spawn_retry_deferred_on_capacity_and_exhausted_on_billing(
         second = await _submit_committed(fixture, retry_policy=dict(ZERO_BACKOFF))
         for parent in (first, second):
             assert await _stamp_terminal(
-                parent.id, state="failed", outcome_code="failed", exit_code=3,
+                parent.id,
+                state="failed",
+                outcome_code="failed",
+                exit_code=3,
                 reason_code="nonzero_exit",
             )
         monkeypatch.setattr(
@@ -966,7 +975,10 @@ async def test_spawn_retry_owner_inactive_exhausts(retries_enabled):
     try:
         parent = await _submit_committed(fixture, retry_policy=dict(ZERO_BACKOFF))
         assert await _stamp_terminal(
-            parent.id, state="failed", outcome_code="failed", exit_code=3,
+            parent.id,
+            state="failed",
+            outcome_code="failed",
+            exit_code=3,
             reason_code="nonzero_exit",
         )
         async with AsyncSession(test_engine, expire_on_commit=False) as db, db.begin():
@@ -1007,9 +1019,7 @@ async def test_spawn_retry_invalid_policy_and_attempt_cap_exhaust(retries_enable
         assert invalid.outcome == "exhausted"
         assert (await load_job(bad_policy.id)).retry_exhausted_reason == "invalid_retry_policy"
         assert capped_result.outcome == "exhausted"
-        assert (
-            await load_job(capped.id)
-        ).retry_exhausted_reason == "max_attempts_exceeded"
+        assert (await load_job(capped.id)).retry_exhausted_reason == "max_attempts_exceeded"
     finally:
         await _cleanup_committed(fixture.owner_id)
 
@@ -1022,7 +1032,10 @@ async def test_spawn_due_scan_survives_bad_intent_and_counts(retries_enabled, mo
         good = await _submit_committed(fixture, retry_policy=dict(ZERO_BACKOFF))
         for parent in (bad, good):
             assert await _stamp_terminal(
-                parent.id, state="failed", outcome_code="failed", exit_code=3,
+                parent.id,
+                state="failed",
+                outcome_code="failed",
+                exit_code=3,
                 reason_code="nonzero_exit",
             )
         original_spawn = BatchJobRetryService.spawn_retry
@@ -1048,7 +1061,10 @@ async def test_spawn_due_scan_counts_replayed_intents(retries_enabled):
     try:
         parent = await _submit_committed(fixture, retry_policy=dict(ZERO_BACKOFF))
         assert await _stamp_terminal(
-            parent.id, state="failed", outcome_code="failed", exit_code=3,
+            parent.id,
+            state="failed",
+            outcome_code="failed",
+            exit_code=3,
             reason_code="nonzero_exit",
         )
         assert (await _spawn_scan()).spawned == 1

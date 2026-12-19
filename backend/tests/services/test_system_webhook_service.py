@@ -782,10 +782,10 @@ async def test_create_without_actor_skips_audit(db_session, admin_user):
         name="no-actor", url=PUBLIC_IP_URL, notify_jobs=True, actor_id=None
     )
     rows = (
-        await db_session.execute(
-            select(ActivityLog).where(ActivityLog.target_id == endpoint.id)
-        )
-    ).scalars().all()
+        (await db_session.execute(select(ActivityLog).where(ActivityLog.target_id == endpoint.id)))
+        .scalars()
+        .all()
+    )
     assert rows == []
 
 
@@ -802,8 +802,11 @@ async def test_create_audit_failure_rolls_back(db_session, admin_user, monkeypat
     service = SystemWebhookService(db_session)
     with pytest.raises(HTTPException) as raised:
         await service.create_endpoint(
-            name="audit-fail", url=PUBLIC_IP_URL, notify_jobs=True,
-            actor_id=str(admin_user.id), created_by=admin_user.id,
+            name="audit-fail",
+            url=PUBLIC_IP_URL,
+            notify_jobs=True,
+            actor_id=str(admin_user.id),
+            created_by=admin_user.id,
         )
     assert raised.value.status_code == 500
     assert raised.value.detail == {"code": "audit_unavailable"}
@@ -816,9 +819,7 @@ async def test_create_without_any_family_rejected(db_session, admin_user):
 
     service = SystemWebhookService(db_session)
     with pytest.raises(HTTPException) as raised:
-        await service.create_endpoint(
-            name="silent", url=PUBLIC_IP_URL, actor_id=str(admin_user.id)
-        )
+        await service.create_endpoint(name="silent", url=PUBLIC_IP_URL, actor_id=str(admin_user.id))
     assert raised.value.status_code == 422
     assert raised.value.detail == {"code": "webhook_no_events"}
     assert await db_session.scalar(select(SystemWebhookEndpoint.id).limit(1)) is None
@@ -853,16 +854,12 @@ async def test_update_endpoint_fields_and_guards(db_session, admin_user):
 
     # Clearing the last subscribed family is refused.
     with pytest.raises(HTTPException) as no_events:
-        await service.update_endpoint(
-            endpoint.id, notify_jobs=False, notify_alerts=False
-        )
+        await service.update_endpoint(endpoint.id, notify_jobs=False, notify_alerts=False)
     assert no_events.value.status_code == 422
     assert no_events.value.detail == {"code": "webhook_no_events"}
 
     with pytest.raises(HTTPException) as ssrf:
-        await service.update_endpoint(
-            endpoint.id, url="https://169.254.169.254/latest/meta-data"
-        )
+        await service.update_endpoint(endpoint.id, url="https://169.254.169.254/latest/meta-data")
     assert ssrf.value.status_code == 422
     assert ssrf.value.detail == {"code": "webhook_url_ssrf_blocked"}
 
@@ -912,15 +909,8 @@ async def test_emit_system_webhook_listing_failure_returns_zero(db_session, monk
 async def test_emit_server_webhook_rejects_unbounded_inputs(db_session):
     from app.services.system_webhook_service import EVENT_SERVER_STARTED
 
+    assert await emit_server_system_webhook(db_session, "server.bogus", server_id="srv-1") == 0
+    assert await emit_server_system_webhook(db_session, EVENT_SERVER_STARTED, server_id=None) == 0
     assert (
-        await emit_server_system_webhook(db_session, "server.bogus", server_id="srv-1") == 0
-    )
-    assert (
-        await emit_server_system_webhook(db_session, EVENT_SERVER_STARTED, server_id=None) == 0
-    )
-    assert (
-        await emit_server_system_webhook(
-            db_session, EVENT_SERVER_STARTED, server_id="x" * 300
-        )
-        == 0
+        await emit_server_system_webhook(db_session, EVENT_SERVER_STARTED, server_id="x" * 300) == 0
     )
