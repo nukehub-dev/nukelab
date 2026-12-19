@@ -1127,25 +1127,6 @@ export function NewJobDialog({
                   involved.
                 </p>
               </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="job-executable">Executable</Label>
-                <Input
-                  id="job-executable"
-                  data-testid="job-executable"
-                  value={form.executable}
-                  autoComplete="off"
-                  spellCheck={false}
-                  placeholder="python"
-                  className="font-mono"
-                  aria-invalid={!!fieldErrors.argv}
-                  aria-describedby={fieldErrors.argv ? argvErrorId : undefined}
-                  onChange={(event) => update('executable', event.target.value)}
-                />
-                <p className="text-xs text-muted-foreground">
-                  One executable name or path. It is passed to the runtime literally; no shell is
-                  involved.
-                </p>
-              </div>
 
               <div className="space-y-1.5">
                 <Label htmlFor="job-args">Arguments</Label>
