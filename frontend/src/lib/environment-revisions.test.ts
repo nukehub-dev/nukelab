@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from './api'
 import {
   canSubmitRevisionAction,
+  countRevisionsWithMissingArtifacts,
   ENVIRONMENT_REVISION_MANAGE_PERMISSIONS,
   ENVIRONMENT_REVISION_READ_PERMISSIONS,
   environmentRevisionAccess,
@@ -15,6 +16,9 @@ import {
   hasNoSelectableRevision,
   normalizeRevisionReason,
   REVISION_REASON_MAX_LENGTH,
+  revisionArtifactAvailability,
+  revisionArtifactAvailabilityLabel,
+  revisionArtifactStatus,
   revisionLimitationLabel,
   revisionManifestDigest,
   revisionMatchesFilter,
@@ -182,6 +186,39 @@ describe('revision presentation helpers', () => {
     expect(hasNoSelectableRevision([revision({ revoked: true })], false)).toBe(false)
     expect(hasNoSelectableRevision([revision()], true)).toBe(false)
     expect(hasNoSelectableRevision([], true)).toBe(false)
+  })
+
+  it('labels local artifact availability and counts missing or unavailable revisions', () => {
+    expect(revisionArtifactAvailability({ ...revision().runtime, availability: 'available' })).toBe(
+      'available'
+    )
+    expect(revisionArtifactAvailability(revision().runtime)).toBe('unknown')
+    expect(revisionArtifactAvailabilityLabel('available')).toBe('Available locally')
+    expect(revisionArtifactAvailabilityLabel('missing')).toBe('Missing locally')
+    expect(revisionArtifactAvailabilityLabel('unavailable')).toBe('Availability unavailable')
+    expect(revisionArtifactAvailabilityLabel('unknown')).toBe('Availability not checked')
+    expect(
+      revisionArtifactStatus(
+        revision({
+          artifact_status: 'missing',
+          runtime: { ...revision().runtime, availability: 'available' },
+        })
+      )
+    ).toBe('missing')
+    expect(
+      revisionArtifactStatus(
+        revision({
+          runtime: { ...revision().runtime, availability: 'available' },
+        })
+      )
+    ).toBe('available')
+    expect(
+      countRevisionsWithMissingArtifacts([
+        revision({ artifact_status: 'missing' }),
+        revision({ artifact_status: 'unavailable' }),
+        revision({ artifact_status: 'available' }),
+      ])
+    ).toBe(2)
   })
 })
 

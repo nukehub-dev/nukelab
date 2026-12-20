@@ -7,12 +7,95 @@ import { isQueueId } from './server-queue'
 
 const API_BASE = import.meta.env.VITE_API_URL || '/api'
 
+export interface ArtifactRecoveryMount {
+  volume_id: string | null
+  mount_path: string
+  mode: 'read_only' | 'read_write'
+  available: boolean
+}
+
+export interface ArtifactRecoveryMetadata {
+  revision_id: string | null
+  environment_id: string | null
+  environment_name: string | null
+  template_active: boolean
+  plan_id: string | null
+  plan_eligible: boolean
+  can_deploy_current: boolean
+  reason_code: string | null
+  missing_artifacts: Array<'runtime' | 'toolchain'>
+  runtime_reference: string | null
+  toolchain_reference: string | null
+  mounts: ArtifactRecoveryMount[]
+}
+
+function boundedString(value: unknown, max = 500): string | null {
+  if (typeof value !== 'string') return null
+  const text = value.trim()
+  if (!text || text.length > max) return null
+  if (
+    Array.from(text).some((character) => {
+      const code = character.codePointAt(0) ?? 0
+      return code < 32 || code === 127
+    })
+  ) {
+    return null
+  }
+  return text
+}
+
+/**
+ * Parse the bounded backend recovery hint. Unknown or malformed fields are
+ * ignored rather than trusted into UI copy or launch inputs.
+ */
+export function parseArtifactRecovery(value: unknown): ArtifactRecoveryMetadata | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const raw = value as Record<string, unknown>
+  const missing = Array.isArray(raw.missing_artifacts)
+    ? raw.missing_artifacts.filter(
+        (item): item is 'runtime' | 'toolchain' => item === 'runtime' || item === 'toolchain'
+      )
+    : []
+  const mounts: ArtifactRecoveryMount[] = Array.isArray(raw.mounts)
+    ? raw.mounts.slice(0, 32).flatMap((entry) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return []
+        const mount = entry as Record<string, unknown>
+        const mountPath = boundedString(mount.mount_path)
+        if (!mountPath || !mountPath.startsWith('/')) return []
+        const mode = mount.mode === 'read_only' ? 'read_only' : 'read_write'
+        return [
+          {
+            volume_id: boundedString(mount.volume_id, 100),
+            mount_path: mountPath,
+            mode,
+            available: mount.available === true,
+          },
+        ]
+      })
+    : []
+  return {
+    revision_id: boundedString(raw.revision_id, 100),
+    environment_id: boundedString(raw.environment_id, 100),
+    environment_name: boundedString(raw.environment_name, 200),
+    template_active: raw.template_active === true,
+    plan_id: boundedString(raw.plan_id, 100),
+    plan_eligible: raw.plan_eligible === true,
+    can_deploy_current: raw.can_deploy_current === true,
+    reason_code: boundedString(raw.reason_code, 100),
+    missing_artifacts: Array.from(new Set(missing)),
+    runtime_reference: boundedString(raw.runtime_reference),
+    toolchain_reference: boundedString(raw.toolchain_reference),
+    mounts,
+  }
+}
+
 export class ApiError extends Error {
   status: number
   retryAfter?: number
   code?: string
   field?: string
   queueId?: string
+  recovery?: ArtifactRecoveryMetadata
 
   constructor(message: string, status: number, retryAfter?: number) {
     super(message)
@@ -135,8 +218,11 @@ function extractErrorDetail(body: unknown, fallback: string): string {
         insufficient_credits: 'You do not have enough credits to start this server.',
         queue_limit_exceeded: 'The waiting request limit has been reached. Try again later.',
         revision_unavailable: 'The selected environment revision is unavailable.',
-        artifact_missing: 'A required environment image is unavailable.',
+        artifact_missing:
+          'A required environment image is missing locally. This server keeps its pinned revision; deploy a new server from the current environment instead.',
         artifact_unavailable: 'A required environment image is unavailable.',
+        volume_unavailable: 'A selected data volume is unavailable or no longer accessible.',
+        volume_capacity_exceeded: 'The selected volumes exceed this plan’s disk limit.',
         upload_too_large: 'This file exceeds the maximum upload size.',
         volume_quota_exceeded: 'This file exceeds the remaining space on the volume.',
         folder_download_too_large: 'This folder exceeds the maximum download size or entry count.',
@@ -196,6 +282,7 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
     let code: string | undefined
     let field: string | undefined
     let queueId: string | undefined
+    let recovery: ArtifactRecoveryMetadata | undefined
     try {
       const body = await response.json()
       detail = extractErrorDetail(body, response.statusText)
@@ -203,6 +290,7 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
         code = typeof body.detail.code === 'string' ? body.detail.code : undefined
         field = typeof body.detail.field === 'string' ? body.detail.field : undefined
         queueId = isQueueId(body.detail.queue_id) ? body.detail.queue_id : undefined
+        recovery = parseArtifactRecovery(body.detail.recovery)
       }
       if (response.status === 429 && body.retry_after) {
         retryAfter = body.retry_after
@@ -215,6 +303,7 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
     error.code = code
     error.field = field
     error.queueId = queueId
+    error.recovery = recovery
     // Capture server errors (5xx) in Sentry
     if (response.status >= 500) {
       captureException(error, {
@@ -292,12 +381,14 @@ export const api = {
       let detail = response.statusText
       let code: string | undefined
       let field: string | undefined
+      let recovery: ArtifactRecoveryMetadata | undefined
       try {
         const body = await response.json()
         detail = extractErrorDetail(body, response.statusText)
         if (body?.detail && typeof body.detail === 'object') {
           code = typeof body.detail.code === 'string' ? body.detail.code : undefined
           field = typeof body.detail.field === 'string' ? body.detail.field : undefined
+          recovery = parseArtifactRecovery(body.detail.recovery)
         }
       } catch {
         // ignore JSON parse errors
@@ -305,6 +396,7 @@ export const api = {
       const error = new ApiError(detail, response.status)
       error.code = code
       error.field = field
+      error.recovery = recovery
       if (response.status >= 500) {
         captureException(error, {
           tags: { api_endpoint: path, api_status: String(response.status) },
@@ -337,11 +429,13 @@ export const api = {
       let detail = response.statusText
       let retryAfter: number | undefined
       let code: string | undefined
+      let recovery: ArtifactRecoveryMetadata | undefined
       try {
         const body = await response.json()
         detail = extractErrorDetail(body, response.statusText)
         if (body?.detail && typeof body.detail === 'object') {
           code = typeof body.detail.code === 'string' ? body.detail.code : undefined
+          recovery = parseArtifactRecovery(body.detail.recovery)
         }
         if (response.status === 429 && body.retry_after) {
           retryAfter = body.retry_after
@@ -352,6 +446,7 @@ export const api = {
       }
       const error = new ApiError(detail, response.status, retryAfter)
       error.code = code
+      error.recovery = recovery
       // Capture server errors (5xx) in Sentry
       if (response.status >= 500) {
         captureException(error, {

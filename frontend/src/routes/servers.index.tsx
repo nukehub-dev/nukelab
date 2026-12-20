@@ -67,6 +67,8 @@ import { useConfirmDialog } from '../components/ui/confirm-dialog'
 import { ScheduleDialog } from '../components/server/schedule-dialog'
 import { DeployServerDialog } from '../components/server/deploy-server-dialog'
 import { RecreateServerDialog } from '../components/server/recreate-server-dialog'
+import { EnvironmentRecoveryNotice } from '../components/server/server-provenance-panel'
+import { artifactRecoveryInfo, buildRecoveryDeployPrefill } from '../lib/server-provenance'
 import { useProvenanceCapabilities } from '../hooks/use-server-provenance'
 
 export const Route = createFileRoute('/servers/')({
@@ -150,6 +152,8 @@ function ServersPage() {
   }
 
   const [dialogOpen, setDialogOpen] = useState(false)
+  const [recoveryDialogOpen, setRecoveryDialogOpen] = useState(false)
+  const [dismissedRecovery, setDismissedRecovery] = useState<unknown>(null)
 
   // Edit dialog state
   const [editDialogOpen, setEditDialogOpen] = useState(false)
@@ -308,6 +312,36 @@ function ServersPage() {
 
   // Filter to only current user's servers
   const myServers = servers.filter((server) => !user || server.user_id === user.id)
+
+  const recoveryCandidates = [
+    { error: startServer.error, serverId: startServer.variables?.serverId },
+    { error: restartServer.error, serverId: restartServer.variables?.serverId },
+  ]
+  const recoveryFailure = recoveryCandidates.find(
+    (candidate) =>
+      candidate.serverId &&
+      artifactRecoveryInfo(candidate.error) &&
+      servers.some((server) => server.id === candidate.serverId)
+  )
+  const recoveryError = recoveryFailure?.error ?? null
+  const recoveryServer =
+    (recoveryFailure?.serverId &&
+      servers.find((server) => server.id === recoveryFailure.serverId)) ||
+    null
+  const recoveryInfo = artifactRecoveryInfo(recoveryError)
+  const recoveryPrefill =
+    recoveryInfo && recoveryServer
+      ? buildRecoveryDeployPrefill({
+          recovery: recoveryInfo.recovery,
+          server: recoveryServer,
+          plans,
+          environments,
+          volumes,
+        })
+      : null
+  const showRecovery = Boolean(
+    !viewingQueue && recoveryInfo && recoveryServer && dismissedRecovery !== recoveryError
+  )
 
   // Client-side filtering and sorting
   const filteredServers = myServers.filter((server) => {
@@ -1020,6 +1054,15 @@ function ServersPage() {
               : 'Waiting requests are currently unavailable.'}
           </p>
         )}
+        {showRecovery && recoveryInfo && (
+          <div className="mb-4">
+            <EnvironmentRecoveryNotice
+              error={recoveryError}
+              onDeployCurrent={recoveryPrefill ? () => setRecoveryDialogOpen(true) : undefined}
+              onDismiss={() => setDismissedRecovery(recoveryError)}
+            />
+          </div>
+        )}
         {viewingQueue ? (
           <ServerQueuePanel
             requestId={search.request}
@@ -1145,6 +1188,38 @@ function ServersPage() {
           })
         }}
       />
+      {recoveryDialogOpen && showRecovery && (
+        <DeployServerDialog
+          open={recoveryDialogOpen}
+          onOpenChange={setRecoveryDialogOpen}
+          plans={plans}
+          environments={environments}
+          volumes={volumes}
+          defaultUsername={user?.username}
+          defaultPlanId={defaultPlanId}
+          defaultEnvironmentId={defaultEnvironmentId}
+          initialValues={recoveryPrefill}
+          isPending={createServer.isPending}
+          error={createServer.error}
+          onViewQueued={(request) => {
+            setRecoveryDialogOpen(false)
+            void navigate({ search: { tab: 'queue', request } })
+          }}
+          onDeploy={(data) => {
+            createServer.mutate(data, {
+              onSuccess: (result) => {
+                if (useAuthStore.getState().user?.id !== user?.id) return
+                setRecoveryDialogOpen(false)
+                if (isQueuedServer(result)) {
+                  void navigate({ search: { tab: 'queue', request: result.queue_id } })
+                } else {
+                  void navigate({ to: '/servers/$serverId', params: { serverId: result.id } })
+                }
+              },
+            })
+          }}
+        />
+      )}
       {/* Edit Server Dialog */}
       <Dialog open={editDialogOpen} onOpenChange={setEditDialogOpen}>
         <DialogContent className="max-w-lg overflow-y-auto">

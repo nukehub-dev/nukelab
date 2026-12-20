@@ -25,6 +25,7 @@ UPGRADE_DRY_RUN=false
 UPGRADE_STATUS=false
 UPGRADE_RESUME=false
 UPGRADE_ROLLBACK=false
+UPGRADE_PREPARE=false
 UPGRADE_FOREGROUND=false
 UPGRADE_INTERNAL=false
 UPGRADE_RECORD_DIR_OPT=""
@@ -46,6 +47,22 @@ _UPGRADE_PREVIOUS_RELEASE=""
 _UPGRADE_TARGET_RELEASE=""
 _UPGRADE_PREVIOUS_NUKELAB_VERSION=""
 _UPGRADE_PREVIOUS_NUKELAB_IMAGE_TAG=""
+_UPGRADE_PREVIOUS_ENV_PIN_VERSION=""
+_UPGRADE_PREVIOUS_ENV_PIN_IMAGE_TAG=""
+_UPGRADE_PREVIOUS_ENV_PINS_AGREE=""
+_UPGRADE_PREVIOUS_VERSION_SOURCE=""
+_UPGRADE_PREVIOUS_CAPTURED=false
+_UPGRADE_PREVIOUS_BACKEND_APP_VERSION=""
+_UPGRADE_PREVIOUS_COMPOSE_OVERLAYS=""
+_UPGRADE_PREVIOUS_CONFIG_FILES=""
+_UPGRADE_PREVIOUS_CONFIG_COUNT=""
+_UPGRADE_OVERLAY_MANIFEST_PATH=""
+_UPGRADE_OVERLAY_MANIFEST_SHA256=""
+_UPGRADE_CONFIG_MANIFEST_PATH=""
+_UPGRADE_CONFIG_MANIFEST_SHA256=""
+_UPGRADE_LEGACY_WORKER_SESSION_OVERLAY=""
+_UPGRADE_ROLLBACK_OVERLAYS_RESTORED=""
+_UPGRADE_ROLLBACK_REFERENCE_VERIFIED=""
 _UPGRADE_TARGET_NUKELAB_VERSION=""
 _UPGRADE_TARGET_NUKELAB_IMAGE_TAG=""
 _UPGRADE_EXPECTED_REVISION=""
@@ -63,9 +80,17 @@ _UPGRADE_PREV_FRONTEND_REF=""
 _UPGRADE_PREV_WORKER_CONTAINER_ID=""
 _UPGRADE_PREV_WORKER_IMAGE_ID=""
 _UPGRADE_PREV_WORKER_REF=""
+_UPGRADE_PREV_WORKER_DIGEST=""
 _UPGRADE_PREV_BEAT_CONTAINER_ID=""
 _UPGRADE_PREV_BEAT_IMAGE_ID=""
 _UPGRADE_PREV_BEAT_REF=""
+_UPGRADE_PREV_BEAT_DIGEST=""
+_UPGRADE_PREV_BACKEND_DIGEST=""
+_UPGRADE_PREV_FRONTEND_DIGEST=""
+_UPGRADE_PREV_RENDERED_BACKEND_REF=""
+_UPGRADE_PREV_RENDERED_FRONTEND_REF=""
+_UPGRADE_PREV_RENDERED_WORKER_REF=""
+_UPGRADE_PREV_RENDERED_BEAT_REF=""
 _UPGRADE_CANDIDATE_BACKEND_IMAGE_ID=""
 _UPGRADE_CANDIDATE_BACKEND_REF=""
 _UPGRADE_CANDIDATE_FRONTEND_IMAGE_ID=""
@@ -85,6 +110,9 @@ _UPGRADE_LOCK_FILE=""
 _UPGRADE_LOCK_METHOD=""
 _UPGRADE_LIVE_WORK_STATE=""
 _UPGRADE_DOCTOR_TMP=""
+_UPGRADE_PREV_CONFIG_FILES=()
+_UPGRADE_PREV_OVERLAY_FILES=()
+_UPGRADE_PREV_OVERLAY_SOURCES=()
 
 # ─── Small wrappers (per-external-call timeouts) ───────────────────────────
 
@@ -188,6 +216,26 @@ _upgrade_write_state() {
         printf 'TARGET_RELEASE=%s\n' "$(_upgrade_state_value "$_UPGRADE_TARGET_RELEASE")"
         printf 'PREVIOUS_NUKELAB_VERSION=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREVIOUS_NUKELAB_VERSION")"
         printf 'PREVIOUS_NUKELAB_IMAGE_TAG=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREVIOUS_NUKELAB_IMAGE_TAG")"
+        printf 'PREVIOUS_ENV_PIN_VERSION=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREVIOUS_ENV_PIN_VERSION")"
+        printf 'PREVIOUS_ENV_PIN_IMAGE_TAG=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREVIOUS_ENV_PIN_IMAGE_TAG")"
+        printf 'PREVIOUS_ENV_PINS_AGREE=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREVIOUS_ENV_PINS_AGREE")"
+        printf 'PREVIOUS_VERSION_SOURCE=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREVIOUS_VERSION_SOURCE")"
+        printf 'PREVIOUS_CAPTURED=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREVIOUS_CAPTURED")"
+        printf 'PREVIOUS_BACKEND_APP_VERSION=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREVIOUS_BACKEND_APP_VERSION")"
+        printf 'PREVIOUS_RENDERED_BACKEND_REF=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREV_RENDERED_BACKEND_REF")"
+        printf 'PREVIOUS_RENDERED_FRONTEND_REF=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREV_RENDERED_FRONTEND_REF")"
+        printf 'PREVIOUS_RENDERED_WORKER_REF=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREV_RENDERED_WORKER_REF")"
+        printf 'PREVIOUS_RENDERED_BEAT_REF=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREV_RENDERED_BEAT_REF")"
+        printf 'PREVIOUS_COMPOSE_OVERLAYS=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREVIOUS_COMPOSE_OVERLAYS")"
+        printf 'PREVIOUS_CONFIG_FILES=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREVIOUS_CONFIG_FILES")"
+        printf 'PREVIOUS_CONFIG_COUNT=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREVIOUS_CONFIG_COUNT")"
+        printf 'OVERLAY_MANIFEST_PATH=%s\n' "$(_upgrade_state_value "$_UPGRADE_OVERLAY_MANIFEST_PATH")"
+        printf 'OVERLAY_MANIFEST_SHA256=%s\n' "$(_upgrade_state_value "$_UPGRADE_OVERLAY_MANIFEST_SHA256")"
+        printf 'CONFIG_MANIFEST_PATH=%s\n' "$(_upgrade_state_value "$_UPGRADE_CONFIG_MANIFEST_PATH")"
+        printf 'CONFIG_MANIFEST_SHA256=%s\n' "$(_upgrade_state_value "$_UPGRADE_CONFIG_MANIFEST_SHA256")"
+        printf 'LEGACY_WORKER_SESSION_OVERLAY=%s\n' "$(_upgrade_state_value "$_UPGRADE_LEGACY_WORKER_SESSION_OVERLAY")"
+        printf 'ROLLBACK_OVERLAYS_RESTORED=%s\n' "$(_upgrade_state_value "$_UPGRADE_ROLLBACK_OVERLAYS_RESTORED")"
+        printf 'ROLLBACK_REFERENCE_VERIFIED=%s\n' "$(_upgrade_state_value "$_UPGRADE_ROLLBACK_REFERENCE_VERIFIED")"
         printf 'TARGET_NUKELAB_VERSION=%s\n' "$(_upgrade_state_value "$_UPGRADE_TARGET_NUKELAB_VERSION")"
         printf 'TARGET_NUKELAB_IMAGE_TAG=%s\n' "$(_upgrade_state_value "$_UPGRADE_TARGET_NUKELAB_IMAGE_TAG")"
         printf 'EXPECTED_REVISION=%s\n' "$(_upgrade_state_value "$_UPGRADE_EXPECTED_REVISION")"
@@ -199,15 +247,19 @@ _upgrade_write_state() {
         printf 'PREV_BACKEND_CONTAINER_ID=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREV_BACKEND_CONTAINER_ID")"
         printf 'PREV_BACKEND_IMAGE_ID=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREV_BACKEND_IMAGE_ID")"
         printf 'PREV_BACKEND_REF=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREV_BACKEND_REF")"
+        printf 'PREV_BACKEND_DIGEST=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREV_BACKEND_DIGEST")"
         printf 'PREV_FRONTEND_CONTAINER_ID=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREV_FRONTEND_CONTAINER_ID")"
         printf 'PREV_FRONTEND_IMAGE_ID=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREV_FRONTEND_IMAGE_ID")"
         printf 'PREV_FRONTEND_REF=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREV_FRONTEND_REF")"
+        printf 'PREV_FRONTEND_DIGEST=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREV_FRONTEND_DIGEST")"
         printf 'PREV_WORKER_CONTAINER_ID=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREV_WORKER_CONTAINER_ID")"
         printf 'PREV_WORKER_IMAGE_ID=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREV_WORKER_IMAGE_ID")"
         printf 'PREV_WORKER_REF=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREV_WORKER_REF")"
+        printf 'PREV_WORKER_DIGEST=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREV_WORKER_DIGEST")"
         printf 'PREV_BEAT_CONTAINER_ID=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREV_BEAT_CONTAINER_ID")"
         printf 'PREV_BEAT_IMAGE_ID=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREV_BEAT_IMAGE_ID")"
         printf 'PREV_BEAT_REF=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREV_BEAT_REF")"
+        printf 'PREV_BEAT_DIGEST=%s\n' "$(_upgrade_state_value "$_UPGRADE_PREV_BEAT_DIGEST")"
         printf 'CANDIDATE_BACKEND_IMAGE_ID=%s\n' "$(_upgrade_state_value "$_UPGRADE_CANDIDATE_BACKEND_IMAGE_ID")"
         printf 'CANDIDATE_BACKEND_REF=%s\n' "$(_upgrade_state_value "$_UPGRADE_CANDIDATE_BACKEND_REF")"
         printf 'CANDIDATE_FRONTEND_IMAGE_ID=%s\n' "$(_upgrade_state_value "$_UPGRADE_CANDIDATE_FRONTEND_IMAGE_ID")"
@@ -239,6 +291,26 @@ _upgrade_load_state() {
             TARGET_RELEASE) _UPGRADE_TARGET_RELEASE="$value" ;;
             PREVIOUS_NUKELAB_VERSION) _UPGRADE_PREVIOUS_NUKELAB_VERSION="$value" ;;
             PREVIOUS_NUKELAB_IMAGE_TAG) _UPGRADE_PREVIOUS_NUKELAB_IMAGE_TAG="$value" ;;
+            PREVIOUS_ENV_PIN_VERSION) _UPGRADE_PREVIOUS_ENV_PIN_VERSION="$value" ;;
+            PREVIOUS_ENV_PIN_IMAGE_TAG) _UPGRADE_PREVIOUS_ENV_PIN_IMAGE_TAG="$value" ;;
+            PREVIOUS_ENV_PINS_AGREE) _UPGRADE_PREVIOUS_ENV_PINS_AGREE="$value" ;;
+            PREVIOUS_VERSION_SOURCE) _UPGRADE_PREVIOUS_VERSION_SOURCE="$value" ;;
+            PREVIOUS_CAPTURED) _UPGRADE_PREVIOUS_CAPTURED="$value" ;;
+            PREVIOUS_BACKEND_APP_VERSION) _UPGRADE_PREVIOUS_BACKEND_APP_VERSION="$value" ;;
+            PREVIOUS_RENDERED_BACKEND_REF) _UPGRADE_PREV_RENDERED_BACKEND_REF="$value" ;;
+            PREVIOUS_RENDERED_FRONTEND_REF) _UPGRADE_PREV_RENDERED_FRONTEND_REF="$value" ;;
+            PREVIOUS_RENDERED_WORKER_REF) _UPGRADE_PREV_RENDERED_WORKER_REF="$value" ;;
+            PREVIOUS_RENDERED_BEAT_REF) _UPGRADE_PREV_RENDERED_BEAT_REF="$value" ;;
+            PREVIOUS_COMPOSE_OVERLAYS) _UPGRADE_PREVIOUS_COMPOSE_OVERLAYS="$value" ;;
+            PREVIOUS_CONFIG_FILES) _UPGRADE_PREVIOUS_CONFIG_FILES="$value" ;;
+            PREVIOUS_CONFIG_COUNT) _UPGRADE_PREVIOUS_CONFIG_COUNT="$value" ;;
+            OVERLAY_MANIFEST_PATH) _UPGRADE_OVERLAY_MANIFEST_PATH="$value" ;;
+            OVERLAY_MANIFEST_SHA256) _UPGRADE_OVERLAY_MANIFEST_SHA256="$value" ;;
+            CONFIG_MANIFEST_PATH) _UPGRADE_CONFIG_MANIFEST_PATH="$value" ;;
+            CONFIG_MANIFEST_SHA256) _UPGRADE_CONFIG_MANIFEST_SHA256="$value" ;;
+            LEGACY_WORKER_SESSION_OVERLAY) _UPGRADE_LEGACY_WORKER_SESSION_OVERLAY="$value" ;;
+            ROLLBACK_OVERLAYS_RESTORED) _UPGRADE_ROLLBACK_OVERLAYS_RESTORED="$value" ;;
+            ROLLBACK_REFERENCE_VERIFIED) _UPGRADE_ROLLBACK_REFERENCE_VERIFIED="$value" ;;
             TARGET_NUKELAB_VERSION) _UPGRADE_TARGET_NUKELAB_VERSION="$value" ;;
             TARGET_NUKELAB_IMAGE_TAG) _UPGRADE_TARGET_NUKELAB_IMAGE_TAG="$value" ;;
             EXPECTED_REVISION) _UPGRADE_EXPECTED_REVISION="$value" ;;
@@ -250,15 +322,19 @@ _upgrade_load_state() {
             PREV_BACKEND_CONTAINER_ID) _UPGRADE_PREV_BACKEND_CONTAINER_ID="$value" ;;
             PREV_BACKEND_IMAGE_ID) _UPGRADE_PREV_BACKEND_IMAGE_ID="$value" ;;
             PREV_BACKEND_REF) _UPGRADE_PREV_BACKEND_REF="$value" ;;
+            PREV_BACKEND_DIGEST) _UPGRADE_PREV_BACKEND_DIGEST="$value" ;;
             PREV_FRONTEND_CONTAINER_ID) _UPGRADE_PREV_FRONTEND_CONTAINER_ID="$value" ;;
             PREV_FRONTEND_IMAGE_ID) _UPGRADE_PREV_FRONTEND_IMAGE_ID="$value" ;;
             PREV_FRONTEND_REF) _UPGRADE_PREV_FRONTEND_REF="$value" ;;
+            PREV_FRONTEND_DIGEST) _UPGRADE_PREV_FRONTEND_DIGEST="$value" ;;
             PREV_WORKER_CONTAINER_ID) _UPGRADE_PREV_WORKER_CONTAINER_ID="$value" ;;
             PREV_WORKER_IMAGE_ID) _UPGRADE_PREV_WORKER_IMAGE_ID="$value" ;;
             PREV_WORKER_REF) _UPGRADE_PREV_WORKER_REF="$value" ;;
+            PREV_WORKER_DIGEST) _UPGRADE_PREV_WORKER_DIGEST="$value" ;;
             PREV_BEAT_CONTAINER_ID) _UPGRADE_PREV_BEAT_CONTAINER_ID="$value" ;;
             PREV_BEAT_IMAGE_ID) _UPGRADE_PREV_BEAT_IMAGE_ID="$value" ;;
             PREV_BEAT_REF) _UPGRADE_PREV_BEAT_REF="$value" ;;
+            PREV_BEAT_DIGEST) _UPGRADE_PREV_BEAT_DIGEST="$value" ;;
             CANDIDATE_BACKEND_IMAGE_ID) _UPGRADE_CANDIDATE_BACKEND_IMAGE_ID="$value" ;;
             CANDIDATE_BACKEND_REF) _UPGRADE_CANDIDATE_BACKEND_REF="$value" ;;
             CANDIDATE_FRONTEND_IMAGE_ID) _UPGRADE_CANDIDATE_FRONTEND_IMAGE_ID="$value" ;;
@@ -516,26 +592,817 @@ _upgrade_apply_pins() {
     return 0
 }
 
-_upgrade_capture_previous_pins() {
+# Replace an existing KEY=VALUE line in the active env file, preserving all
+# other lines and file permissions. Used to restore the recorded overlay list.
+_upgrade_edit_env_overlays() {
+    local value="$1"
+    local file
+    file="$(_upgrade_active_env_file)"
+    [ -f "$file" ] || return 0
+    grep -q '^COMPOSE_OVERLAYS=' "$file" 2> /dev/null || return 0
+    local tmp=""
+    tmp=$(mktemp "$(dirname "$file")/.nukelab-env-overlays.XXXXXX") || return 1
+    if ! NUKELAB_UPGRADE_OVERLAYS="$value" awk '
+            BEGIN { value = ENVIRON["NUKELAB_UPGRADE_OVERLAYS"] }
+            /^COMPOSE_OVERLAYS=/ {
+                if (value != "__UNSET__") print "COMPOSE_OVERLAYS=" value
+                next
+            }
+            { print }
+        ' "$file" > "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    chmod --reference="$file" "$tmp" 2> /dev/null || chmod 600 "$tmp" 2> /dev/null || true
+    mv "$tmp" "$file"
+}
+
+_upgrade_resolve_path() {
+    local path="$1"
+    case "$path" in
+        /*) printf '%s\n' "$path" ;;
+        *) printf '%s/%s\n' "$DIR" "$path" ;;
+    esac
+}
+
+_upgrade_path_relative_to_record() {
+    local path="$1"
+    case "$path" in
+        "$_UPGRADE_RECORD_DIR"/*) printf '%s\n' "${path#"$_UPGRADE_RECORD_DIR"/}" ;;
+        *) return 1 ;;
+    esac
+}
+
+_upgrade_config_files_from_compose() {
+    local -a files=()
+    local i entry resolved
+    if [ ${#COMPOSE_ARGS[@]} -gt 0 ]; then
+        for ((i = 0; i < ${#COMPOSE_ARGS[@]}; i++)); do
+            entry="${COMPOSE_ARGS[$i]}"
+            case "$entry" in
+                -f | --file)
+                    if [ $((i + 1)) -lt ${#COMPOSE_ARGS[@]} ]; then
+                        resolved=$(_upgrade_resolve_path "${COMPOSE_ARGS[$((i + 1))]}")
+                        files+=("$resolved")
+                        i=$((i + 1))
+                    fi
+                    ;;
+                --file=*)
+                    resolved=$(_upgrade_resolve_path "${entry#*=}")
+                    files+=("$resolved")
+                    ;;
+            esac
+        done
+    fi
+    if [ ${#files[@]} -eq 0 ] && [ -n "${COMPOSE_FILE:-}" ]; then
+        files+=("$(_upgrade_resolve_path "$COMPOSE_FILE")")
+    fi
+    [ ${#files[@]} -gt 0 ] || files+=("$(_upgrade_resolve_path "compose.yml")")
+    local seen=" " file
+    for file in "${files[@]}"; do
+        case "$seen" in
+            *" ${file} "*) continue ;;
+        esac
+        seen="${seen}${file} "
+        printf '%s\n' "$file"
+    done
+}
+
+_upgrade_builtin_config_file() {
+    local base
+    base="$(basename "$1")"
+    case "$base" in
+        compose.yml | compose.pgbouncer.yml | compose.monitoring.yml | \
+            compose.monitoring-pgbouncer.yml | compose.alertmanager.yml | \
+            compose.tracing.yml | .nukelab-dev-compose.yml)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+_upgrade_overlay_files_from_compose() {
+    local -a files=()
+    local -a _overlay_tokens=()
+    local raw="${COMPOSE_OVERLAYS:-}"
+    local token resolved
+    if [ -n "$raw" ]; then
+        read -ra _overlay_tokens <<< "$raw"
+        for token in "${_overlay_tokens[@]}"; do
+            [ -n "$token" ] || continue
+            resolved=$(_upgrade_resolve_path "$token")
+            files+=("$resolved")
+        done
+    fi
+    local file
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        _upgrade_builtin_config_file "$file" && continue
+        files+=("$file")
+    done < <(_upgrade_config_files_from_compose)
+    local seen=" " entry
+    for entry in "${files[@]}"; do
+        case "$seen" in
+            *" ${entry} "*) continue ;;
+        esac
+        seen="${seen}${entry} "
+        printf '%s\n' "$entry"
+    done
+}
+
+_upgrade_image_digest() {
+    local image_id="$1" ref="$2" digests="" line repo=""
+    case "$ref" in
+        *"@sha256:"*)
+            printf '%s\n' "${ref#*@}"
+            return 0
+            ;;
+    esac
+    if [ -n "$image_id" ]; then
+        digests=$(_upgrade_engine 15 image inspect "$image_id" \
+            --format '{{range .RepoDigests}}{{println .}}{{end}}' 2> /dev/null < /dev/null || true)
+    fi
+    if [ -n "$digests" ]; then
+        case "$ref" in
+            */*) repo="${ref%:*}" ;;
+        esac
+        while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            case "$line" in
+                *"@sha256:"*)
+                    if [ -z "$repo" ] || [ "${line%@*}" = "$repo" ]; then
+                        printf '%s\n' "${line#*@}"
+                        return 0
+                    fi
+                    ;;
+            esac
+        done <<< "$digests"
+        while IFS= read -r line; do
+            case "$line" in
+                *"@sha256:"*)
+                    printf '%s\n' "${line#*@}"
+                    return 0
+                    ;;
+            esac
+        done <<< "$digests"
+    fi
+    return 1
+}
+
+# Read the baked APP_VERSION from a running backend image/container.
+_upgrade_running_image_app_version() {
+    local image_id="$1" container_id="$2" envs=""
+    if [ -n "$image_id" ]; then
+        envs=$(_upgrade_engine 15 image inspect "$image_id" \
+            --format '{{range .Config.Env}}{{println .}}{{end}}' 2> /dev/null < /dev/null || true)
+    fi
+    if [ -z "$envs" ] && [ -n "$container_id" ]; then
+        envs=$(_upgrade_engine 15 inspect "$container_id" \
+            --format '{{range .Config.Env}}{{println .}}{{end}}' 2> /dev/null < /dev/null || true)
+    fi
+    [ -n "$envs" ] || return 0
+    awk -F= '
+        $1 == "APP_VERSION" {
+            value = substr($0, index($0, "=") + 1)
+            sub(/^[[:space:]]+/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            if (value != "") {
+                print value
+                exit
+            }
+        }
+    ' <<< "$envs"
+}
+
+# Capture the active Compose file list, overlay bundle inputs, and hashes.
+_upgrade_capture_previous_config() {
+    _UPGRADE_PREV_CONFIG_FILES=()
+    _UPGRADE_PREV_OVERLAY_FILES=()
+    local file
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        _UPGRADE_PREV_CONFIG_FILES+=("$file")
+    done < <(_upgrade_config_files_from_compose)
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        _UPGRADE_PREV_OVERLAY_FILES+=("$file")
+    done < <(_upgrade_overlay_files_from_compose)
+
+    if [ -z "${COMPOSE_OVERLAYS:-}" ]; then
+        local active_env=""
+        active_env=$(_upgrade_active_env_file)
+        if [ -f "$active_env" ]; then
+            _UPGRADE_PREVIOUS_COMPOSE_OVERLAYS=$(_upgrade_read_env_pin COMPOSE_OVERLAYS "$active_env")
+        else
+            _UPGRADE_PREVIOUS_COMPOSE_OVERLAYS=""
+        fi
+    else
+        _UPGRADE_PREVIOUS_COMPOSE_OVERLAYS="$COMPOSE_OVERLAYS"
+    fi
+    _UPGRADE_PREVIOUS_CONFIG_COUNT=${#_UPGRADE_PREV_CONFIG_FILES[@]}
+    _UPGRADE_PREVIOUS_CONFIG_FILES="${_UPGRADE_PREV_CONFIG_FILES[*]:-}"
+    _UPGRADE_LEGACY_WORKER_SESSION_OVERLAY=""
+    local overlay base
+    for overlay in "${_UPGRADE_PREV_OVERLAY_FILES[@]}"; do
+        base="$(basename "$overlay")"
+        case "$base" in
+            *worker-session*)
+                _UPGRADE_LEGACY_WORKER_SESSION_OVERLAY="$overlay"
+                ;;
+        esac
+    done
+}
+
+# Redact literal secret-like values when copying an overlay into the record.
+# Environment references (${VAR}) are kept so the snapshot remains useful.
+_upgrade_redact_overlay() {
+    local src="$1" dst="$2"
+    local line out prefix key value sensitive
+    local redacted=false
+    local tmp="${dst}.tmp.$$"
+    : > "$tmp" || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        out="$line"
+        if [[ "$line" =~ ^([[:space:]]*(-[[:space:]]*)?)([A-Za-z_][A-Za-z0-9_]*)([[:space:]]*[:=][[:space:]]*)(.*)$ ]]; then
+            prefix="${BASH_REMATCH[1]}${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
+            key="${BASH_REMATCH[3]}"
+            value="${BASH_REMATCH[5]}"
+            sensitive=false
+            case "${key^^}" in
+                *SECRET* | *PASSWORD* | *PASSWD* | *TOKEN* | *CREDENTIAL* | *PRIVATE_KEY* | *API_KEY*)
+                    sensitive=true
+                    ;;
+            esac
+            case "${key^^}" in
+                *DIR | *PATH | *FILE | *URL | *NAME | *ENABLED | *POLICY | *TAG | *VERSION)
+                    sensitive=false
+                    ;;
+            esac
+            if $sensitive && [ -n "$value" ]; then
+                case "$value" in
+                    *'$'*)
+                        ;;
+                    true | false | null | "~" | '""' | "''")
+                        ;;
+                    *)
+                        out="${prefix}__REDACTED__"
+                        redacted=true
+                        ;;
+                esac
+            fi
+        fi
+        printf '%s\n' "$out" >> "$tmp" || return 1
+    done < "$src"
+    chmod 600 "$tmp" 2> /dev/null || true
+    mv "$tmp" "$dst" || return 1
+    chmod 600 "$dst" 2> /dev/null || true
+    if $redacted; then
+        printf 'true\n'
+    else
+        printf 'false\n'
+    fi
+}
+
+_upgrade_sha256_string() {
+    printf '%s' "$1" | sha256sum | awk '{print $1}'
+}
+
+# Snapshot active overlays, config hashes, and previous identities into the
+# private record directory. Never stores secret values.
+_upgrade_snapshot_previous_bundle() {
+    [ -n "$_UPGRADE_RECORD_DIR" ] && [ -d "$_UPGRADE_RECORD_DIR" ] || return 0
+    local overlay_dir="$_UPGRADE_RECORD_DIR/overlays"
+    mkdir -p "$overlay_dir" || return 1
+    chmod 700 "$overlay_dir" 2> /dev/null || true
+
+    local manifest="$overlay_dir/manifest.env"
+    local tmp_manifest="${manifest}.tmp.$$"
+    local config_manifest="$_UPGRADE_RECORD_DIR/config-manifest.env"
+    local tmp_config="${config_manifest}.tmp.$$"
+    local count=0 source rel snapshot original_sha snapshot_sha redacted mode index=0
+    : > "$tmp_manifest" || return 1
+    chmod 600 "$tmp_manifest" 2> /dev/null || true
+
+    for source in "${_UPGRADE_PREV_OVERLAY_FILES[@]:-}"; do
+        [ -n "$source" ] || continue
+        if [ ! -f "$source" ]; then
+            {
+                printf 'OVERLAY_%d_SOURCE=%s\n' "$index" "$source"
+                printf 'OVERLAY_%d_MISSING=true\n' "$index"
+            } >> "$tmp_manifest" || return 1
+            index=$((index + 1))
+            count=$((count + 1))
+            continue
+        fi
+        original_sha=$(sha256sum "$source" 2> /dev/null | awk '{print $1}')
+        local base
+        base="$(basename "$source")"
+        base="${base//[^A-Za-z0-9._-]/_}"
+        snapshot="$overlay_dir/$(printf '%02d' "$index")-${base}"
+        redacted=$(_upgrade_redact_overlay "$source" "$snapshot") || return 1
+        snapshot_sha=$(sha256sum "$snapshot" 2> /dev/null | awk '{print $1}')
+        mode=$(stat -c '%a' "$source" 2> /dev/null || printf '600')
+        rel=$(_upgrade_path_relative_to_record "$snapshot" || printf '%s' "$snapshot")
+        {
+            printf 'OVERLAY_%d_SOURCE=%s\n' "$index" "$source"
+            printf 'OVERLAY_%d_SNAPSHOT=%s\n' "$index" "$rel"
+            printf 'OVERLAY_%d_SHA256=%s\n' "$index" "$original_sha"
+            printf 'OVERLAY_%d_SNAPSHOT_SHA256=%s\n' "$index" "$snapshot_sha"
+            printf 'OVERLAY_%d_REDACTED=%s\n' "$index" "$redacted"
+            printf 'OVERLAY_%d_MODE=%s\n' "$index" "$mode"
+        } >> "$tmp_manifest" || return 1
+        index=$((index + 1))
+        count=$((count + 1))
+    done
+    {
+        printf 'OVERLAY_COUNT=%s\n' "$count"
+        cat "$tmp_manifest"
+    } > "${tmp_manifest}.final" || return 1
+    rm -f "$tmp_manifest"
+    chmod 600 "${tmp_manifest}.final" 2> /dev/null || true
+    mv "${tmp_manifest}.final" "$manifest" || return 1
+
+    {
+        printf 'CONFIG_COUNT=%s\n' "${#_UPGRADE_PREV_CONFIG_FILES[@]}"
+        local ci=0 cfile csha coverlay
+        for cfile in "${_UPGRADE_PREV_CONFIG_FILES[@]:-}"; do
+            [ -n "$cfile" ] || continue
+            csha=$(sha256sum "$cfile" 2> /dev/null | awk '{print $1}')
+            [ -n "$csha" ] || csha="missing"
+            coverlay=false
+            local over
+            for over in "${_UPGRADE_PREV_OVERLAY_FILES[@]:-}"; do
+                if [ "$over" = "$cfile" ]; then
+                    coverlay=true
+                    break
+                fi
+            done
+            printf 'CONFIG_%d_PATH=%s\n' "$ci" "$cfile"
+            printf 'CONFIG_%d_SHA256=%s\n' "$ci" "$csha"
+            printf 'CONFIG_%d_OVERLAY=%s\n' "$ci" "$coverlay"
+            ci=$((ci + 1))
+        done
+    } > "$tmp_config" || return 1
+    chmod 600 "$tmp_config" 2> /dev/null || true
+    mv "$tmp_config" "$config_manifest" || return 1
+
+    _UPGRADE_OVERLAY_MANIFEST_PATH="overlays/manifest.env"
+    _UPGRADE_OVERLAY_MANIFEST_SHA256=$(sha256sum "$manifest" 2> /dev/null | awk '{print $1}')
+    _UPGRADE_CONFIG_MANIFEST_PATH="config-manifest.env"
+    _UPGRADE_CONFIG_MANIFEST_SHA256=$(sha256sum "$config_manifest" 2> /dev/null | awk '{print $1}')
+    return 0
+}
+
+# Read-only capture of previous-release identity from running containers,
+# rendered/effective config, and env pins. Records pin disagreements.
+_upgrade_capture_previous_state() {
+    _upgrade_capture_identities
+    _UPGRADE_PREVIOUS_BACKEND_APP_VERSION=$(_upgrade_running_image_app_version "$_UPGRADE_PREV_BACKEND_IMAGE_ID" "$_UPGRADE_PREV_BACKEND_CONTAINER_ID")
+    _UPGRADE_PREV_BACKEND_DIGEST=$(_upgrade_image_digest "$_UPGRADE_PREV_BACKEND_IMAGE_ID" "$_UPGRADE_PREV_BACKEND_REF" || true)
+    _UPGRADE_PREV_FRONTEND_DIGEST=$(_upgrade_image_digest "$_UPGRADE_PREV_FRONTEND_IMAGE_ID" "$_UPGRADE_PREV_FRONTEND_REF" || true)
+    _UPGRADE_PREV_WORKER_DIGEST=$(_upgrade_image_digest "$_UPGRADE_PREV_WORKER_IMAGE_ID" "$_UPGRADE_PREV_WORKER_REF" || true)
+    _UPGRADE_PREV_BEAT_DIGEST=$(_upgrade_image_digest "$_UPGRADE_PREV_BEAT_IMAGE_ID" "$_UPGRADE_PREV_BEAT_REF" || true)
+    _UPGRADE_PREV_RENDERED_BACKEND_REF=$(_upgrade_service_image backend 2> /dev/null || true)
+    _UPGRADE_PREV_RENDERED_FRONTEND_REF=$(_upgrade_service_image frontend 2> /dev/null || true)
+    _UPGRADE_PREV_RENDERED_WORKER_REF=$(_upgrade_service_image celery-worker 2> /dev/null || true)
+    _UPGRADE_PREV_RENDERED_BEAT_REF=$(_upgrade_service_image celery-beat 2> /dev/null || true)
+    if [ -n "$_UPGRADE_PREV_RENDERED_BACKEND_REF" ] && [ -n "$_UPGRADE_PREV_BACKEND_REF" ] \
+        && [ "$_UPGRADE_PREV_RENDERED_BACKEND_REF" != "$_UPGRADE_PREV_BACKEND_REF" ]; then
+        _upgrade_log "WARNING: rendered backend image ${_UPGRADE_PREV_RENDERED_BACKEND_REF} differs from the running container ref ${_UPGRADE_PREV_BACKEND_REF}; recording the running identity as previous."
+    fi
+
     local file
     file="$(_upgrade_active_env_file)"
     local from_file_version from_file_tag
     from_file_version=$(_upgrade_read_env_pin NUKELAB_VERSION "$file")
     from_file_tag=$(_upgrade_read_env_pin NUKELAB_IMAGE_TAG "$file")
     if [ -n "$from_file_version" ]; then
-        _UPGRADE_PREVIOUS_NUKELAB_VERSION="$from_file_version"
+        _UPGRADE_PREVIOUS_ENV_PIN_VERSION="$from_file_version"
     elif [ -n "${NUKELAB_VERSION:-}" ]; then
-        _UPGRADE_PREVIOUS_NUKELAB_VERSION="$NUKELAB_VERSION"
+        _UPGRADE_PREVIOUS_ENV_PIN_VERSION="$NUKELAB_VERSION"
     else
-        _UPGRADE_PREVIOUS_NUKELAB_VERSION="__UNSET__"
+        _UPGRADE_PREVIOUS_ENV_PIN_VERSION="__UNSET__"
     fi
     if [ -n "$from_file_tag" ]; then
-        _UPGRADE_PREVIOUS_NUKELAB_IMAGE_TAG="$from_file_tag"
+        _UPGRADE_PREVIOUS_ENV_PIN_IMAGE_TAG="$from_file_tag"
     elif [ -n "${NUKELAB_IMAGE_TAG:-}" ]; then
-        _UPGRADE_PREVIOUS_NUKELAB_IMAGE_TAG="$NUKELAB_IMAGE_TAG"
+        _UPGRADE_PREVIOUS_ENV_PIN_IMAGE_TAG="$NUKELAB_IMAGE_TAG"
     else
-        _UPGRADE_PREVIOUS_NUKELAB_IMAGE_TAG="__UNSET__"
+        _UPGRADE_PREVIOUS_ENV_PIN_IMAGE_TAG="__UNSET__"
     fi
+
+    local running_ref="$_UPGRADE_PREV_BACKEND_REF"
+    local running_tag=""
+    if [ -n "$running_ref" ]; then
+        case "$running_ref" in
+            *@*) ;;
+            *)
+                local last="${running_ref##*/}"
+                if [[ "$last" == *:* ]]; then
+                    running_tag="${last##*:}"
+                fi
+                ;;
+        esac
+    fi
+    local running_version="${_UPGRADE_PREVIOUS_BACKEND_APP_VERSION#v}"
+    if [ -z "$running_version" ] && [[ "$running_tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+        running_version="${running_tag#v}"
+    fi
+
+    local pin_version="${_UPGRADE_PREVIOUS_ENV_PIN_VERSION}"
+    local pin_tag="${_UPGRADE_PREVIOUS_ENV_PIN_IMAGE_TAG}"
+    local agree=true
+    local prev_version="$pin_version"
+    local prev_tag="$pin_tag"
+    if [ -n "$running_version" ]; then
+        _UPGRADE_PREVIOUS_VERSION_SOURCE="running-backend"
+        if [ "$pin_version" != "__UNSET__" ] && [ "${pin_version#v}" != "$running_version" ]; then
+            agree=false
+        fi
+        if [ "$pin_tag" != "__UNSET__" ] && [ "$pin_tag" != "$running_version" ] \
+            && [ "${pin_tag#v}" != "$running_version" ] \
+            && { [ -z "$running_tag" ] || [ "$pin_tag" != "$running_tag" ]; }; then
+            agree=false
+        fi
+        prev_version="$running_version"
+        if [ -n "$running_tag" ] && [ "$running_tag" != "latest" ]; then
+            prev_tag="$running_tag"
+        else
+            prev_tag="$running_version"
+        fi
+    elif [ -n "$running_tag" ] && [ "$running_tag" != "latest" ]; then
+        _UPGRADE_PREVIOUS_VERSION_SOURCE="running-ref"
+        if [ "$pin_tag" != "__UNSET__" ] && [ "$pin_tag" != "$running_tag" ]; then
+            agree=false
+        fi
+        prev_tag="$running_tag"
+        if [ -n "$prev_version" ] && [ "$prev_version" != "__UNSET__" ] && [[ "$pin_version" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            agree=false
+        fi
+        if [ "$prev_version" = "__UNSET__" ] || [ -z "$prev_version" ]; then
+            prev_version="$running_tag"
+        fi
+    else
+        _UPGRADE_PREVIOUS_VERSION_SOURCE="env-pin"
+    fi
+    [ -n "$prev_version" ] || prev_version="__UNSET__"
+    [ -n "$prev_tag" ] || prev_tag="__UNSET__"
+    _UPGRADE_PREVIOUS_NUKELAB_VERSION="$prev_version"
+    _UPGRADE_PREVIOUS_NUKELAB_IMAGE_TAG="$prev_tag"
+    _UPGRADE_PREVIOUS_ENV_PINS_AGREE="$agree"
+    if ! $agree; then
+        _upgrade_log "WARNING: active env pins disagree with the running previous release (env_pin_version=${pin_version} env_pin_image_tag=${pin_tag} running_version=${running_version:-unknown} running_ref=${running_ref:-unknown}); recording the running identity as previous."
+    fi
+    if [ -n "$_UPGRADE_PREVIOUS_BACKEND_APP_VERSION" ]; then
+        _upgrade_log "Captured running previous backend APP_VERSION=${_UPGRADE_PREVIOUS_BACKEND_APP_VERSION} ref=${running_ref:-unknown} source=${_UPGRADE_PREVIOUS_VERSION_SOURCE}."
+    fi
+    _upgrade_capture_previous_config
+    if [ -n "$_UPGRADE_LEGACY_WORKER_SESSION_OVERLAY" ]; then
+        _upgrade_log "WARNING: legacy worker-session overlay is active: ${_UPGRADE_LEGACY_WORKER_SESSION_OVERLAY}; release Compose already supplies SESSION_SECRET to backend/worker/Beat. Remove it manually after worker heartbeat and Beat verification."
+    fi
+    _UPGRADE_PREVIOUS_CAPTURED=true
+}
+
+_upgrade_capture_previous_pins() {
+    _upgrade_capture_previous_state
+}
+
+_upgrade_manifest_path() {
+    local path="$1"
+    case "$path" in
+        "") return 1 ;;
+        /*) printf '%s\n' "$path" ;;
+        *) printf '%s/%s\n' "$_UPGRADE_RECORD_DIR" "$path" ;;
+    esac
+}
+
+_upgrade_verify_manifest_file() {
+    local label="$1" path="$2" expected="$3"
+    local resolved
+    resolved=$(_upgrade_manifest_path "$path") || {
+        _upgrade_log "ERROR: recorded ${label} manifest path is missing."
+        return 1
+    }
+    if [ ! -f "$resolved" ]; then
+        _upgrade_log "ERROR: recorded ${label} manifest is missing: ${resolved}."
+        return 1
+    fi
+    if [ -n "$expected" ]; then
+        local observed
+        observed=$(sha256sum "$resolved" 2> /dev/null | awk '{print $1}')
+        if [ "$observed" != "$expected" ]; then
+            _upgrade_log "ERROR: recorded ${label} manifest hash mismatch (recorded=${expected} observed=${observed:-none})."
+            return 1
+        fi
+    fi
+    return 0
+}
+
+_upgrade_verify_record_snapshot() {
+    local rc=0
+    if [ -n "$_UPGRADE_OVERLAY_MANIFEST_PATH" ]; then
+        if ! _upgrade_verify_manifest_file overlay "$_UPGRADE_OVERLAY_MANIFEST_PATH" "$_UPGRADE_OVERLAY_MANIFEST_SHA256"; then
+            rc=1
+        else
+            local manifest
+            manifest=$(_upgrade_manifest_path "$_UPGRADE_OVERLAY_MANIFEST_PATH")
+            local count i source snapshot snap_path expected observed
+            count=$(sed -n 's/^OVERLAY_COUNT=//p' "$manifest" | head -n 1)
+            [[ "$count" =~ ^[0-9]+$ ]] || count=0
+            for ((i = 0; i < count; i++)); do
+                source=$(sed -n "s/^OVERLAY_${i}_SOURCE=//p" "$manifest" | head -n 1)
+                snapshot=$(sed -n "s/^OVERLAY_${i}_SNAPSHOT=//p" "$manifest" | head -n 1)
+                expected=$(sed -n "s/^OVERLAY_${i}_SNAPSHOT_SHA256=//p" "$manifest" | head -n 1)
+                local missing
+                missing=$(sed -n "s/^OVERLAY_${i}_MISSING=//p" "$manifest" | head -n 1)
+                if [ "$missing" = "true" ]; then
+                    continue
+                fi
+                snap_path=$(_upgrade_manifest_path "$snapshot") || snap_path=""
+                if [ -z "$snap_path" ] || [ ! -f "$snap_path" ]; then
+                    _upgrade_log "ERROR: recorded overlay snapshot for ${source:-index $i} is missing."
+                    rc=1
+                    continue
+                fi
+                observed=$(sha256sum "$snap_path" 2> /dev/null | awk '{print $1}')
+                if [ "$observed" != "$expected" ]; then
+                    _upgrade_log "ERROR: recorded overlay snapshot hash mismatch for ${source:-index $i} (recorded=${expected:-none} observed=${observed:-none})."
+                    rc=1
+                fi
+            done
+        fi
+    fi
+    if [ -n "$_UPGRADE_CONFIG_MANIFEST_PATH" ]; then
+        if ! _upgrade_verify_manifest_file config "$_UPGRADE_CONFIG_MANIFEST_PATH" "$_UPGRADE_CONFIG_MANIFEST_SHA256"; then
+            rc=1
+        fi
+    fi
+    return "$rc"
+}
+
+_upgrade_restore_previous_bundle() {
+    if ! _upgrade_verify_record_snapshot; then
+        _upgrade_log "ERROR: recorded previous overlay/config snapshot failed verification; refusing rollback."
+        return 1
+    fi
+    local restored=0
+    if [ -n "$_UPGRADE_OVERLAY_MANIFEST_PATH" ]; then
+        local manifest
+        manifest=$(_upgrade_manifest_path "$_UPGRADE_OVERLAY_MANIFEST_PATH")
+        local count i source snapshot expected redacted missing mode snap_path current_sha tmp
+        count=$(sed -n 's/^OVERLAY_COUNT=//p' "$manifest" | head -n 1)
+        [[ "$count" =~ ^[0-9]+$ ]] || count=0
+        # Validate every snapshot before mutating any active overlay file.
+        for ((i = 0; i < count; i++)); do
+            source=$(sed -n "s/^OVERLAY_${i}_SOURCE=//p" "$manifest" | head -n 1)
+            snapshot=$(sed -n "s/^OVERLAY_${i}_SNAPSHOT=//p" "$manifest" | head -n 1)
+            redacted=$(sed -n "s/^OVERLAY_${i}_REDACTED=//p" "$manifest" | head -n 1)
+            missing=$(sed -n "s/^OVERLAY_${i}_MISSING=//p" "$manifest" | head -n 1)
+            if [ "$missing" = "true" ] || [ -z "$source" ]; then
+                continue
+            fi
+            if [ "$redacted" = "true" ]; then
+                _upgrade_log "ERROR: recorded overlay snapshot for ${source} is redacted; restore its secret value manually before rollback."
+                return 1
+            fi
+            snap_path=$(_upgrade_manifest_path "$snapshot") || snap_path=""
+            [ -n "$snap_path" ] && [ -f "$snap_path" ] || {
+                _upgrade_log "ERROR: recorded overlay snapshot for ${source} is unavailable."
+                return 1
+            }
+        done
+        for ((i = 0; i < count; i++)); do
+            source=$(sed -n "s/^OVERLAY_${i}_SOURCE=//p" "$manifest" | head -n 1)
+            snapshot=$(sed -n "s/^OVERLAY_${i}_SNAPSHOT=//p" "$manifest" | head -n 1)
+            expected=$(sed -n "s/^OVERLAY_${i}_SHA256=//p" "$manifest" | head -n 1)
+            redacted=$(sed -n "s/^OVERLAY_${i}_REDACTED=//p" "$manifest" | head -n 1)
+            missing=$(sed -n "s/^OVERLAY_${i}_MISSING=//p" "$manifest" | head -n 1)
+            mode=$(sed -n "s/^OVERLAY_${i}_MODE=//p" "$manifest" | head -n 1)
+            if [ "$missing" = "true" ] || [ -z "$source" ]; then
+                continue
+            fi
+            if [ "$redacted" = "true" ]; then
+                _upgrade_log "ERROR: recorded overlay snapshot for ${source} is redacted; restore its secret value manually before rollback."
+                return 1
+            fi
+            snap_path=$(_upgrade_manifest_path "$snapshot") || snap_path=""
+            current_sha=""
+            [ -f "$source" ] && current_sha=$(sha256sum "$source" 2> /dev/null | awk '{print $1}')
+            if [ "$current_sha" = "$expected" ]; then
+                continue
+            fi
+            local dir
+            dir=$(dirname "$source")
+            tmp=$(mktemp "${dir}/.nukelab-overlay-restore.XXXXXX") || {
+                _upgrade_log "ERROR: could not prepare restore for overlay ${source}."
+                return 1
+            }
+            if ! cp "$snap_path" "$tmp"; then
+                rm -f "$tmp"
+                _upgrade_log "ERROR: could not restore overlay ${source}."
+                return 1
+            fi
+            chmod "${mode:-600}" "$tmp" 2> /dev/null || chmod 600 "$tmp" 2> /dev/null || true
+            if ! mv "$tmp" "$source"; then
+                rm -f "$tmp"
+                _upgrade_log "ERROR: could not replace overlay ${source} during restore."
+                return 1
+            fi
+            _upgrade_log "Restored previous overlay file: ${source}"
+            restored=$((restored + 1))
+        done
+    fi
+    if ! _upgrade_apply_pins "$_UPGRADE_PREVIOUS_NUKELAB_VERSION" "$_UPGRADE_PREVIOUS_NUKELAB_IMAGE_TAG" true; then
+        _upgrade_log "ERROR: could not restore previous env pins from the record."
+        return 1
+    fi
+    if [ -n "$_UPGRADE_PREVIOUS_COMPOSE_OVERLAYS" ] && [ "$_UPGRADE_PREVIOUS_COMPOSE_OVERLAYS" != "__UNSET__" ]; then
+        export COMPOSE_OVERLAYS="$_UPGRADE_PREVIOUS_COMPOSE_OVERLAYS"
+        _upgrade_edit_env_overlays "$_UPGRADE_PREVIOUS_COMPOSE_OVERLAYS" || return 1
+    elif [ "$_UPGRADE_PREVIOUS_CAPTURED" = "true" ] || [ "$_UPGRADE_PREVIOUS_COMPOSE_OVERLAYS" = "__UNSET__" ]; then
+        unset COMPOSE_OVERLAYS
+        _upgrade_edit_env_overlays "__UNSET__" || return 1
+    fi
+    if [ -n "$_UPGRADE_CONFIG_MANIFEST_PATH" ]; then
+        local config_manifest
+        config_manifest=$(_upgrade_manifest_path "$_UPGRADE_CONFIG_MANIFEST_PATH") || config_manifest=""
+        if [ -f "$config_manifest" ]; then
+            local ccount ci cpath
+            ccount=$(sed -n 's/^CONFIG_COUNT=//p' "$config_manifest" | head -n 1)
+            [[ "$ccount" =~ ^[0-9]+$ ]] || ccount=0
+            local -a restored_args=()
+            for ((ci = 0; ci < ccount; ci++)); do
+                cpath=$(sed -n "s/^CONFIG_${ci}_PATH=//p" "$config_manifest" | head -n 1)
+                if [ -n "$cpath" ]; then
+                    restored_args+=(-f "$cpath")
+                fi
+            done
+            if [ ${#restored_args[@]} -gt 0 ]; then
+                COMPOSE_ARGS=("${restored_args[@]}")
+            fi
+        fi
+    fi
+    _UPGRADE_RENDERED_CONFIG=""
+    _UPGRADE_ROLLBACK_OVERLAYS_RESTORED=true
+    _upgrade_log "Restored recorded previous overlay/config state (${restored} file(s) rewritten)."
+    return 0
+}
+
+_upgrade_file_service_image() {
+    local file="$1" service="$2"
+    [ -f "$file" ] || return 1
+    awk -v svc="$service" '
+        function trim(value) {
+            sub(/^[[:space:]]+/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            if (value ~ /^".*"$/ || value ~ /^\x27.*\x27$/) {
+                value = substr(value, 2, length(value) - 2)
+            }
+            return value
+        }
+        /^services:[[:space:]]*(#.*)?$/ { in_services = 1; next }
+        in_services && /^[^[:space:]#]/ { exit }
+        in_services && /^[[:space:]]*#/ { next }
+        in_services && /^[[:space:]]*$/ { next }
+        in_services {
+            match($0, /^[[:space:]]*/)
+            ind = RLENGTH
+            rest = substr($0, ind + 1)
+            if (!service_indent_set) {
+                service_indent = ind
+                service_indent_set = 1
+            }
+            if (ind == service_indent && rest ~ /^[A-Za-z0-9_.-]+:/) {
+                current = rest
+                sub(/:.*/, "", current)
+                prop_indent = -1
+                next
+            }
+            if (current == svc) {
+                if (ind <= service_indent) {
+                    current = ""
+                    next
+                }
+                if (rest ~ /^image:[[:space:]]*/) {
+                    if (prop_indent == -1 || ind == prop_indent) {
+                        value = rest
+                        sub(/^image:[[:space:]]*/, "", value)
+                        sub(/[[:space:]]+#.*$/, "", value)
+                        value = trim(value)
+                        if (value != "") {
+                            print value
+                            exit
+                        }
+                    }
+                }
+                if (prop_indent == -1 && rest != "") {
+                    prop_indent = ind
+                }
+            }
+        }
+    ' "$file"
+}
+
+_upgrade_service_image_source() {
+    local service="$1" file last=""
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        if [ -n "$(_upgrade_file_service_image "$file" "$service" 2> /dev/null)" ]; then
+            last="$file"
+        fi
+    done < <(_upgrade_config_files_from_compose)
+    [ -n "$last" ] || return 1
+    printf '%s\n' "$last"
+}
+
+_upgrade_rollback_check_schema() {
+    local live=""
+    live=$(_upgrade_current_revision)
+    if [ -n "$_UPGRADE_PRE_REVISION" ] && [ -n "$_UPGRADE_POST_MIGRATE_REVISION" ] \
+        && [ "$_UPGRADE_PRE_REVISION" != "$_UPGRADE_POST_MIGRATE_REVISION" ]; then
+        _upgrade_log "ERROR: image-only rollback refused: schema changed during the upgrade (PRE_REVISION=${_UPGRADE_PRE_REVISION} POST_MIGRATE_REVISION=${_UPGRADE_POST_MIGRATE_REVISION}); restore the recorded checkpoint with './nukelabctl restore --yes --stamp ${_UPGRADE_PRE_REVISION} ${_UPGRADE_CHECKPOINT_PATH:-<checkpoint>}' instead."
+        return 1
+    fi
+    if [ -n "$_UPGRADE_PRE_REVISION" ] && [ -n "$live" ] && [ "$live" != "$_UPGRADE_PRE_REVISION" ]; then
+        _upgrade_log "ERROR: image-only rollback refused: live schema revision ${live} does not match recorded previous PRE_REVISION=${_UPGRADE_PRE_REVISION}; restore the recorded checkpoint instead."
+        return 1
+    fi
+    return 0
+}
+
+_upgrade_check_rollback_candidate_overlays() {
+    local -a tokens=()
+    local ref
+    for ref in "$_UPGRADE_CANDIDATE_BACKEND_REF" "$_UPGRADE_CANDIDATE_FRONTEND_REF"; do
+        case "$ref" in
+            *"@sha256:"*) tokens+=("${ref#*@}") ;;
+            sha256:*) tokens+=("$ref") ;;
+        esac
+    done
+    [ ${#tokens[@]} -gt 0 ] || return 0
+    local file token
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        _upgrade_builtin_config_file "$file" && continue
+        [ -f "$file" ] || continue
+        for token in "${tokens[@]}"; do
+            if grep -Fq -- "$token" "$file"; then
+                _upgrade_log "ERROR: image-only rollback refused: overlay ${file} still pins candidate digest ${token}; restore the previous overlay from the record before rollback."
+                return 1
+            fi
+        done
+    done < <(_upgrade_config_files_from_compose)
+    return 0
+}
+
+_upgrade_rollback_verify_effective_images() {
+    if ! _upgrade_check_rollback_candidate_overlays; then
+        return 1
+    fi
+    local -a services=(backend frontend celery-worker celery-beat)
+    local -A prev_refs=(
+        ["backend"]="$_UPGRADE_PREV_BACKEND_REF"
+        ["frontend"]="$_UPGRADE_PREV_FRONTEND_REF"
+        ["celery-worker"]="$_UPGRADE_PREV_WORKER_REF"
+        ["celery-beat"]="$_UPGRADE_PREV_BEAT_REF"
+    )
+    local -A prev_ids=(
+        ["backend"]="$_UPGRADE_PREV_BACKEND_IMAGE_ID"
+        ["frontend"]="$_UPGRADE_PREV_FRONTEND_IMAGE_ID"
+        ["celery-worker"]="$_UPGRADE_PREV_WORKER_IMAGE_ID"
+        ["celery-beat"]="$_UPGRADE_PREV_BEAT_IMAGE_ID"
+    )
+    local service ref source prev_ref prev_id eff_id failed=false
+    for service in "${services[@]}"; do
+        ref=$(_upgrade_service_image "$service" || true)
+        source=$(_upgrade_service_image_source "$service" || true)
+        prev_ref="${prev_refs[$service]:-}"
+        prev_id="${prev_ids[$service]:-}"
+        if [ -z "$ref" ]; then
+            _upgrade_log "ERROR: image-only rollback refused: effective image reference for ${service} is unavailable after restoring the recorded previous configuration."
+            failed=true
+            continue
+        fi
+        if [ -n "$prev_ref" ] && [ "$ref" != "$prev_ref" ]; then
+            _upgrade_log "ERROR: image-only rollback refused: effective ${service} image ${ref} from ${source:-unknown} does not match recorded previous ${prev_ref}; an overlay still pins candidate digests or the configuration changed after capture."
+            failed=true
+            continue
+        fi
+        if [ -n "$prev_id" ]; then
+            eff_id=$(_upgrade_engine 15 image inspect "$ref" --format '{{.Id}}' 2> /dev/null < /dev/null || true)
+            if [ -n "$eff_id" ] && [ "$eff_id" != "$prev_id" ]; then
+                _upgrade_log "ERROR: image-only rollback refused: effective ${service} image ${ref} from ${source:-unknown} resolves to ${eff_id}, recorded previous image ID is ${prev_id}; an overlay still pins candidate digests or the image tag moved."
+                failed=true
+            fi
+        fi
+    done
+    if $failed; then
+        return 1
+    fi
+    _UPGRADE_ROLLBACK_REFERENCE_VERIFIED=true
+    _upgrade_log "Rollback image agreement verified: effective backend/frontend/worker/Beat references match the recorded previous images."
+    return 0
 }
 
 _upgrade_resolve_releases() {
@@ -954,10 +1821,27 @@ _upgrade_maintenance_clear() {
 
 _upgrade_phase_preflight() {
     step "Upgrade preflight: capturing record and verifying candidate"
-    _upgrade_capture_previous_pins
+    if [ "${_UPGRADE_PREVIOUS_CAPTURED:-false}" != "true" ]; then
+        _upgrade_capture_previous_state
+        if ! _upgrade_snapshot_previous_bundle; then
+            _upgrade_log "ERROR: could not snapshot the previous release overlay/config state into the record."
+            return 1
+        fi
+    elif [ -n "$_UPGRADE_OVERLAY_MANIFEST_PATH" ] || [ -n "$_UPGRADE_CONFIG_MANIFEST_PATH" ]; then
+        if ! _upgrade_verify_record_snapshot; then
+            _upgrade_log "ERROR: recorded previous overlay/config snapshot failed verification; refusing preflight."
+            return 1
+        fi
+    fi
     _upgrade_resolve_releases
-    _upgrade_capture_identities
-    _UPGRADE_PRE_REVISION=$(_upgrade_current_revision)
+    if [ -z "$_UPGRADE_PREV_BACKEND_CONTAINER_ID" ] && [ -z "$_UPGRADE_PREV_BACKEND_REF" ]; then
+        _upgrade_capture_identities
+    fi
+    local current_rev=""
+    current_rev=$(_upgrade_current_revision)
+    if [ -n "$current_rev" ]; then
+        _UPGRADE_PRE_REVISION="$current_rev"
+    fi
     local maint=""
     maint=$(_upgrade_maintenance_value)
     if [ -n "$maint" ]; then
@@ -1291,7 +2175,7 @@ _upgrade_resume_verify() {
     local live=""
     live=$(_upgrade_current_revision)
     case "$_UPGRADE_PHASE" in
-        preflight | stage | drain | barrier | checkpoint)
+        prepared | preflight | stage | drain | barrier | checkpoint)
             if [ -n "$_UPGRADE_PRE_REVISION" ] && [ "$live" != "$_UPGRADE_PRE_REVISION" ]; then
                 _upgrade_resume_mismatch PRE_REVISION "$_UPGRADE_PRE_REVISION" "$live" || failures=$((failures + 1))
             fi
@@ -1339,6 +2223,13 @@ _upgrade_resume_verify() {
             if [ "$observed" != "$_UPGRADE_CHECKPOINT_SHA256" ]; then
                 _upgrade_resume_mismatch CHECKPOINT_SHA256 "$_UPGRADE_CHECKPOINT_SHA256" "$observed" || failures=$((failures + 1))
             fi
+        fi
+    fi
+
+    if [ -n "$_UPGRADE_OVERLAY_MANIFEST_PATH" ] || [ -n "$_UPGRADE_CONFIG_MANIFEST_PATH" ]; then
+        if ! _upgrade_verify_record_snapshot; then
+            _upgrade_log "ERROR: resume mismatch: recorded overlay/config snapshot failed verification."
+            failures=$((failures + 1))
         fi
     fi
 
@@ -1495,10 +2386,26 @@ _upgrade_run_rollback() {
     _UPGRADE_STATUS="running"
     _upgrade_write_state
 
+    if ! _upgrade_rollback_check_schema; then
+        _UPGRADE_STATUS="failed"
+        _upgrade_write_state
+        return 1
+    fi
+    if ! _upgrade_restore_previous_bundle; then
+        _UPGRADE_STATUS="failed"
+        _upgrade_write_state
+        return 1
+    fi
+    if ! _upgrade_rollback_verify_effective_images; then
+        _UPGRADE_STATUS="failed"
+        _upgrade_write_state
+        return 1
+    fi
+    _upgrade_write_state
+
     if ! _upgrade_close_ingress; then
         return 1
     fi
-    _upgrade_apply_pins "$_UPGRADE_TARGET_NUKELAB_VERSION" "$_UPGRADE_TARGET_NUKELAB_IMAGE_TAG" false || return 1
     if _upgrade_backend_running; then
         if ! _upgrade_maintenance_persist "Deployment maintenance"; then
             _upgrade_log "ERROR: could not persist maintenance before rollback stops."
@@ -1521,6 +2428,10 @@ _upgrade_run_rollback() {
         _upgrade_log "ERROR: could not restore previous pins from the record."
         return 1
     fi
+    if [ -n "$_UPGRADE_PREVIOUS_COMPOSE_OVERLAYS" ] && [ "$_UPGRADE_PREVIOUS_COMPOSE_OVERLAYS" != "__UNSET__" ]; then
+        export COMPOSE_OVERLAYS="$_UPGRADE_PREVIOUS_COMPOSE_OVERLAYS"
+    fi
+    _UPGRADE_RENDERED_CONFIG=""
     local rc=0
     _upgrade_doctor_pre "$_UPGRADE_PREVIOUS_RELEASE" || rc=$?
     if [ "$rc" -ne 0 ]; then
@@ -1661,7 +2572,13 @@ _upgrade_run_job() {
     if [ "$mode" = "fresh" ]; then
         _UPGRADE_PHASE="preflight"
         _UPGRADE_STATUS="running"
-        _upgrade_capture_previous_pins
+        if [ "${_UPGRADE_PREVIOUS_CAPTURED:-false}" != "true" ]; then
+            _upgrade_capture_previous_state
+            if ! _upgrade_snapshot_previous_bundle; then
+                _upgrade_log "ERROR: could not snapshot the previous release overlay/config state into the record."
+                return 1
+            fi
+        fi
     fi
     _upgrade_resolve_releases
     _upgrade_write_state
@@ -1681,6 +2598,12 @@ _upgrade_run_job() {
         if [ -z "$_UPGRADE_PREVIOUS_RELEASE" ]; then
             _upgrade_log "ERROR: record $_UPGRADE_RECORD_DIR has no PREVIOUS_RELEASE; cannot roll back."
             _upgrade_fail_job "rollback needs a recorded PREVIOUS_RELEASE"
+            return 1
+        fi
+        if ! _upgrade_rollback_check_schema; then
+            _UPGRADE_STATUS="failed"
+            _upgrade_write_state
+            _upgrade_release_lock
             return 1
         fi
         local saved_phase="$_UPGRADE_PHASE"
@@ -1704,7 +2627,7 @@ _upgrade_run_job() {
             return 1
         fi
         local start_phase="$_UPGRADE_PHASE"
-        if [ -z "$start_phase" ]; then
+        if [ -z "$start_phase" ] || [ "$start_phase" = "prepared" ]; then
             start_phase="preflight"
         fi
         _upgrade_run_forward_from "$start_phase" || rc=$?
@@ -1737,10 +2660,18 @@ _upgrade_launch_detached() {
         die "Another active upgrade record exists; inspect it with './nukelabctl upgrade --status' before starting a new upgrade."
     fi
     if [ "$mode" = "fresh" ]; then
+        if [ -f "$record_dir/state.env" ]; then
+            _upgrade_load_state "$record_dir/state.env" || true
+        fi
         _UPGRADE_PHASE="preflight"
         _UPGRADE_STATUS="running"
-        _UPGRADE_CREATED_UTC="$(_upgrade_now_utc)"
-        _upgrade_capture_previous_pins
+        [ -n "${_UPGRADE_CREATED_UTC:-}" ] || _UPGRADE_CREATED_UTC="$(_upgrade_now_utc)"
+        if [ "${_UPGRADE_PREVIOUS_CAPTURED:-false}" != "true" ]; then
+            _upgrade_capture_previous_state
+            if ! _upgrade_snapshot_previous_bundle; then
+                die "Could not snapshot the previous release overlay/config state into ${record_dir}."
+            fi
+        fi
         _upgrade_resolve_releases
         _upgrade_write_state
     fi
@@ -1814,7 +2745,7 @@ EOF
 
 _upgrade_dry_run() {
     _UPGRADE_RECORD_DIR=""
-    _upgrade_capture_previous_pins
+    _upgrade_capture_previous_state
     _upgrade_resolve_releases
     _upgrade_print_plan
     # Export-only pins: doctor evaluates the candidate without editing the
@@ -1824,13 +2755,69 @@ _upgrade_dry_run() {
     _upgrade_doctor_pre "$_UPGRADE_TARGET_RELEASE" || rc=$?
     if [ "$rc" -ne 0 ]; then
         _upgrade_log "Dry-run preflight failed (live_work=${_UPGRADE_LIVE_WORK_STATE}); no changes were made."
+        _upgrade_log "Hint: to stage without overwriting the previous-release record, run './nukelabctl upgrade --prepare --target-version ${_UPGRADE_TARGET_RELEASE}', stage candidate images with env-override pins/overlays, then './nukelabctl upgrade --resume --record-dir <record>'."
         return 1
     fi
     if ! _upgrade_verify_candidate; then
         _upgrade_log "Dry-run stage verification failed; no changes were made."
+        _upgrade_log "Hint: to stage without overwriting the previous-release record, run './nukelabctl upgrade --prepare --target-version ${_UPGRADE_TARGET_RELEASE}', stage candidate images with env-override pins/overlays, then './nukelabctl upgrade --resume --record-dir <record>'."
         return 1
     fi
     ok "Dry-run complete: preflight and stage verification passed; no changes were made."
+    return 0
+}
+
+_upgrade_prepare() {
+    local record_dir=""
+    if [ -n "$UPGRADE_RECORD_DIR_OPT" ]; then
+        record_dir="$UPGRADE_RECORD_DIR_OPT"
+    elif [ -n "${NUKELAB_UPGRADE_RECORD_DIR:-}" ]; then
+        record_dir="$NUKELAB_UPGRADE_RECORD_DIR"
+    else
+        if [ -n "$UPGRADE_TARGET_VERSION_OPT" ]; then
+            _UPGRADE_TARGET_RELEASE="$UPGRADE_TARGET_VERSION_OPT"
+        else
+            _UPGRADE_TARGET_RELEASE="$(_upgrade_checkout_version)"
+        fi
+        record_dir=$(_upgrade_resolve_new_record_dir)
+    fi
+    if [ -f "$record_dir/state.env" ]; then
+        die "Upgrade record already exists: ${record_dir}; choose a new --record-dir."
+    fi
+    if ! _upgrade_ensure_record_dir "$record_dir"; then
+        die "Could not create upgrade record directory: ${record_dir}"
+    fi
+    _UPGRADE_RECORD_DIR="$record_dir"
+    if ! _upgrade_acquire_lock "$record_dir"; then
+        return 1
+    fi
+    if ! _upgrade_refuse_other_active "$(_upgrade_records_root)"; then
+        _upgrade_release_lock
+        return 1
+    fi
+    _UPGRADE_PHASE="prepared"
+    _UPGRADE_STATUS="prepared"
+    _UPGRADE_MODE="forward"
+    _UPGRADE_CREATED_UTC="$(_upgrade_now_utc)"
+    _upgrade_capture_previous_state
+    if ! _upgrade_snapshot_previous_bundle; then
+        _upgrade_release_lock
+        die "Could not snapshot the previous release overlay/config state into ${record_dir}."
+    fi
+    _upgrade_resolve_releases
+    local rev=""
+    rev=$(_upgrade_current_revision)
+    if [ -n "$rev" ]; then
+        _UPGRADE_PRE_REVISION="$rev"
+    fi
+    if ! _upgrade_write_state; then
+        _upgrade_release_lock
+        die "Could not write upgrade record state in ${record_dir}."
+    fi
+    _upgrade_release_lock
+    ok "Upgrade record prepared: previous=${_UPGRADE_PREVIOUS_RELEASE:-unknown} target=${_UPGRADE_TARGET_RELEASE:-unknown} (record: ${record_dir})"
+    info "Recorded previous release source=${_UPGRADE_PREVIOUS_VERSION_SOURCE:-unknown} env_pins_agree=${_UPGRADE_PREVIOUS_ENV_PINS_AGREE:-unknown} config_files=${_UPGRADE_PREVIOUS_CONFIG_COUNT:-0}"
+    info "Stage the candidate without editing .env first: use process env pins or COMPOSE_OVERLAYS with ./nukelabctl --skip-port-check update, update site overlays only after this capture, then run './nukelabctl upgrade --resume --record-dir ${record_dir}'."
     return 0
 }
 
@@ -1847,6 +2834,9 @@ _upgrade_status() {
     printf 'Status: %s\n' "${_UPGRADE_STATUS:-unknown}"
     printf 'Mode: %s\n' "${_UPGRADE_MODE:-forward}"
     printf 'Previous release: %s\n' "${_UPGRADE_PREVIOUS_RELEASE:-unknown}"
+    printf 'Previous version source: %s\n' "${_UPGRADE_PREVIOUS_VERSION_SOURCE:-unknown}"
+    printf 'Previous env pins agree: %s\n' "${_UPGRADE_PREVIOUS_ENV_PINS_AGREE:-unknown}"
+    printf 'Previous config files recorded: %s\n' "${_UPGRADE_PREVIOUS_CONFIG_COUNT:-0}"
     printf 'Target release: %s\n' "${_UPGRADE_TARGET_RELEASE:-unknown}"
     printf 'Pre-migration revision: %s\n' "${_UPGRADE_PRE_REVISION:-unknown}"
     printf 'Post-migration revision: %s\n' "${_UPGRADE_POST_MIGRATE_REVISION:-unknown}"
@@ -1872,6 +2862,7 @@ parse_upgrade_args() {
     UPGRADE_STATUS=false
     UPGRADE_RESUME=false
     UPGRADE_ROLLBACK=false
+    UPGRADE_PREPARE=false
     UPGRADE_FOREGROUND=false
     UPGRADE_INTERNAL=false
     UPGRADE_RECORD_DIR_OPT=""
@@ -1915,6 +2906,10 @@ parse_upgrade_args() {
                 ;;
             --rollback)
                 UPGRADE_ROLLBACK=true
+                EXTRA_ARGS=("${EXTRA_ARGS[@]:1}")
+                ;;
+            --prepare)
+                UPGRADE_PREPARE=true
                 EXTRA_ARGS=("${EXTRA_ARGS[@]:1}")
                 ;;
             --foreground)
@@ -2040,7 +3035,7 @@ parse_upgrade_args() {
     done
 
     # A bare positional (the dispatcher's TARGET) is a record directory for
-    # --status/--resume/--rollback, or a target version for a fresh run.
+    # --status/--resume/--rollback, or a target version for a fresh/prepare run.
     if [ -n "${TARGET:-}" ] && [ "$TARGET" != "all" ]; then
         if { $UPGRADE_STATUS || $UPGRADE_RESUME || $UPGRADE_ROLLBACK; } && [ -z "$UPGRADE_RECORD_DIR_OPT" ]; then
             UPGRADE_RECORD_DIR_OPT="$TARGET"
@@ -2052,11 +3047,14 @@ parse_upgrade_args() {
         fi
     fi
 
-    if $UPGRADE_STATUS && { $UPGRADE_DRY_RUN || $UPGRADE_RESUME || $UPGRADE_ROLLBACK; }; then
-        die "upgrade --status cannot be combined with --dry-run, --resume, or --rollback"
+    if $UPGRADE_STATUS && { $UPGRADE_DRY_RUN || $UPGRADE_RESUME || $UPGRADE_ROLLBACK || $UPGRADE_PREPARE; }; then
+        die "upgrade --status cannot be combined with --dry-run, --prepare, --resume, or --rollback"
     fi
-    if $UPGRADE_DRY_RUN && { $UPGRADE_RESUME || $UPGRADE_ROLLBACK; }; then
-        die "upgrade --dry-run cannot be combined with --resume or --rollback"
+    if $UPGRADE_DRY_RUN && { $UPGRADE_RESUME || $UPGRADE_ROLLBACK || $UPGRADE_PREPARE; }; then
+        die "upgrade --dry-run cannot be combined with --prepare, --resume, or --rollback"
+    fi
+    if $UPGRADE_PREPARE && { $UPGRADE_RESUME || $UPGRADE_ROLLBACK; }; then
+        die "upgrade --prepare cannot be combined with --resume or --rollback"
     fi
     if $UPGRADE_RESUME && $UPGRADE_ROLLBACK; then
         die "upgrade --resume and --rollback are mutually exclusive"
@@ -2093,6 +3091,10 @@ cmd_upgrade() {
     fi
     if $UPGRADE_DRY_RUN; then
         _upgrade_dry_run
+        return $?
+    fi
+    if $UPGRADE_PREPARE; then
+        _upgrade_prepare
         return $?
     fi
     if $UPGRADE_INTERNAL || $UPGRADE_FOREGROUND; then
@@ -2139,6 +3141,7 @@ help_upgrade() {
     cat <<- EOF
 ${BOLD}Usage:${RESET} ./nukelabctl upgrade [options]
 ${BOLD}       :${RESET} ./nukelabctl upgrade --dry-run [--target-version <ver>]
+${BOLD}       :${RESET} ./nukelabctl upgrade --prepare [--record-dir <dir>] [--target-version <ver>]
 ${BOLD}       :${RESET} ./nukelabctl upgrade --status [--record-dir <dir>]
 ${BOLD}       :${RESET} ./nukelabctl upgrade --resume [--record-dir <dir>]
 ${BOLD}       :${RESET} ./nukelabctl upgrade --rollback [--record-dir <dir>]
@@ -2156,6 +3159,10 @@ opened), stop application services, and keep data services and the record.
 ${BOLD}Options:${RESET}
   --dry-run                 Preflight + stage verification only; print the
                             phase plan and mutate nothing
+  --prepare                 Capture the running previous release identity,
+                            env pins, effective config hashes and overlay
+                            snapshot into a private record before editing
+                            pins/overlays; does not start or stop services
   --status                  Show recorded phase and job.log tail
   --resume                  Re-check agreement with the record (revision,
                             checkpoint hash, data-container IDs), then
@@ -2192,6 +3199,7 @@ ${BOLD}Environment:${RESET}
 
 ${BOLD}Examples:${RESET}
   ./nukelabctl upgrade --dry-run --target-version 2.5.0
+  ./nukelabctl upgrade --prepare --record-dir /var/backups/nukelab/upgrades/2.5.0 --target-version 2.5.0
   ./nukelabctl upgrade --target-version 2.5.0 --previous-version 2.4.1
   ./nukelabctl upgrade --status
   ./nukelabctl upgrade --resume

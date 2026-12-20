@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import func, select
 
 from app.config import settings
-from app.container.driver import ContainerDriverError
+from app.container.driver import ContainerDriver, ContainerDriverError
 from app.models.environment_template import EnvironmentTemplate
 from app.models.gpu_allocation import GpuAllocation
 from app.models.resource_quota import ResourceQuota
@@ -25,7 +25,7 @@ from app.models.user import User
 from app.models.volume import Volume
 from app.models.volume_operation import VolumeOperation
 from app.models.workspace_volume import WorkspaceVolume
-from app.services.server_launch_service import LaunchError
+from app.services.server_launch_service import LaunchError, ServerLaunchService
 from app.services.server_launch_validation import LaunchValidationError
 from app.services.server_lifecycle_service import ServerLifecycleService
 from tests.services.test_server_launch_service import IMAGE_ID, resolve_and_reserve, runtime_driver
@@ -189,6 +189,167 @@ async def test_changed_mutable_template_does_not_replace_captured_revision(
     assert result.revision_id == initial.revision_id and result.generation == 2
     lifecycle.driver.resolve_image.assert_not_awaited()
     lifecycle.driver.pull_image.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_missing_pinned_runtime_image_fails_closed_with_recovery_metadata(
+    db_session, launch_fixture
+):
+    lifecycle, initial = await captured(db_session, launch_fixture)
+    server = await db_session.get(Server, initial.server_id)
+    server.status = "stopped"
+    await db_session.commit()
+    before_updated = server.updated_at
+    lifecycle.driver.image_exists.return_value = False
+    lifecycle.driver.pull_image.reset_mock()
+
+    with pytest.raises(LaunchError) as failure:
+        await lifecycle.start(initial.server_id, owner_id=launch_fixture.owner_id)
+
+    assert failure.value.code == "artifact_missing"
+    assert failure.value.status_code == 409
+    recovery = failure.value.recovery
+    assert recovery is not None
+    assert recovery["environment_id"] == str(launch_fixture.environment_id)
+    assert recovery["environment_name"] == "Launch env"
+    assert recovery["template_active"] is True
+    assert recovery["plan_id"] == str(launch_fixture.plan_id)
+    assert recovery["plan_eligible"] is True
+    assert recovery["can_deploy_current"] is True
+    assert recovery["reason_code"] is None
+    assert recovery["missing_artifacts"] == ["runtime"]
+    assert recovery["runtime_reference"] == "approved:latest"
+    assert recovery["toolchain_reference"] is None
+    assert IMAGE_ID not in repr(recovery)
+    assert recovery["mounts"] == [
+        {
+            "volume_id": initial.mounts[0]["volume_id"],
+            "mount_path": f"/home/{launch_fixture.username}",
+            "mode": "read_write",
+            "available": True,
+        }
+    ]
+    lifecycle.driver.pull_image.assert_not_awaited()
+    refreshed = await db_session.get(Server, initial.server_id, populate_existing=True)
+    assert refreshed.status == "stopped"
+    assert refreshed.updated_at == before_updated
+    assert await db_session.scalar(select(func.count()).select_from(ServerLaunchRecord)) == 1
+    assert await db_session.scalar(select(func.count()).select_from(ServerLaunchOperation)) == 1
+
+
+@pytest.mark.asyncio
+async def test_missing_pinned_toolchain_image_fails_closed_with_recovery_metadata(
+    db_session, launch_fixture
+):
+    tool_image_id = "sha256:" + "c" * 64
+    template = await db_session.get(EnvironmentTemplate, launch_fixture.environment_id)
+    template.tool_image = "tools:latest"
+    await db_session.commit()
+    driver = runtime_driver()
+    base_resolve = driver.resolve_image.side_effect
+    toolchain_identity = {
+        "requested_reference": "tools:latest",
+        "local_id": tool_image_id,
+        "repository_digests": [],
+        "os": "linux",
+        "architecture": "amd64",
+        "registry_verified": False,
+    }
+
+    def resolve(reference):
+        if reference == "tools:latest":
+            return dict(toolchain_identity)
+        return base_resolve(reference)
+
+    driver.resolve_image.side_effect = resolve
+    driver.immutable_toolchain_cache_name = ContainerDriver.immutable_toolchain_cache_name
+    launch = ServerLaunchService(db_session, driver)
+    request = launch_fixture.request()
+    revision_id = await launch.resolve_revision(launch_fixture.owner_id, request)
+    reservation = await launch.reserve(launch_fixture.owner_id, request, revision_id)
+    spawned = spawn_result(reservation.server_id)
+    spawned._observed_toolchain_identity = toolchain_identity
+    launch.spawner.spawn = AsyncMock(return_value=spawned)
+    await launch.provision(reservation)
+
+    lifecycle = ServerLifecycleService(db_session, driver)
+    driver.image_exists.side_effect = lambda reference: reference != tool_image_id
+    with pytest.raises(LaunchError) as failure:
+        await lifecycle.reserve_existing(
+            reservation.server_id,
+            owner_id=launch_fixture.owner_id,
+            action="restart",
+        )
+
+    assert failure.value.code == "artifact_missing"
+    recovery = failure.value.recovery
+    assert recovery is not None
+    assert recovery["missing_artifacts"] == ["toolchain"]
+    assert recovery["runtime_reference"] == "approved:latest"
+    assert recovery["toolchain_reference"] == "tools:latest"
+    assert recovery["can_deploy_current"] is True
+    assert tool_image_id not in repr(recovery)
+    assert IMAGE_ID not in repr(recovery)
+    driver.pull_image.assert_not_awaited()
+    assert await db_session.scalar(select(func.count()).select_from(ServerLaunchRecord)) == 1
+
+
+@pytest.mark.asyncio
+async def test_inactive_template_reports_no_current_deploy_path(db_session, launch_fixture):
+    lifecycle, initial = await captured(db_session, launch_fixture)
+    template = await db_session.get(EnvironmentTemplate, launch_fixture.environment_id)
+    template.is_active = False
+    await db_session.commit()
+
+    with pytest.raises(LaunchError) as failure:
+        await lifecycle.reserve_existing(
+            initial.server_id,
+            owner_id=launch_fixture.owner_id,
+            action="restart",
+        )
+
+    assert failure.value.code == "revision_unavailable"
+    recovery = failure.value.recovery
+    assert recovery is not None
+    assert recovery["environment_id"] == str(launch_fixture.environment_id)
+    assert recovery["template_active"] is False
+    assert recovery["can_deploy_current"] is False
+    assert recovery["reason_code"] == "template_inactive"
+    assert recovery["missing_artifacts"] == []
+    server = await db_session.get(Server, initial.server_id, populate_existing=True)
+    assert server.status == "running"
+    assert await db_session.scalar(select(func.count()).select_from(ServerLaunchRecord)) == 1
+
+
+@pytest.mark.asyncio
+async def test_recovery_metadata_hides_unavailable_volume_id_and_keeps_mount_path(
+    db_session, launch_fixture
+):
+    lifecycle, initial = await captured(db_session, launch_fixture)
+    volume_id = initial.mounts[0]["volume_id"]
+    volume = await db_session.get(Volume, uuid.UUID(volume_id))
+    volume.status = "archived"
+    await db_session.commit()
+    lifecycle.driver.image_exists.return_value = False
+
+    with pytest.raises(LaunchError) as failure:
+        await lifecycle.reserve_existing(
+            initial.server_id,
+            owner_id=launch_fixture.owner_id,
+            action="restart",
+        )
+
+    recovery = failure.value.recovery
+    assert recovery is not None
+    assert recovery["mounts"] == [
+        {
+            "volume_id": None,
+            "mount_path": f"/home/{launch_fixture.username}",
+            "mode": "read_write",
+            "available": False,
+        }
+    ]
+    assert volume_id not in repr(recovery)
 
 
 @pytest.mark.asyncio

@@ -593,6 +593,192 @@ async def test_gpu_stop_start_and_restart_recreate_with_reserved_devices(
 
 
 @pytest.mark.asyncio
+async def test_missing_pinned_image_returns_recovery_and_explicit_new_deploy_uses_current_template(
+    client, user_token, db_session, launch_api, server_api_runtime
+):
+    deployed = await client.post("/api/servers/", headers=auth(user_token), json=launch_api.body())
+    assert deployed.status_code == 200, deployed.text
+    sid = deployed.json()["id"]
+    server = await db_session.get(Server, uuid.UUID(sid))
+    old_image = server.image
+    volume_id = str(server.volume_id)
+    stopped = await client.post(f"/api/servers/{sid}/stop", headers=auth(user_token))
+    assert stopped.status_code == 200, stopped.text
+    server_api_runtime.image_exists.side_effect = lambda reference: reference != old_image
+
+    failed = await client.post(f"/api/servers/{sid}/start", headers=auth(user_token))
+    assert failed.status_code == 409, failed.text
+    detail = failed.json()["detail"]
+    assert detail["code"] == "artifact_missing"
+    recovery = detail["recovery"]
+    assert recovery["environment_id"] == str(launch_api.environment_id)
+    assert recovery["template_active"] is True
+    assert recovery["can_deploy_current"] is True
+    assert recovery["plan_id"] == str(launch_api.plan_id)
+    assert recovery["plan_eligible"] is True
+    assert recovery["missing_artifacts"] == ["runtime"]
+    assert recovery["runtime_reference"] == "approved:latest"
+    assert recovery["mounts"] == [
+        {
+            "volume_id": volume_id,
+            "mount_path": f"/home/{launch_api.username}",
+            "mode": "read_write",
+            "available": True,
+        }
+    ]
+    assert old_image not in failed.text
+    server_api_runtime.pull_image.assert_not_awaited()
+    assert server_api_runtime.create_container.await_count == 1
+    current = await db_session.get(Server, uuid.UUID(sid), populate_existing=True)
+    assert current.status == "stopped"
+    assert (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(ServerLaunchRecord)
+            .where(ServerLaunchRecord.server_id == uuid.UUID(sid))
+        )
+        == 1
+    )
+
+    template = await db_session.get(EnvironmentTemplate, launch_api.environment_id)
+    template.image = "approved:new"
+    await db_session.commit()
+
+    # The old server still fails closed on its pinned revision, never the new tag.
+    still_missing = await client.post(f"/api/servers/{sid}/start", headers=auth(user_token))
+    assert still_missing.status_code == 409
+    assert still_missing.json()["detail"]["code"] == "artifact_missing"
+    assert server_api_runtime.create_container.await_count == 1
+
+    # An explicit new deploy resolves the current template and keeps the data volume.
+    body = launch_api.body("recovered")
+    body["volume_mounts"] = [
+        {
+            "volume_id": volume_id,
+            "mount_path": f"/home/{launch_api.username}",
+            "mode": "read_write",
+        }
+    ]
+    recovered = await client.post("/api/servers/", headers=auth(user_token), json=body)
+    assert recovered.status_code == 200, recovered.text
+    assert recovered.json()["id"] != sid
+    assert server_api_runtime.create_container.await_count == 2
+    assert server_api_runtime.create_container.call_args.kwargs["image"] != old_image
+    old = await db_session.get(Server, uuid.UUID(sid), populate_existing=True)
+    assert old.status == "stopped"
+    assert (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(ServerLaunchRecord)
+            .where(ServerLaunchRecord.server_id == uuid.UUID(sid))
+        )
+        == 1
+    )
+    assert (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(ServerLaunchRecord)
+            .where(ServerLaunchRecord.server_id == uuid.UUID(recovered.json()["id"]))
+        )
+        == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_inactive_template_start_reports_no_deploy_path_without_mutation(
+    client, user_token, db_session, launch_api
+):
+    deployed = await client.post("/api/servers/", headers=auth(user_token), json=launch_api.body())
+    assert deployed.status_code == 200, deployed.text
+    sid = deployed.json()["id"]
+    assert (
+        await client.post(f"/api/servers/{sid}/stop", headers=auth(user_token))
+    ).status_code == 200
+    template = await db_session.get(EnvironmentTemplate, launch_api.environment_id)
+    template.is_active = False
+    await db_session.commit()
+
+    failed = await client.post(f"/api/servers/{sid}/start", headers=auth(user_token))
+    assert failed.status_code == 409, failed.text
+    detail = failed.json()["detail"]
+    assert detail["code"] == "revision_unavailable"
+    assert detail["recovery"]["template_active"] is False
+    assert detail["recovery"]["can_deploy_current"] is False
+    assert detail["recovery"]["reason_code"] == "template_inactive"
+    current = await db_session.get(Server, uuid.UUID(sid), populate_existing=True)
+    assert current.status == "stopped"
+    assert (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(ServerLaunchRecord)
+            .where(ServerLaunchRecord.server_id == uuid.UUID(sid))
+        )
+        == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_recovery_metadata_marks_unavailable_volume_and_foreign_deploy_fails_closed(
+    client, user_token, admin_user, db_session, launch_api, server_api_runtime
+):
+    foreign_owner_id = admin_user.id
+    deployed = await client.post("/api/servers/", headers=auth(user_token), json=launch_api.body())
+    assert deployed.status_code == 200, deployed.text
+    sid = deployed.json()["id"]
+    assert (
+        await client.post(f"/api/servers/{sid}/stop", headers=auth(user_token))
+    ).status_code == 200
+    server = await db_session.get(Server, uuid.UUID(sid))
+    old_image = server.image
+    volume = await db_session.get(Volume, server.volume_id)
+    volume.status = "archived"
+    await db_session.commit()
+    server_api_runtime.image_exists.side_effect = lambda reference: reference != old_image
+
+    failed = await client.post(f"/api/servers/{sid}/start", headers=auth(user_token))
+    assert failed.status_code == 409, failed.text
+    recovery = failed.json()["detail"]["recovery"]
+    assert recovery["mounts"] == [
+        {
+            "volume_id": None,
+            "mount_path": f"/home/{launch_api.username}",
+            "mode": "read_write",
+            "available": False,
+        }
+    ]
+    assert str(volume.id) not in failed.text
+
+    foreign_volume = Volume(
+        id=uuid.uuid4(),
+        name="foreign-volume",
+        display_name="Foreign volume",
+        owner_id=foreign_owner_id,
+        visibility="private",
+        status="active",
+        size_bytes=0,
+        max_size_bytes=1024**3,
+    )
+    db_session.add(foreign_volume)
+    await db_session.commit()
+    server_api_runtime.image_exists.side_effect = None
+    server_api_runtime.image_exists.return_value = True
+    body = launch_api.body("foreign-volume-launch")
+    body["volume_mounts"] = [
+        {
+            "volume_id": str(foreign_volume.id),
+            "mount_path": f"/home/{launch_api.username}",
+            "mode": "read_write",
+        }
+    ]
+    before = await db_session.scalar(select(func.count()).select_from(Server))
+    rejected = await client.post("/api/servers/", headers=auth(user_token), json=body)
+    assert rejected.status_code == 403
+    assert rejected.json()["detail"]["code"] == "volume_unavailable"
+    assert await db_session.scalar(select(func.count()).select_from(Server)) == before
+    assert server_api_runtime.create_container.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_stop_reconciles_actual_usage_and_quota_once(
     client, user_token, db_session, launch_api
 ):

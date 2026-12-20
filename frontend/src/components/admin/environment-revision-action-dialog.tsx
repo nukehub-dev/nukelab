@@ -6,6 +6,7 @@ import { AlertTriangle, Ban, ShieldCheck } from 'lucide-react'
 import {
   canSubmitRevisionAction,
   REVISION_REASON_MAX_LENGTH,
+  revisionArtifactStatus,
   revisionPortabilityLabel,
   revisionReasonValidationError,
   shortRevisionId,
@@ -99,13 +100,23 @@ export function EnvironmentRevisionActionDialog({
         </DialogHeader>
 
         {revision && !verifying && (
-          <div className="mt-4 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-            <span className="rounded-full border border-border/50 bg-muted/50 px-2 py-0.5">
-              {revisionPortabilityLabel(revision.portability)}
-            </span>
-            <code className="rounded-md bg-muted/50 px-1.5 py-0.5 font-mono text-[11px]">
-              {revision.id}
-            </code>
+          <div className="mt-4 space-y-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+              <span className="rounded-full border border-border/50 bg-muted/50 px-2 py-0.5">
+                {revisionPortabilityLabel(revision.portability)}
+              </span>
+              <code className="rounded-md bg-muted/50 px-1.5 py-0.5 font-mono text-[11px]">
+                {revision.id}
+              </code>
+            </div>
+            {(revisionArtifactStatus(revision) === 'missing' ||
+              revisionArtifactStatus(revision) === 'unavailable') && (
+              <p className="rounded-lg border border-amber-500/25 bg-amber-500/10 p-2.5 text-xs text-amber-200">
+                Local artifacts for this revision are missing or unavailable. Revoking blocks new
+                selections and preserves history; existing pinned servers will fail closed until
+                recreated from the current environment.
+              </p>
+            )}
           </div>
         )}
 

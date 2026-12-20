@@ -27,7 +27,13 @@ import {
   useProvenanceCapabilities,
   useServerProvenance,
 } from '../../hooks/use-server-provenance'
-import { provenanceErrorMessage, recreationReason } from '../../lib/server-provenance'
+import {
+  artifactRecoveryInfo,
+  missingArtifactLabels,
+  provenanceErrorMessage,
+  recoveryReasonLabel,
+  recreationReason,
+} from '../../lib/server-provenance'
 import { cn, formatDate } from '../../lib/utils'
 import { PERMISSIONS, useAuthStore } from '../../stores/auth-store'
 import type { Server } from '../../types/api'
@@ -48,6 +54,139 @@ const toneClasses: Record<Tone, string> = {
 
 function copyText(value: string) {
   return navigator.clipboard?.writeText(value) ?? Promise.reject(new Error('Copy unavailable'))
+}
+
+export interface EnvironmentRecoveryNoticeProps {
+  error: unknown
+  onDeployCurrent?: () => void
+  onDismiss?: () => void
+}
+
+/**
+ * Actionable missing-artifact explanation from a typed launch error. The
+ * pinned revision is never substituted; recovery offers a deliberate new
+ * server from the current template with normal validation left in place.
+ */
+export function EnvironmentRecoveryNotice({
+  error,
+  onDeployCurrent,
+  onDismiss,
+}: EnvironmentRecoveryNoticeProps) {
+  const info = artifactRecoveryInfo(error)
+  if (!info) return null
+  const { code, recovery } = info
+  const missing = missingArtifactLabels(recovery)
+  const references = [
+    recovery.missing_artifacts.includes('runtime') && recovery.runtime_reference
+      ? recovery.runtime_reference
+      : null,
+    recovery.missing_artifacts.includes('toolchain') && recovery.toolchain_reference
+      ? recovery.toolchain_reference
+      : null,
+  ].filter((value): value is string => Boolean(value))
+  const unavailableMounts = recovery.mounts.filter((mount) => !mount.available).length
+  const templateUnavailable =
+    recovery.reason_code === 'template_inactive' || recovery.reason_code === 'template_unavailable'
+  const title = templateUnavailable
+    ? 'Environment template unavailable'
+    : code === 'artifact_missing'
+      ? 'Environment image missing locally'
+      : code === 'artifact_unavailable'
+        ? 'Environment image temporarily unavailable'
+        : 'Environment revision unavailable'
+
+  return (
+    <section
+      role="alert"
+      data-testid="artifact-recovery-notice"
+      className="bubble space-y-3 border-amber-500/25 bg-amber-500/5 p-5"
+    >
+      <div className="flex items-start gap-3">
+        <div className="shrink-0 rounded-xl bg-amber-500/10 p-2.5 text-amber-400">
+          <AlertTriangle className="h-5 w-5" />
+        </div>
+        <div className="min-w-0 flex-1 space-y-2">
+          <h3 className="text-base font-semibold">{title}</h3>
+          <div className="space-y-1.5 text-sm text-muted-foreground">
+            {missing.length > 0 ? (
+              <p>
+                {missing.join(' and ')} for this server’s pinned approved revision{' '}
+                {missing.length === 1 ? 'is' : 'are'} not available locally.
+              </p>
+            ) : (
+              <p>
+                {templateUnavailable
+                  ? recoveryReasonLabel(recovery.reason_code)
+                  : 'A required environment image is not available locally.'}
+              </p>
+            )}
+            {references.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {references.map((reference) => (
+                  <code
+                    key={reference}
+                    className="max-w-full truncate rounded-md border border-border/50 bg-background/40 px-1.5 py-0.5 font-mono text-[11px] text-foreground/90"
+                  >
+                    {reference}
+                  </code>
+                ))}
+              </div>
+            )}
+            <p>
+              NukeLab never substitutes a newer image for a pinned revision. Existing launch history
+              is unchanged.
+            </p>
+            {recovery.template_active ? (
+              <p>
+                {recovery.environment_name ? (
+                  <>
+                    The environment template{' '}
+                    <span className="font-medium">{recovery.environment_name}</span> is still
+                    active.
+                  </>
+                ) : (
+                  'The owning environment template is still active.'
+                )}
+              </p>
+            ) : (
+              <p>{recoveryReasonLabel(recovery.reason_code)}</p>
+            )}
+            {unavailableMounts > 0 && (
+              <p>
+                {unavailableMounts} existing data mount
+                {unavailableMounts === 1 ? ' is' : 's are'} unavailable to this account.{' '}
+                {unavailableMounts === 1
+                  ? 'Its mount path stays preserved for a current or fresh volume choice.'
+                  : 'Their mount paths stay preserved for current or fresh volume choices.'}
+              </p>
+            )}
+            {!recovery.can_deploy_current && (
+              <p>
+                A new server cannot be deployed from the current environment right now.{' '}
+                {recoveryReasonLabel(recovery.reason_code)}
+              </p>
+            )}
+            {recovery.can_deploy_current && !onDeployCurrent && (
+              <p>Open Deploy new server to continue from the current environment.</p>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {recovery.can_deploy_current && onDeployCurrent && (
+              <Button type="button" size="sm" onClick={onDeployCurrent}>
+                <RotateCcw className="h-3.5 w-3.5" />
+                Deploy new server from current environment
+              </Button>
+            )}
+            {onDismiss && (
+              <Button type="button" size="sm" variant="ghost" onClick={onDismiss}>
+                Dismiss
+              </Button>
+            )}
+          </div>
+        </div>
+      </div>
+    </section>
+  )
 }
 
 function MetadataCard({

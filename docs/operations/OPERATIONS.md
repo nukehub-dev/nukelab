@@ -696,6 +696,110 @@ For an ad-hoc local inventory, `./nukelabctl security --sbom` writes CycloneDX
 SBOMs under `backend/reports/security/sbom/`; that path is separate from the
 deterministic release artifacts.
 
+## 14. Storage visibility, cleanup, and orphan reporting
+
+`./nukelabctl storage` is a read-only report of where host and container-engine
+storage goes. It never pulls, prunes, starts/stops containers, or writes state,
+and it never prints environment values, credentials, owner identifiers, or
+container mounts. `./nukelabctl storage --json` emits the same report as JSON
+for monitoring.
+
+The report covers:
+
+- Filesystem usage for the project directory, `/data` when present,
+  `VOLUME_STORAGE_PATH` when set, and the active engine data-root.
+- Engine system breakdown (`Images`, `Containers`, `Local Volumes`, and
+  `Build Cache`) including the builder cache size. Docker's `reclaimable`
+  value is shown as advisory only; it is not permission to delete anything.
+- Image classes: running service images, current-release images, previous
+  release rollback images, environment template images, approved environment
+  revision images, old tags, dangling images, and other images.
+- Database-backed NukeLab volume totals (recorded usage and quota, including
+  volumes without a quota), the largest volumes, last-mounted age, and whether
+  a volume is dormant (`NUKELAB_STORAGE_DORMANT_DAYS`, default 30).
+- NukeLab-labeled containers and volumes whose server, job, launch, or volume
+  IDs have no database record. Orphan detection requires database metadata and
+  is report-only here.
+
+### 14.1 Storage matrix and protection rules
+
+Treat Docker's "unused" and "reclaimable" labels as advisory only. NukeLab
+classifies and protects resources before any cleanup:
+
+| Resource | Examples | Cleanup policy |
+|---|---|---|
+| NukeLab user volume data | Named volumes in the `volumes` table with `nukelab.volume.id`/`nukelab.managed` labels; shared/workspace user volumes | Protected; never automatically deleted. Owners/admins decide deletions in the application after reviewing usage and recovery state. |
+| Shared compose/monitoring volumes | `com.docker.compose.project`-labeled volumes such as Postgres, uploads, secrets, Let's Encrypt, and monitoring data | Protected; never removed by `clean`. |
+| Environment template and approved revision images | Local `nukelab-environment-*`/`nukelab-workspace*`/site environment images and images recorded by `environment_templates`/`environment_revisions` | Protected; retain local-only artifacts needed to recreate servers. |
+| Running service and current-release images | Images used by running containers and the active NukeLab release/orchestration tags | Protected. |
+| Previous-release rollback images | NukeLab application images with release version tags other than the active version | Protected; keep verified rollback references available. |
+| Toolchain caches | `nukelab.toolchain.*` / `nukelab-toolchain-*` cache volumes and their source images | Protected; immutable/shared caches are not garbage-collected automatically. |
+| Builder cache and disposable dangling images | Engine build cache and untagged images not referenced by containers or database revision records | Reclaimable only through explicit `clean` scopes after protected-resource checks. |
+| Old tags and orphans | Unprotected old NukeLab tags; NukeLab-labeled containers/volumes with no DB record and no live/recovery reference | Opt-in scopes only, with database metadata available and explicit confirmation. |
+| Logs, overlay layers, and sparse files | `/var/log`, engine container logs, overlay2, and sparse image/container metadata files | Operator-managed; logical `du` sizes may be much larger than allocated disk space. |
+
+### 14.2 Safe cleanup
+
+Preview first; `--dry-run` prints the exact removal plan and changes nothing.
+Protected images and volumes are never listed for removal.
+
+```bash
+# Safe default: stopped NukeLab service containers, engine builder cache, and
+# unprotected/unused dangling images. No volumes are touched.
+./nukelabctl clean --dry-run
+./nukelabctl clean              # applies the default plan after confirmation
+
+# Apply only the builder-cache scope without a prompt
+./nukelabctl clean --scope build-cache --yes
+
+# Individual opt-in scopes (repeatable or comma-separated)
+./nukelabctl clean --scope dangling-images --dry-run
+./nukelabctl clean --scope old-tags --dry-run
+./nukelabctl clean --scope orphans --dry-run
+```
+
+Every destructive run prints the plan and requires typing `yes` unless `--yes`
+is supplied. `dangling-images`, `old-tags`, and `orphans` require reachable
+database metadata so approved revisions and user volumes can be verified; they
+fail closed when the database is unavailable. Never use
+`docker system prune -a --volumes`, `docker volume prune`, or
+`docker image prune -a`: those commands ignore NukeLab labels, database
+records, environment templates, and rollback/recovery references and can
+destroy user data or images required to recreate servers. Do not delete
+volumes by hand to reclaim space; review dormant volumes in
+`./nukelabctl storage` (and the owner's volume view), confirm no server, job,
+backup, or recovery operation needs the data, and remove them through the
+supported volume workflow.
+
+For logs, review usage before removing anything; optional journal cleanup is
+operator-approved and separate from NukeLab data:
+
+```bash
+journalctl --disk-usage
+sudo journalctl --vacuum-time=14d   # or: --vacuum-size=500M
+```
+
+Sparse files and overlay layers can make apparent sizes differ substantially
+from allocated disk usage; trust filesystem `used`/`available` values from the
+storage report before deciding what to reclaim. Default `./nukelabctl doctor`
+warns when the project filesystem has less than 5 GB free, and
+`./nukelabctl doctor --post-upgrade` verifies the deployed stack read-only; run
+it after production cleanup to confirm the deployment remains green.
+
+### 14.3 Orphan detection and remediation
+
+`storage` and `clean --scope orphans --dry-run` report NukeLab-labeled
+containers and volumes whose server, job, launch, or volume IDs are absent
+from the database. The default is report-only. Explicit cleanup requires
+`--scope orphans` plus confirmation (or `--yes` for scripts), and only removes
+stopped orphan containers and orphan volumes not in use by a non-orphan
+container; running orphans, in-use orphan volumes, and recovery-referenced
+resources remain report-only. Before confirming, inspect
+`Administration → Recovery Operations` (`/admin/operations`) to verify no
+recovery row needs the resource; never delete containers, volumes, or journal
+rows that protect `recovery_required` work. If the database is stopped or
+unreachable, orphan detection reports unavailable and cleanup refuses to run.
+
 ## Retaining captured environment artifacts
 
 Environment exports describe approved artifacts and logical data mounts; they do

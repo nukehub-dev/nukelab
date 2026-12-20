@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2023-2026 NukeHub Developers
 // SPDX-License-Identifier: BSD-2-Clause
 
+import type { ArtifactRecoveryMetadata } from './api'
+import { isServerPlan } from './plan-availability'
+import type { Environment, Plan, Server } from '../types/api'
 import type { Volume } from '../hooks/use-volumes'
 import type { ExplicitVolumeBinding, VolumeRequirement } from '../types/server-provenance'
 
@@ -71,7 +74,11 @@ const errors: Record<string, string> = {
   source_not_owned: 'Recreation from a launch is available only to its owner.',
   revision_unavailable: 'The approved environment revision is unavailable or has been revoked.',
   artifact_missing:
-    'A captured image is unavailable. This environment cannot be substituted with a newer image.',
+    'A captured environment image is missing locally. NukeLab never substitutes a newer image; deploy a new server from the current environment instead.',
+  artifact_unavailable:
+    'A captured environment image is temporarily unavailable. Try again shortly or deploy from the current environment.',
+  artifact_mismatch:
+    'The captured image does not match its approved identity. NukeLab never substitutes a different image.',
   permission_revoked: 'You no longer have access to this approved environment.',
   unsupported_manifest: 'This environment file version is not supported.',
   volume_bindings_mismatch:
@@ -94,4 +101,136 @@ export function recreationReason(code: string | null): string {
   return code && errors[code]
     ? errors[code]
     : 'Recreation is unavailable under the current environment permissions.'
+}
+
+const RECOVERY_ERROR_CODES = new Set([
+  'artifact_missing',
+  'artifact_unavailable',
+  'artifact_mismatch',
+  'revision_unavailable',
+])
+
+export interface ArtifactRecoveryInfo {
+  code: string
+  recovery: ArtifactRecoveryMetadata
+}
+
+/** Extract server-supplied recovery hints only for bounded artifact failure codes. */
+export function artifactRecoveryInfo(error: unknown): ArtifactRecoveryInfo | null {
+  if (!error || typeof error !== 'object') return null
+  const candidate = error as {
+    code?: unknown
+    recovery?: ArtifactRecoveryMetadata
+  }
+  if (typeof candidate.code !== 'string' || !RECOVERY_ERROR_CODES.has(candidate.code)) return null
+  if (!candidate.recovery || typeof candidate.recovery !== 'object') return null
+  return { code: candidate.code, recovery: candidate.recovery }
+}
+
+export function recoveryReasonLabel(reason: string | null | undefined): string {
+  switch (reason) {
+    case 'template_inactive':
+      return 'The environment template is inactive.'
+    case 'template_unavailable':
+      return 'The environment template no longer exists.'
+    case 'environment_unavailable':
+      return 'The current environment is not available to this account.'
+    case 'permission_revoked':
+      return 'You no longer have permission to deploy from this environment.'
+    case 'plan_unavailable':
+      return 'The previous plan is no longer available.'
+    default:
+      return 'A new server cannot be deployed from the current environment right now.'
+  }
+}
+
+export function missingArtifactLabels(recovery: ArtifactRecoveryMetadata): string[] {
+  return recovery.missing_artifacts.map((kind) =>
+    kind === 'toolchain' ? 'Toolchain image' : 'Runtime image'
+  )
+}
+
+export interface RecoveryDeployPrefill {
+  name: string
+  plan_id?: string
+  environment_id?: string
+  volume_mounts: Array<{
+    volume_id: string
+    mount_path: string
+    mode: 'read_only' | 'read_write'
+    max_size_bytes?: number | null
+  }>
+  recoveryNotice: string
+}
+
+/**
+ * Build deliberate deploy-dialog defaults from recovery metadata, the current
+ * catalogs, and the source server's mounts. Invalid/foreign volume IDs are
+ * dropped while their container paths and modes stay visible for review.
+ */
+export function buildRecoveryDeployPrefill({
+  recovery,
+  server,
+  plans,
+  environments,
+  volumes,
+}: {
+  recovery: ArtifactRecoveryMetadata
+  server?: Server | null
+  plans: Plan[]
+  environments: Environment[]
+  volumes: Volume[]
+}): RecoveryDeployPrefill | null {
+  if (!recovery.can_deploy_current || !recovery.environment_id) return null
+  const serverPlans = plans.filter((plan) => isServerPlan(plan) && plan.is_active)
+  const eligibleEnvironments = environments.filter((environment) => environment.is_active)
+  const environment = eligibleEnvironments.find((item) => item.id === recovery.environment_id)
+  if (environments.length > 0 && !environment) return null
+  if (environments.length === 0 && !recovery.template_active) return null
+  const environmentId = environment?.id ?? recovery.environment_id
+  if (!environmentId) return null
+
+  const planId =
+    recovery.plan_eligible &&
+    recovery.plan_id &&
+    (plans.length === 0 || serverPlans.some((plan) => plan.id === recovery.plan_id))
+      ? recovery.plan_id
+      : undefined
+
+  const activeVolumeIds = new Set(
+    volumes.filter((volume) => volume.status === 'active').map((volume) => volume.id)
+  )
+  const sourceMounts = recovery.mounts.length
+    ? recovery.mounts
+    : (server?.volume_mounts ?? []).map((mount) => ({
+        volume_id: mount.volume_id,
+        mount_path: mount.mount_path,
+        mode: mount.mode,
+        available: activeVolumeIds.has(mount.volume_id),
+      }))
+  const mounts: RecoveryDeployPrefill['volume_mounts'] = sourceMounts.slice(0, 32).map((mount) => {
+    const mode: 'read_only' | 'read_write' = mount.mode === 'read_only' ? 'read_only' : 'read_write'
+    const volumeId =
+      mount.available !== false &&
+      mount.volume_id &&
+      (volumes.length === 0 || activeVolumeIds.has(mount.volume_id))
+        ? mount.volume_id
+        : ''
+    return {
+      volume_id: volumeId,
+      mount_path: mount.mount_path,
+      mode,
+    }
+  })
+  const unavailableCount = mounts.filter((mount) => !mount.volume_id).length
+  const recoveryNotice = unavailableCount
+    ? 'Deploying a new server from the current environment. The previous server and its launch history stay unchanged. Unavailable existing volumes are not preselected; their mount paths are preserved and you can choose a current or fresh volume.'
+    : 'Deploying a new server from the current environment. The previous server and its launch history stay unchanged. Choose a new name and review the current plan and volumes before deploying.'
+  return {
+    name: '',
+    plan_id: planId,
+    environment_id: environmentId,
+    volume_mounts: mounts,
+    recoveryNotice,
+  }
 }

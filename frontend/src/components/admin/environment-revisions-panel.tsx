@@ -4,6 +4,7 @@
 import { useState } from 'react'
 import { AlertTriangle, Inbox, RefreshCw, Search, ShieldCheck } from 'lucide-react'
 import {
+  countRevisionsWithMissingArtifacts,
   environmentRevisionAccess,
   environmentRevisionErrorInfo,
   environmentRevisionFilterCounts,
@@ -185,6 +186,7 @@ export function EnvironmentRevisionsPanel({
 
   const revisions = revisionsQuery.data?.items ?? []
   const counts = environmentRevisionFilterCounts(revisions)
+  const missingArtifactCount = countRevisionsWithMissingArtifacts(revisions)
   const filteredRevisions = filterEnvironmentRevisions(revisions, { filter, query: search })
   const filtersActive = filter !== 'all' || search.trim() !== ''
   const clearFilters = () => {
@@ -315,6 +317,14 @@ export function EnvironmentRevisionsPanel({
                 <span className="rounded-full border border-red-500/20 bg-red-500/10 px-2 py-0.5 text-red-400">
                   Revoked {counts.revoked}
                 </span>
+                {missingArtifactCount > 0 && (
+                  <span
+                    data-testid="revision-missing-artifacts-count"
+                    className="rounded-full border border-amber-500/20 bg-amber-500/10 px-2 py-0.5 text-amber-300"
+                  >
+                    Artifacts missing or unavailable {missingArtifactCount}
+                  </span>
+                )}
                 <span className="text-muted-foreground">On this page</span>
               </div>
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -387,6 +397,30 @@ export function EnvironmentRevisionsPanel({
                       {revisions.length === 1 ? '' : 's'}. Server pagination is unchanged.
                     </p>
                   )}
+                </div>
+              )}
+
+              {missingArtifactCount > 0 && (
+                <div
+                  data-testid="revision-missing-artifacts-notice"
+                  className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200"
+                >
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <div className="space-y-1">
+                      <p className="font-medium">
+                        {missingArtifactCount} revision
+                        {missingArtifactCount === 1 ? '' : 's'} on this page reference local images
+                        missing or unavailable on this runtime
+                      </p>
+                      <p>
+                        Existing servers keep their pinned approved revision and fail closed until a
+                        new server is deployed from the current environment. Revoke obsolete
+                        revisions before removing old images; revoking does not stop running servers
+                        or rewrite launch history.
+                      </p>
+                    </div>
+                  </div>
                 </div>
               )}
 

@@ -9,6 +9,7 @@ outcomes retain starting reservations and mount intents for explicit reconciliat
 """
 
 import logging
+import re
 import uuid
 from contextlib import nullcontext
 from copy import deepcopy
@@ -24,6 +25,7 @@ from app.container.spawner import ServerSpawner
 from app.core.permissions import Permission
 from app.core.security import has_permission
 from app.core.time_utils import utc_now
+from app.models.environment_revision import EnvironmentRevision
 from app.models.environment_template import EnvironmentTemplate
 from app.models.gpu_allocation import GpuAllocation
 from app.models.server import Server
@@ -47,6 +49,7 @@ from app.services.admission_service import acquire_admission_lock
 from app.services.credit_hold_service import CreditHoldService
 from app.services.environment_revision_service import (
     EnvironmentRevisionService,
+    RevisionUnavailable,
     fingerprint,
     template_configuration,
 )
@@ -82,10 +85,52 @@ from app.services.worker_heartbeat import current_executor_id
 logger = logging.getLogger(__name__)
 
 
+ARTIFACT_ERROR_CODES = frozenset({"artifact_missing", "artifact_unavailable", "artifact_mismatch"})
+_SAFE_RECOVERY_REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]*(?:@sha256:[a-f0-9]{64})?\Z")
+_SAFE_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+_MAX_RECOVERY_MOUNTS = 32
+_MAX_RECOVERY_NAME = 200
+_MAX_RECOVERY_REFERENCE = 500
+
+
+def safe_artifact_reference(identity: object) -> str | None:
+    """Return the approved requested reference without local IDs or host paths."""
+    if not isinstance(identity, dict):
+        return None
+    reference = identity.get("requested_reference")
+    if not isinstance(reference, str) or not reference:
+        return None
+    if (
+        len(reference) > _MAX_RECOVERY_REFERENCE
+        or reference.startswith("sha256:")
+        or "://" in reference
+        or _SAFE_CONTROL_CHARS.search(reference)
+        or _SAFE_RECOVERY_REFERENCE.fullmatch(reference) is None
+    ):
+        return None
+    return reference
+
+
+def _safe_recovery_text(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or _SAFE_CONTROL_CHARS.search(text):
+        return None
+    return text[:_MAX_RECOVERY_NAME]
+
+
 class LaunchError(ValueError):
-    def __init__(self, code: str, status_code: int = 409):
+    def __init__(
+        self,
+        code: str,
+        status_code: int = 409,
+        *,
+        recovery: dict | None = None,
+    ):
         self.code = code
         self.status_code = status_code
+        self.recovery = recovery
         super().__init__(code)
 
 
@@ -378,9 +423,302 @@ class ServerLaunchService:
     def _image_driver_error(error: ContainerDriverError) -> LaunchError:
         """Map local image/driver failures to a truthful launch error code."""
         code = getattr(error, "code", None)
-        if code not in {"artifact_missing", "artifact_unavailable", "artifact_mismatch"}:
+        if code not in ARTIFACT_ERROR_CODES:
             code = "artifact_unavailable"
         return LaunchError(code, 503)
+
+    async def _artifact_recovery_metadata(
+        self,
+        owner_id: uuid.UUID,
+        revision_id: uuid.UUID | None,
+        *,
+        template_id: uuid.UUID | None = None,
+        plan_id: uuid.UUID | None = None,
+        server_id: uuid.UUID | None = None,
+        missing_artifacts=(),
+    ) -> dict:
+        """Build bounded, non-sensitive recovery context for artifact failures."""
+        await self._clear_read_transaction()
+        async with self.db.begin():
+            owner = await self.db.get(User, owner_id, populate_existing=True)
+            revision = (
+                await self.db.get(EnvironmentRevision, revision_id, populate_existing=True)
+                if revision_id is not None
+                else None
+            )
+            resolved_template_id = revision.template_id if revision is not None else template_id
+            template = (
+                await self.db.get(EnvironmentTemplate, resolved_template_id, populate_existing=True)
+                if resolved_template_id is not None
+                else None
+            )
+            plan = (
+                await self.db.get(ServerPlan, plan_id, populate_existing=True)
+                if plan_id is not None
+                else None
+            )
+            owner_can_write = bool(
+                owner is not None and has_permission(owner, Permission.SERVERS_WRITE_OWN)
+            )
+            template_active = bool(template is not None and template.is_active)
+            environment_usable = False
+            if template is not None and template_active and owner is not None:
+                environment_usable = await EnvironmentService(self.db).can_user_use_env(
+                    str(template.id), owner.role
+                )
+            plan_eligible = False
+            if plan is not None and owner is not None and owner_can_write:
+                plans = PlanService(self.db)
+                plan_eligible = bool(
+                    await plans.get_server_enabled_plan(plan.id) is not None
+                    and await plans.can_user_use_plan(str(plan.id), owner.role, str(owner.id))
+                )
+            can_deploy_current = bool(
+                template is not None and template_active and environment_usable and owner_can_write
+            )
+            reason_code = None
+            if template is None:
+                reason_code = "template_unavailable"
+            elif not template_active:
+                reason_code = "template_inactive"
+            elif not environment_usable:
+                reason_code = "environment_unavailable"
+            elif not owner_can_write:
+                reason_code = "permission_revoked"
+            requested_missing = {
+                value for value in missing_artifacts if value in ("runtime", "toolchain")
+            }
+            mounts = []
+            if server_id is not None:
+                mounts = await self._recovery_mounts(server_id, owner_id, owner)
+            return {
+                "revision_id": str(revision.id) if revision is not None else None,
+                "environment_id": str(resolved_template_id)
+                if resolved_template_id is not None
+                else None,
+                "environment_name": _safe_recovery_text(template.name)
+                if template is not None
+                else None,
+                "template_active": template_active,
+                "plan_id": str(plan.id) if plan is not None else None,
+                "plan_eligible": plan_eligible,
+                "can_deploy_current": can_deploy_current,
+                "reason_code": reason_code,
+                "missing_artifacts": [
+                    kind for kind in ("runtime", "toolchain") if kind in requested_missing
+                ],
+                "runtime_reference": safe_artifact_reference(revision.runtime_identity)
+                if revision is not None
+                else None,
+                "toolchain_reference": safe_artifact_reference(revision.toolchain_identity)
+                if revision is not None and revision.toolchain_identity is not None
+                else None,
+                "mounts": mounts,
+            }
+
+    async def _safe_recovery_metadata(
+        self,
+        owner_id: uuid.UUID,
+        revision_id: uuid.UUID | None,
+        *,
+        template_id: uuid.UUID | None = None,
+        plan_id: uuid.UUID | None = None,
+        server_id: uuid.UUID | None = None,
+        missing_artifacts=(),
+    ) -> dict | None:
+        try:
+            return await self._artifact_recovery_metadata(
+                owner_id,
+                revision_id,
+                template_id=template_id,
+                plan_id=plan_id,
+                server_id=server_id,
+                missing_artifacts=missing_artifacts,
+            )
+        except Exception:
+            logger.exception("Could not build artifact recovery metadata")
+            return None
+
+    async def _recovery_mounts(
+        self, server_id: uuid.UUID, owner_id: uuid.UUID, owner: User | None
+    ) -> list[dict]:
+        from app.services.volume_access_service import VolumeAccessService
+
+        server = await self.db.get(Server, server_id, populate_existing=True)
+        if server is None:
+            return []
+        rows = (
+            await self.db.scalars(
+                select(ServerVolume)
+                .where(ServerVolume.server_id == server_id)
+                .order_by(ServerVolume.is_primary.desc(), ServerVolume.volume_id)
+            )
+        ).all()
+        raw_mounts = [
+            {
+                "volume_id": row.volume_id,
+                "mount_path": row.mount_path,
+                "mode": row.mode,
+            }
+            for row in rows
+        ]
+        if not raw_mounts and server.volume_id:
+            username = owner.username if owner is not None else settings.container_user
+            raw_mounts = [
+                {
+                    "volume_id": server.volume_id,
+                    "mount_path": f"/home/{username}",
+                    "mode": server.volume_mode or "read_write",
+                }
+            ]
+        access = VolumeAccessService(self.db)
+        mounts = []
+        for entry in raw_mounts[:_MAX_RECOVERY_MOUNTS]:
+            mount_path = entry["mount_path"]
+            if (
+                not isinstance(mount_path, str)
+                or not mount_path
+                or len(mount_path) > _MAX_RECOVERY_REFERENCE
+                or _SAFE_CONTROL_CHARS.search(mount_path)
+            ):
+                continue
+            mode = entry["mode"] if entry["mode"] in ("read_only", "read_write") else "read_write"
+            volume_id = entry["volume_id"]
+            volume = await self.db.get(Volume, volume_id, populate_existing=True)
+            available = False
+            if volume is not None and volume.status == "active":
+                available = await access.can_access_volume(str(volume_id), str(owner_id), mode)
+            mounts.append(
+                {
+                    "volume_id": str(volume_id) if available else None,
+                    "mount_path": mount_path,
+                    "mode": mode,
+                    "available": available,
+                }
+            )
+        return mounts
+
+    async def _raise_artifact_failure(
+        self,
+        owner_id: uuid.UUID,
+        revision_id: uuid.UUID | None,
+        failures: list[tuple[str, LaunchError]],
+        *,
+        template_id: uuid.UUID | None = None,
+        plan_id: uuid.UUID | None = None,
+        server_id: uuid.UUID | None = None,
+    ):
+        chosen = next(
+            (error for _, error in failures if error.code == "artifact_missing"),
+            failures[0][1],
+        )
+        recovery = await self._safe_recovery_metadata(
+            owner_id,
+            revision_id,
+            template_id=template_id,
+            plan_id=plan_id,
+            server_id=server_id,
+            missing_artifacts=[kind for kind, _ in failures],
+        )
+        raise LaunchError(chosen.code, chosen.status_code, recovery=recovery) from None
+
+    async def _verify_identities_with_recovery(
+        self,
+        owner_id: uuid.UUID,
+        revision_id: uuid.UUID | None,
+        runtime: ImageIdentity | None,
+        toolchain: ImageIdentity | None,
+        *,
+        template_id: uuid.UUID | None = None,
+        plan_id: uuid.UUID | None = None,
+        server_id: uuid.UUID | None = None,
+    ) -> None:
+        failures: list[tuple[str, LaunchError]] = []
+        for kind, approved in (("runtime", runtime), ("toolchain", toolchain)):
+            if approved is None:
+                continue
+            try:
+                await self._verify_approved_identity(approved)
+            except LaunchError as error:
+                if error.code not in ARTIFACT_ERROR_CODES:
+                    raise
+                failures.append((kind, error))
+        if failures:
+            await self._raise_artifact_failure(
+                owner_id,
+                revision_id,
+                failures,
+                template_id=template_id,
+                plan_id=plan_id,
+                server_id=server_id,
+            )
+
+    async def verify_pinned_revision(
+        self,
+        owner_id: uuid.UUID,
+        revision_id: uuid.UUID,
+        *,
+        plan_id: uuid.UUID | None = None,
+        server_id: uuid.UUID | None = None,
+    ) -> None:
+        """Fail closed before admission when a pinned artifact disappeared locally."""
+        await self._clear_read_transaction()
+        try:
+            async with self.db.begin():
+                revision = await self._revisions(owner_id).require_available(revision_id)
+                try:
+                    runtime = ImageIdentity.model_validate(revision.runtime_identity)
+                    toolchain = (
+                        ImageIdentity.model_validate(revision.toolchain_identity)
+                        if revision.toolchain_identity
+                        else None
+                    )
+                except ValueError:
+                    raise LaunchError("revision_unavailable") from None
+        except RevisionUnavailable:
+            recovery = await self._safe_recovery_metadata(
+                owner_id,
+                revision_id,
+                plan_id=plan_id,
+                server_id=server_id,
+            )
+            raise LaunchError("revision_unavailable", 409, recovery=recovery) from None
+        except LaunchError as error:
+            if error.code != "revision_unavailable":
+                raise
+            recovery = await self._safe_recovery_metadata(
+                owner_id,
+                revision_id,
+                plan_id=plan_id,
+                server_id=server_id,
+            )
+            raise LaunchError("revision_unavailable", 409, recovery=recovery) from None
+        failures: list[tuple[str, LaunchError]] = []
+        for kind, approved in (("runtime", runtime), ("toolchain", toolchain)):
+            if approved is None:
+                continue
+            try:
+                if approved.registry_verified:
+                    await self._verify_approved_identity(approved)
+                elif not await self.driver.image_exists(approved.local_id):
+                    raise LaunchError("artifact_missing")
+            except LaunchError as error:
+                if error.code not in ARTIFACT_ERROR_CODES:
+                    raise
+                failures.append((kind, error))
+            except ContainerDriverError as error:
+                mapped = self._image_driver_error(error)
+                failures.append((kind, mapped))
+            except Exception:
+                failures.append((kind, LaunchError("artifact_unavailable", 503)))
+        if failures:
+            await self._raise_artifact_failure(
+                owner_id,
+                revision_id,
+                failures,
+                plan_id=plan_id,
+                server_id=server_id,
+            )
 
     async def _resolve_reference_identity(self, reference: str) -> ImageIdentity:
         """Resolve one approved reference under the registry verification policy."""
@@ -490,9 +828,13 @@ class ServerLaunchService:
                     )
                 except ValueError:
                     raise LaunchError("revision_unavailable") from None
-            for identity in (runtime_identity, toolchain_identity):
-                if identity is not None:
-                    await self._verify_approved_identity(identity)
+            await self._verify_identities_with_recovery(
+                owner_id,
+                existing_revision_id,
+                runtime_identity,
+                toolchain_identity,
+                plan_id=request.plan_id,
+            )
             return existing_revision_id
 
         # Only approved references escape the transaction. Never import image choices.
@@ -1288,9 +1630,13 @@ class ServerLaunchService:
                 self.db, owner, request, plan, protected_mount_paths=roots
             )
         # Immutable identity is the only lookup key; never pull the original tag.
-        for approved in (runtime, toolchain):
-            if approved is not None:
-                await self._verify_approved_identity(approved)
+        await self._verify_identities_with_recovery(
+            owner_id,
+            revision_id,
+            runtime,
+            toolchain,
+            plan_id=request.plan_id,
+        )
         if toolchain:
             self.driver.immutable_toolchain_cache_name(toolchain.model_dump(mode="json"), roots)
         reservation = await self.reserve(owner_id, request, revision_id)

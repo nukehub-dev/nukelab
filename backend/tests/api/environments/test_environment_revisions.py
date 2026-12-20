@@ -340,6 +340,96 @@ async def test_list_pagination_is_bounded_and_deterministic(client, admin_token,
     ).status_code == 422
 
 
+async def test_list_reports_local_artifact_availability_without_local_ids(
+    client, admin_token, db_session, monkeypatch
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    template = await create_template(db_session)
+    present_id = "sha256:" + "1" * 64
+    missing_id = "sha256:" + "2" * 64
+    missing_tool_id = "sha256:" + "3" * 64
+
+    def identity(local_id, reference):
+        return {
+            "requested_reference": reference,
+            "local_id": local_id,
+            "repository_digests": [],
+            "os": "linux",
+            "architecture": "amd64",
+            "registry_verified": False,
+        }
+
+    present = await add_revision(
+        db_session,
+        template,
+        configuration=template_configuration(template),
+        runtime_identity=identity(present_id, "workspace:current"),
+    )
+    missing = await add_revision(
+        db_session,
+        template,
+        configuration=template_configuration(template),
+        runtime_identity=identity(missing_id, "workspace:old"),
+        toolchain_identity=identity(missing_tool_id, "tools:old"),
+    )
+    probe = SimpleNamespace(
+        image_exists=AsyncMock(side_effect=lambda local_id: local_id == present_id)
+    )
+
+    async def _probe():
+        return probe
+
+    monkeypatch.setattr(environment_revisions, "_local_image_probe", _probe)
+    response = await client.get(
+        f"/api/environments/{template.id}/revisions", headers=auth(admin_token)
+    )
+
+    assert response.status_code == 200
+    items = {item["id"]: item for item in response.json()["items"]}
+    assert items[str(present.id)]["runtime"]["availability"] == "available"
+    assert items[str(present.id)]["artifact_status"] == "available"
+    assert items[str(missing.id)]["runtime"]["availability"] == "missing"
+    assert items[str(missing.id)]["toolchain"]["availability"] == "missing"
+    assert items[str(missing.id)]["artifact_status"] == "missing"
+    assert probe.image_exists.await_args_list
+    for local_id in (present_id, missing_id, missing_tool_id):
+        assert local_id not in response.text
+
+
+async def test_list_marks_artifacts_unavailable_when_runtime_probe_is_unavailable(
+    client, admin_token, db_session, monkeypatch
+):
+    template = await create_template(db_session)
+    await add_revision(
+        db_session,
+        template,
+        configuration=template_configuration(template),
+        runtime_identity={
+            "requested_reference": "workspace:latest",
+            "local_id": "sha256:" + "4" * 64,
+            "repository_digests": [],
+            "os": "linux",
+            "architecture": "amd64",
+            "registry_verified": False,
+        },
+    )
+
+    async def _probe():
+        return None
+
+    monkeypatch.setattr(environment_revisions, "_local_image_probe", _probe)
+    response = await client.get(
+        f"/api/environments/{template.id}/revisions", headers=auth(admin_token)
+    )
+
+    assert response.status_code == 200
+    item = response.json()["items"][0]
+    assert item["runtime"]["availability"] == "unavailable"
+    assert item["artifact_status"] == "unavailable"
+
+
 async def test_list_missing_environment_is_404_and_other_template_rows_are_omitted(
     client, admin_token, db_session
 ):
@@ -453,8 +543,12 @@ async def test_verify_captures_registry_verified_revision_with_portable_fingerpr
     assert data["toolchain"]["manifest_digest"] == tool_verified.manifest_digest
     assert data["configuration"]["environment_variable_names"] == ["SECRET"]
     assert data["configuration"]["tool_mounts"] == ["/opt/nuke"]
+    assert data["runtime"]["availability"] == "available"
+    assert data["toolchain"]["availability"] == "available"
+    assert data["artifact_status"] == "available"
     assert "do-not-leak" not in response.text
     assert runtime_identity.local_id not in response.text
+    assert tool_identity.local_id not in response.text
 
     assert registry.calls == [
         (template.image, "require", False),

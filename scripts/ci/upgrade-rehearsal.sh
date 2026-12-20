@@ -142,6 +142,7 @@ SUMMARY_JSON=""
 ENV_FILE=""
 BASE_OVERLAY=""
 IMAGES_OVERLAY=""
+SITE_OVERLAY=""
 PGBOUNCER_OVERLAY=""
 COMPAT_OVERLAY=""
 WRITER_FAILURE_OVERLAY=""
@@ -160,6 +161,10 @@ PINNED_PREVIOUS_BACKEND=""
 PINNED_PREVIOUS_FRONTEND=""
 PINNED_CANDIDATE_BACKEND=""
 PINNED_CANDIDATE_FRONTEND=""
+PREVIOUS_BACKEND_DIGEST_REF=""
+PREVIOUS_FRONTEND_DIGEST_REF=""
+CANDIDATE_BACKEND_DIGEST_REF=""
+CANDIDATE_FRONTEND_DIGEST_REF=""
 SETTINGS_KEYS_DIR=""
 PREVIOUS_BACKEND_ID=""
 PREVIOUS_FRONTEND_ID=""
@@ -412,6 +417,7 @@ _resolve_identity() {
     ENV_FILE="$WORK_DIR/rehearsal.env"
     BASE_OVERLAY="$WORK_DIR/compose.rehearsal.yml"
     IMAGES_OVERLAY="$WORK_DIR/compose.rehearsal-images.yml"
+    SITE_OVERLAY="$WORK_DIR/compose.rehearsal-site.yml"
     PGBOUNCER_OVERLAY="$WORK_DIR/compose.rehearsal-pgbouncer.yml"
     COMPAT_OVERLAY="$WORK_DIR/compose.rehearsal-worker.yml"
     WRITER_FAILURE_OVERLAY="$WORK_DIR/compose.rehearsal-writer-failure.yml"
@@ -656,7 +662,7 @@ _require_engine() {
 }
 
 _compose_overlays_arg() {
-    local -a overlays=("$BASE_OVERLAY" "$IMAGES_OVERLAY")
+    local -a overlays=("$BASE_OVERLAY" "$IMAGES_OVERLAY" "$SITE_OVERLAY")
     if [ "$PGBOUNCER_ENABLED" = "true" ]; then
         # nukelabctl auto-injects the repository compose.pgbouncer.yml when
         # PGBOUNCER_ENABLED=true; only the generated isolation overlay needs
@@ -688,7 +694,7 @@ _compose() {
     if [ "$COMPAT_ACTIVE" = "true" ]; then
         args+=(-f "$COMPAT_OVERLAY")
     fi
-    args+=(-f "$IMAGES_OVERLAY")
+    args+=(-f "$IMAGES_OVERLAY" -f "$SITE_OVERLAY")
     if [ "$WRITER_POISON_ACTIVE" = "true" ]; then
         args+=(-f "$WRITER_FAILURE_OVERLAY")
     fi
@@ -772,7 +778,7 @@ NUKELAB_ENV_FILE=${ENV_FILE}
 # Let the shipped nukelabctl path resolve the same isolation overlays when it
 # is used for db-migrate or doctor. Paths are absolute and private to the
 # rehearsal work directory.
-COMPOSE_OVERLAYS=${BASE_OVERLAY} ${IMAGES_OVERLAY}
+COMPOSE_OVERLAYS=${BASE_OVERLAY} ${IMAGES_OVERLAY} ${SITE_OVERLAY}
 EOF
     chmod 600 "$ENV_FILE"
 }
@@ -955,11 +961,47 @@ for name in ("celery-worker", "celery-beat"):
     fi
 }
 
+_write_site_overlay() {
+    local phase="$1"
+    local backend_ref frontend_ref backend_id frontend_id
+    if [ "$phase" = "previous" ]; then
+        backend_ref="${PREVIOUS_BACKEND_DIGEST_REF:-}"
+        frontend_ref="${PREVIOUS_FRONTEND_DIGEST_REF:-}"
+        backend_id="${PREVIOUS_BACKEND_ID:-}"
+        frontend_id="${PREVIOUS_FRONTEND_ID:-}"
+    else
+        backend_ref="${CANDIDATE_BACKEND_DIGEST_REF:-}"
+        frontend_ref="${CANDIDATE_FRONTEND_DIGEST_REF:-}"
+        backend_id="${CANDIDATE_BACKEND_ID:-}"
+        frontend_id="${CANDIDATE_FRONTEND_ID:-}"
+    fi
+    if [ -z "$backend_id" ] && [ -z "$frontend_id" ]; then
+        # Dry-run fixture only: no engine is available to resolve image
+        # digests, so emit deterministic digest-pinned references.
+        backend_ref="ghcr.io/nukehub-dev/nukelab-backend@sha256:$(printf '1%.0s' {1..64})"
+        frontend_ref="ghcr.io/nukehub-dev/nukelab-frontend@sha256:$(printf '2%.0s' {1..64})"
+    fi
+    [ -n "$backend_ref" ] || backend_ref="${PINNED_CANDIDATE_BACKEND:-ghcr.io/nukehub-dev/nukelab-backend:rehearsal-${PROJECT}-${phase}}"
+    [ -n "$frontend_ref" ] || frontend_ref="${PINNED_CANDIDATE_FRONTEND:-ghcr.io/nukehub-dev/nukelab-frontend:rehearsal-${PROJECT}-${phase}}"
+    cat > "$SITE_OVERLAY" << EOF
+# Generated digest-pinned site overlay fixture for the ${phase} rehearsal phase.
+services:
+    backend:
+        image: ${backend_ref}
+    celery-worker:
+        image: ${backend_ref}
+    celery-beat:
+        image: ${backend_ref}
+    frontend:
+        image: ${frontend_ref}
+EOF
+}
+
 _write_images_overlay() {
     local phase="$1"
     cat > "$IMAGES_OVERLAY" << EOF
 # Generated image policy for the ${phase} rehearsal phase.
-# Image references come from NUKELAB_IMAGE_TAG in rehearsal.env.
+# Image references come from the digest-pinned site overlay fixture.
 services:
     backend:
         pull_policy: never
@@ -970,6 +1012,7 @@ services:
     frontend:
         pull_policy: never
 EOF
+    _write_site_overlay "$phase"
 }
 
 _write_overlays() {
@@ -1122,10 +1165,14 @@ _resolve_previous_images() {
     PINNED_PREVIOUS_FRONTEND="ghcr.io/nukehub-dev/nukelab-frontend:rehearsal-${PROJECT}-previous"
     _tag_image "$PREVIOUS_BACKEND_ID" "$PINNED_PREVIOUS_BACKEND"
     _tag_image "$PREVIOUS_FRONTEND_ID" "$PINNED_PREVIOUS_FRONTEND"
+    PREVIOUS_BACKEND_DIGEST_REF="$(_image_digest_ref "$PREVIOUS_BACKEND_ID" "ghcr.io/nukehub-dev/nukelab-backend" "$PINNED_PREVIOUS_BACKEND")"
+    PREVIOUS_FRONTEND_DIGEST_REF="$(_image_digest_ref "$PREVIOUS_FRONTEND_ID" "ghcr.io/nukehub-dev/nukelab-frontend" "$PINNED_PREVIOUS_FRONTEND")"
     _switch_image_tag previous
     _summary_set REHEARSAL_PREVIOUS_BACKEND_IMAGE_ID "$PREVIOUS_BACKEND_ID"
     _summary_set REHEARSAL_PREVIOUS_FRONTEND_IMAGE_ID "$PREVIOUS_FRONTEND_ID"
     _summary_set REHEARSAL_PREVIOUS_BACKEND_APP_VERSION "$(_image_app_version "$PREVIOUS_BACKEND_ID")"
+    _summary_set REHEARSAL_PREVIOUS_BACKEND_REF "$PREVIOUS_BACKEND_DIGEST_REF"
+    _summary_set REHEARSAL_PREVIOUS_FRONTEND_REF "$PREVIOUS_FRONTEND_DIGEST_REF"
 }
 
 _resolve_candidate_images() {
@@ -1135,16 +1182,54 @@ _resolve_candidate_images() {
     PINNED_CANDIDATE_FRONTEND="ghcr.io/nukehub-dev/nukelab-frontend:rehearsal-${PROJECT}-candidate"
     _tag_image "$CANDIDATE_BACKEND_ID" "$PINNED_CANDIDATE_BACKEND"
     _tag_image "$CANDIDATE_FRONTEND_ID" "$PINNED_CANDIDATE_FRONTEND"
+    CANDIDATE_BACKEND_DIGEST_REF="$(_image_digest_ref "$CANDIDATE_BACKEND_ID" "ghcr.io/nukehub-dev/nukelab-backend" "$PINNED_CANDIDATE_BACKEND")"
+    CANDIDATE_FRONTEND_DIGEST_REF="$(_image_digest_ref "$CANDIDATE_FRONTEND_ID" "ghcr.io/nukehub-dev/nukelab-frontend" "$PINNED_CANDIDATE_FRONTEND")"
     _switch_image_tag candidate
     _summary_set REHEARSAL_CANDIDATE_BACKEND_IMAGE_ID "$CANDIDATE_BACKEND_ID"
     _summary_set REHEARSAL_CANDIDATE_FRONTEND_IMAGE_ID "$CANDIDATE_FRONTEND_ID"
     _summary_set REHEARSAL_CANDIDATE_BACKEND_APP_VERSION "$(_image_app_version "$CANDIDATE_BACKEND_ID")"
+    _summary_set REHEARSAL_CANDIDATE_BACKEND_REF "$CANDIDATE_BACKEND_DIGEST_REF"
+    _summary_set REHEARSAL_CANDIDATE_FRONTEND_REF "$CANDIDATE_FRONTEND_DIGEST_REF"
 }
 
 _image_app_version() {
     local id="$1"
     "$ENGINE" image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$id" 2> /dev/null \
         | sed -n 's/^APP_VERSION=//p' | tail -n 1
+}
+
+# Resolve a digest-qualified reference for a local image. Published/pulled
+# images carry a repo digest; locally built images may only expose their
+# config digest as an image ID, which still acts as a digest-qualified local
+# reference for Compose and image inspection.
+_image_digest_ref() {
+    local image_id="$1" repo="$2" fallback="$3"
+    [ -n "$image_id" ] || {
+        printf '%s\n' "$fallback"
+        return 0
+    }
+    local line candidate="" fallback_digest=""
+    while IFS= read -r line; do
+        case "$line" in
+            "${repo}@sha256:"*)
+                printf '%s\n' "$line"
+                return 0
+                ;;
+            *@sha256:*)
+                [ -n "$fallback_digest" ] || fallback_digest="$line"
+                ;;
+        esac
+    done < <("$ENGINE" image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image_id" 2> /dev/null || true)
+    if [ -n "$fallback_digest" ]; then
+        printf '%s\n' "$fallback_digest"
+        return 0
+    fi
+    candidate="${repo}@sha256:${image_id#sha256:}"
+    if "$ENGINE" image inspect --format '{{.Id}}' "$candidate" > /dev/null 2>&1; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    printf '%s\n' "$fallback"
 }
 
 _image_alembic_heads() {
@@ -2340,6 +2425,70 @@ _run_upgrade_controller_resume() {
     return "$rc"
 }
 
+_run_upgrade_prepare() {
+    if ! _ctl_enabled || ! _ctl_upgrade_supported; then
+        _summary_set REHEARSAL_UPGRADE_CONTROLLER_MODE nukelabctl-upgrade-unavailable
+        return 1
+    fi
+    _summary_set REHEARSAL_UPGRADE_CONTROLLER_MODE nukelabctl-upgrade
+    _run_ctl_bounded "${REHEARSAL_UPGRADE_TIMEOUT_SECONDS:-1800}" \
+        upgrade --prepare \
+        --record-dir "$UPGRADE_RECORD_DIR" \
+        --target-version "$REHEARSAL_CANDIDATE_VERSION" \
+        --previous-version "$REHEARSAL_PREVIOUS_VERSION" \
+        --target-image-tag "rehearsal-${PROJECT}-candidate" \
+        --expected-revision "$REHEARSAL_EXPECTED_HEAD"
+}
+
+_run_upgrade_dry_run() {
+    if ! _ctl_enabled || ! _ctl_upgrade_supported; then
+        return 1
+    fi
+    _run_ctl_bounded "${REHEARSAL_UPGRADE_TIMEOUT_SECONDS:-1800}" \
+        upgrade --dry-run \
+        --target-version "$REHEARSAL_CANDIDATE_VERSION" \
+        --previous-version "$REHEARSAL_PREVIOUS_VERSION" \
+        --target-image-tag "rehearsal-${PROJECT}-candidate" \
+        --expected-revision "$REHEARSAL_EXPECTED_HEAD"
+}
+
+_run_upgrade_controller_rollback() {
+    if ! _ctl_enabled || ! _ctl_upgrade_supported; then
+        _summary_set REHEARSAL_UPGRADE_CONTROLLER_MODE nukelabctl-upgrade-unavailable
+        return 1
+    fi
+    _run_ctl_bounded "${REHEARSAL_UPGRADE_TIMEOUT_SECONDS:-1800}" \
+        upgrade --foreground --rollback \
+        --record-dir "$UPGRADE_RECORD_DIR" \
+        --target-version "$REHEARSAL_CANDIDATE_VERSION" \
+        --previous-version "$REHEARSAL_PREVIOUS_VERSION" \
+        --target-image-tag "rehearsal-${PROJECT}-candidate" \
+        --expected-revision "$REHEARSAL_EXPECTED_HEAD"
+}
+
+_assert_upgrade_record_no_secrets() {
+    local record="${UPGRADE_RECORD_DIR:-}"
+    [ -n "$record" ] && [ -d "$record" ] || die "Upgrade record directory is missing: ${record:-unset}"
+    [ -f "$ENV_FILE" ] || return 0
+    local line key value
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            "" | \#*) continue ;;
+        esac
+        key="${line%%=*}"
+        value="${line#*=}"
+        case "${key^^}" in
+            *SECRET* | *PASSWORD* | *TOKEN* | *CREDENTIAL*) ;;
+            *) continue ;;
+        esac
+        [ -n "$value" ] || continue
+        [ "${#value}" -ge 8 ] || continue
+        if grep -R -F -q -- "$value" "$record" 2> /dev/null; then
+            die "Upgrade record ${record} contains a secret value for ${key}"
+        fi
+    done < "$ENV_FILE"
+}
+
 _upgrade_record_state() {
     printf '%s\n' "$UPGRADE_RECORD_DIR/state.env"
 }
@@ -2909,11 +3058,9 @@ _forward_via_upgrade_controller() {
         _record_check forward_controller fail
         die "Strict rehearsal requires the shipped upgrade controller; refusing the hand-stepped fallback"
     fi
-    # The controller captures the previous pins from the active env file,
-    # so reset them to the fixture previous release before invoking it.
-    # Its stage phase rewrites both pins to the candidate tag above.
-    _env_set NUKELAB_VERSION "$REHEARSAL_PREVIOUS_VERSION"
-    _env_set NUKELAB_IMAGE_TAG "rehearsal-${PROJECT}-previous"
+    # The previous-release capture and overlay snapshot were taken by
+    # `upgrade --prepare` before candidate overlays were written; keep the
+    # pre-edited target env pins for the forward controller.
     _summary_set REHEARSAL_PRE_FORWARD_REVISION "$(_db_revision)"
     local pre_forward_revision
     pre_forward_revision="$(_summary_get REHEARSAL_PRE_FORWARD_REVISION)"
@@ -2983,6 +3130,28 @@ _forward_via_upgrade_controller() {
     checkpoint_sha="$(_upgrade_record_value "$state" CHECKPOINT_SHA256)"
     [ "$phase" = "complete" ] && [ "$status" = "complete" ] \
         || die "Shipped upgrade controller record is not complete (phase=${phase:-none} status=${status:-none})"
+    _assert_upgrade_record_no_secrets
+    local previous_captured previous_source previous_agree overlay_manifest overlay_sha
+    previous_captured="$(_upgrade_record_value "$state" PREVIOUS_CAPTURED)"
+    previous_source="$(_upgrade_record_value "$state" PREVIOUS_VERSION_SOURCE)"
+    previous_agree="$(_upgrade_record_value "$state" PREVIOUS_ENV_PINS_AGREE)"
+    overlay_manifest="$(_upgrade_record_value "$state" OVERLAY_MANIFEST_PATH)"
+    overlay_sha="$(_upgrade_record_value "$state" OVERLAY_MANIFEST_SHA256)"
+    [ "$previous_captured" = "true" ] \
+        || die "Shipped upgrade controller record did not capture the previous release"
+    [ "$previous_source" = "running-backend" ] || [ "$previous_source" = "running-ref" ] \
+        || die "Shipped upgrade controller previous release was not captured from running state (source=${previous_source:-none})"
+    [ "$previous_agree" = "false" ] \
+        || die "Shipped upgrade controller did not record the pre-edited env pin disagreement (agree=${previous_agree:-none})"
+    [ -n "$overlay_manifest" ] && [ -f "$UPGRADE_RECORD_DIR/$overlay_manifest" ] \
+        || die "Shipped upgrade controller overlay manifest is missing"
+    [ -n "$overlay_sha" ] || die "Shipped upgrade controller overlay manifest hash is missing"
+    [ "$(sha256sum "$UPGRADE_RECORD_DIR/$overlay_manifest" | awk '{ print $1 }')" = "$overlay_sha" ] \
+        || die "Shipped upgrade controller overlay manifest hash mismatch"
+    _summary_set REHEARSAL_UPGRADE_PREVIOUS_CAPTURED "$previous_captured"
+    _summary_set REHEARSAL_UPGRADE_PREVIOUS_SOURCE "$previous_source"
+    _summary_set REHEARSAL_UPGRADE_PREVIOUS_ENV_PINS_AGREE "$previous_agree"
+    _summary_set REHEARSAL_UPGRADE_OVERLAY_MANIFEST_SHA256 "$overlay_sha"
     [ "$post_revision" = "$REHEARSAL_EXPECTED_HEAD" ] \
         || die "Shipped upgrade controller post-migration revision mismatch: expected ${REHEARSAL_EXPECTED_HEAD}, observed ${post_revision:-none}"
     if [ -n "$pre_revision" ] && [ -n "$pre_forward_revision" ] \
@@ -3875,8 +4044,78 @@ cmd_forward() {
     started="$(_now)"
     CURRENT_PHASE=forward
 
+    if _ctl_enabled; then
+        say "Forward: capturing previous release identity and overlay snapshot"
+        _resolve_previous_images
+        _env_set NUKELAB_VERSION "$REHEARSAL_CANDIDATE_VERSION"
+        _env_set NUKELAB_IMAGE_TAG "rehearsal-${PROJECT}-candidate"
+        if [ ! -f "$UPGRADE_RECORD_DIR/state.env" ]; then
+            _run_logged "$EVIDENCE_DIR/upgrade-prepare.log" _run_upgrade_prepare \
+                || die "Shipped upgrade controller --prepare failed; see ${EVIDENCE_DIR}/upgrade-prepare.log"
+        fi
+        local capture_state capture_previous capture_source capture_agree capture_env_pin
+        local capture_snapshot capture_config capture_app_version capture_backend_ref
+        capture_state="$(_upgrade_record_state)"
+        [ -f "$capture_state" ] || die "Shipped upgrade controller --prepare left no record at ${capture_state}"
+        capture_previous="$(_upgrade_record_value "$capture_state" PREVIOUS_RELEASE)"
+        capture_source="$(_upgrade_record_value "$capture_state" PREVIOUS_VERSION_SOURCE)"
+        capture_agree="$(_upgrade_record_value "$capture_state" PREVIOUS_ENV_PINS_AGREE)"
+        capture_env_pin="$(_upgrade_record_value "$capture_state" PREVIOUS_ENV_PIN_VERSION)"
+        capture_snapshot="$(_upgrade_record_value "$capture_state" OVERLAY_MANIFEST_PATH)"
+        capture_config="$(_upgrade_record_value "$capture_state" CONFIG_MANIFEST_PATH)"
+        capture_app_version="$(_upgrade_record_value "$capture_state" PREVIOUS_BACKEND_APP_VERSION)"
+        capture_backend_ref="$(_upgrade_record_value "$capture_state" PREV_BACKEND_REF)"
+        [ "$capture_previous" = "$REHEARSAL_PREVIOUS_VERSION" ] \
+            || die "Previous capture did not use the running release: expected ${REHEARSAL_PREVIOUS_VERSION}, observed ${capture_previous:-none}"
+        case "$capture_source" in
+            running-backend | running-ref) ;;
+            *) die "Previous capture did not use running state (source=${capture_source:-none})" ;;
+        esac
+        [ "$capture_agree" = "false" ] \
+            || die "Pre-edited env pin disagreement was not recorded (agree=${capture_agree:-none})"
+        [ "$capture_env_pin" = "$REHEARSAL_CANDIDATE_VERSION" ] \
+            || die "Previous capture did not record the pre-edited env pin"
+        [ "$capture_app_version" = "$REHEARSAL_PREVIOUS_VERSION" ] \
+            || die "Previous capture did not record the running APP_VERSION (${capture_app_version:-none})"
+        [ -n "$capture_snapshot" ] && [ -f "$UPGRADE_RECORD_DIR/$capture_snapshot" ] \
+            || die "Previous capture did not write an overlay manifest"
+        [ -n "$capture_config" ] && [ -f "$UPGRADE_RECORD_DIR/$capture_config" ] \
+            || die "Previous capture did not write a config manifest"
+        grep -R -F -q -- "$PREVIOUS_BACKEND_DIGEST_REF" "$UPGRADE_RECORD_DIR/overlays" \
+            || die "Previous overlay snapshot does not contain the running previous backend ref"
+        grep -R -F -q -- "$PREVIOUS_FRONTEND_DIGEST_REF" "$UPGRADE_RECORD_DIR/overlays" \
+            || die "Previous overlay snapshot does not contain the running previous frontend ref"
+        _assert_upgrade_record_no_secrets
+        _summary_set REHEARSAL_UPGRADE_PREVIOUS_CAPTURED true
+        _summary_set REHEARSAL_UPGRADE_PREVIOUS_SOURCE "$capture_source"
+        _summary_set REHEARSAL_UPGRADE_PREVIOUS_ENV_PINS_AGREE "$capture_agree"
+        _summary_set REHEARSAL_UPGRADE_PREVIOUS_ENV_PIN "$capture_env_pin"
+        _summary_set REHEARSAL_UPGRADE_PREVIOUS_BACKEND_REF "$capture_backend_ref"
+        _record_check previous_release_capture pass
+
+        say "Forward: dry-run names the previous digest overlay before candidate staging"
+        local old_overlay_log="$EVIDENCE_DIR/upgrade-dry-run-old-overlay.log"
+        local old_overlay_rc=0
+        _run_logged "$old_overlay_log" _run_upgrade_dry_run || old_overlay_rc=$?
+        [ "$old_overlay_rc" -ne 0 ] \
+            || die "upgrade --dry-run unexpectedly passed while the site overlay still pinned the previous release"
+        grep -Fq -- "$SITE_OVERLAY" "$old_overlay_log" \
+            || die "upgrade --dry-run did not name the offending site overlay ${SITE_OVERLAY}"
+        grep -Fq -- "$PREVIOUS_BACKEND_DIGEST_REF" "$old_overlay_log" \
+            || die "upgrade --dry-run did not show the effective previous backend ref"
+        _summary_set REHEARSAL_UPGRADE_DRY_RUN_OLD_OVERLAY pass
+        _record_check dry_run_offending_overlay pass
+    fi
+
     say "Forward: candidate preflight"
     _forward_prepare_images
+    if _ctl_enabled; then
+        if grep -R -F -q -- "$CANDIDATE_BACKEND_DIGEST_REF" "$UPGRADE_RECORD_DIR/overlays"; then
+            die "Previous overlay snapshot was overwritten with the candidate digest"
+        fi
+        _assert_upgrade_record_no_secrets
+        _record_check overlay_snapshot_preserved pass
+    fi
     _check_production_settings_contract
     _inject_failed_startup
 
@@ -3927,6 +4166,21 @@ cmd_forward() {
     fi
 
     if _ctl_enabled; then
+        say "Forward: dry-run with the candidate digest overlay"
+        local candidate_dry_log="$EVIDENCE_DIR/upgrade-dry-run-candidate.log"
+        if ! _run_logged "$candidate_dry_log" _run_upgrade_dry_run; then
+            _record_check dry_run_candidate fail
+            die "upgrade --dry-run failed with the candidate digest overlay; see ${candidate_dry_log}"
+        fi
+        grep -Fq "Candidate Alembic head: ${REHEARSAL_EXPECTED_HEAD}" "$candidate_dry_log" \
+            || die "upgrade --dry-run did not report the candidate Alembic head ${REHEARSAL_EXPECTED_HEAD}"
+        grep -Fq -- "$SITE_OVERLAY" "$candidate_dry_log" \
+            || die "upgrade --dry-run did not report the candidate overlay source ${SITE_OVERLAY}"
+        grep -Fq -- "$CANDIDATE_BACKEND_DIGEST_REF" "$candidate_dry_log" \
+            || die "upgrade --dry-run did not report the candidate effective backend ref"
+        _summary_set REHEARSAL_UPGRADE_DRY_RUN_CANDIDATE pass
+        _record_check dry_run_candidate pass
+
         say "Forward: shipped pre-upgrade preflight"
         if _run_logged "$EVIDENCE_DIR/doctor-pre-upgrade.log" \
             _run_ctl_bounded "${REHEARSAL_PUBLIC_TIMEOUT_SECONDS}" \
@@ -4035,8 +4289,6 @@ cmd_fallback() {
     _record_capabilities
     _require_engine
     _require_strict_shipped_path
-    _write_env_file
-    _write_overlays
 
     local status
     status="$(_summary_get REHEARSAL_STATUS)"
@@ -4085,6 +4337,56 @@ cmd_fallback() {
     [ "$live_revision" = "$candidate_head" ] \
         || die "Refusing fallback: the live schema changed (${live_revision:-unknown})"
     _summary_set REHEARSAL_FALLBACK_SCHEMA_REVISION "$live_revision"
+
+    if _ctl_enabled; then
+        local rollback_state rollback_previous_tag
+        rollback_state="$(_upgrade_record_state)"
+        if [ "$FALLBACK_MODE" = "image-only" ]; then
+            say "Fallback: shipped controller image-only rollback with overlay/pin restore"
+            _run_logged "$EVIDENCE_DIR/upgrade-rollback.log" _run_upgrade_controller_rollback \
+                || die "Shipped image-only rollback failed; see ${EVIDENCE_DIR}/upgrade-rollback.log"
+            [ "$(_upgrade_record_value "$rollback_state" PHASE)" = "rolled-back" ] \
+                || die "Shipped image-only rollback record is not rolled-back"
+            [ "$(_upgrade_record_value "$rollback_state" ROLLBACK_OVERLAYS_RESTORED)" = "true" ] \
+                || die "Shipped image-only rollback did not restore the recorded overlays"
+            [ "$(_upgrade_record_value "$rollback_state" ROLLBACK_REFERENCE_VERIFIED)" = "true" ] \
+                || die "Shipped image-only rollback did not verify the recorded previous images"
+            grep -Fq -- "$PREVIOUS_BACKEND_DIGEST_REF" "$SITE_OVERLAY" \
+                || die "Shipped image-only rollback did not restore the previous digest overlay"
+            if grep -Fq -- "${CANDIDATE_BACKEND_DIGEST_REF:-unlikely-candidate-ref}" "$SITE_OVERLAY"; then
+                die "Shipped image-only rollback left the candidate digest overlay active"
+            fi
+            rollback_previous_tag="$(_upgrade_record_value "$rollback_state" PREVIOUS_NUKELAB_IMAGE_TAG)"
+            grep -F -x -q "NUKELAB_VERSION=${REHEARSAL_PREVIOUS_VERSION}" "$ENV_FILE" \
+                || die "Shipped image-only rollback did not restore the previous version pin"
+            if [ -z "$rollback_previous_tag" ] \
+                || ! grep -F -x -q "NUKELAB_IMAGE_TAG=${rollback_previous_tag}" "$ENV_FILE"; then
+                die "Shipped image-only rollback did not restore the previous image tag pin"
+            fi
+            _assert_upgrade_record_no_secrets
+            _summary_set REHEARSAL_UPGRADE_ROLLBACK_MODE nukelabctl-rollback
+            _record_check rollback_overlay_restore pass
+            _record_check rollback_pin_restore pass
+            _record_check rollback_agreement_verified pass
+            ok "Shipped controller restored previous overlay/pins and verified image agreement"
+        else
+            say "Fallback: verifying image-only rollback refuses a schema-changing checkpoint restore"
+            local refusal_log="$EVIDENCE_DIR/upgrade-rollback-schema-refusal.log"
+            local refusal_rc=0
+            _run_logged "$refusal_log" _run_upgrade_controller_rollback || refusal_rc=$?
+            [ "$refusal_rc" -ne 0 ] \
+                || die "Image-only rollback unexpectedly succeeded with differing Alembic heads"
+            grep -Eqi 'checkpoint|schema' "$refusal_log" \
+                || die "Image-only rollback refusal did not explain the schema/checkpoint requirement"
+            _summary_set REHEARSAL_UPGRADE_ROLLBACK_REFUSAL checkpoint-restore-required
+            _record_check rollback_schema_refusal pass
+        fi
+    fi
+
+    _write_env_file
+    _write_overlays
+    _env_set NUKELAB_VERSION "$REHEARSAL_PREVIOUS_VERSION"
+    _env_set NUKELAB_IMAGE_TAG "rehearsal-${PROJECT}-previous"
 
     _resolve_previous_images
     _require_image_head "$PINNED_PREVIOUS_BACKEND" previous "$previous_head"

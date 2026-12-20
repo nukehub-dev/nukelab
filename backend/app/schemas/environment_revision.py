@@ -16,6 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 REASON_MAX_LENGTH = 255
 
+ArtifactAvailability = Literal["available", "missing", "unavailable", "unknown"]
+
 
 class EnvironmentRevisionActionRequest(BaseModel):
     """Bounded action input; unknown override fields are rejected."""
@@ -56,6 +58,7 @@ class RevisionImageSummary(BaseModel):
     manifest_digest: str | None = None
     index_digest: str | None = None
     descriptor_media_type: str | None = None
+    availability: ArtifactAvailability = "unknown"
 
 
 class RevisionVolumeSummary(BaseModel):
@@ -89,6 +92,7 @@ class EnvironmentRevisionSummary(BaseModel):
     created_at: datetime | None = None
     runtime: RevisionImageSummary
     toolchain: RevisionImageSummary | None = None
+    artifact_status: ArtifactAvailability = "unknown"
     configuration: RevisionConfigurationSummary
     limitations: list[str] = Field(default_factory=list)
 

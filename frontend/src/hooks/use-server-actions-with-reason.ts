@@ -125,6 +125,10 @@ export function useServerActionsWithReason() {
     isOperationPending: actions.isOperationPending,
     createServer: actions.createServer,
     updateServer: actions.updateServer,
+    startServerError: actions.startServer.error,
+    startServerErrorServerId: actions.startServer.variables?.serverId,
+    restartServerError: actions.restartServer.error,
+    restartServerErrorServerId: actions.restartServer.variables?.serverId,
     dialog,
   }
 }

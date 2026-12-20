@@ -14,6 +14,39 @@ section.
 
 ## [Unreleased]
 
+### Added
+
+- Digest-pinned upgrade hardening: `./nukelabctl upgrade --prepare` captures
+  the running previous release, effective Compose files, and secret-redacted
+  site-overlay snapshots before target edits; preflight reports each app
+  service's effective image and supplying overlay and flags legacy
+  worker-session overlays; rollback verifies effective image agreement and
+  restores recorded overlays and pins. The strict upgrade rehearsal now covers
+  digest-pinned overlays and pre-edited env pins, including secret-free records.
+- Read-only storage visibility: `./nukelabctl storage [--json]` reports host
+  and engine data-root usage, build cache, classified image sets, database
+  volume usage/dormancy, and NukeLab-labeled orphan containers/volumes without
+  mutations or secrets.
+- Safe scoped cleanup: `./nukelabctl clean` now supports `--dry-run`/`--report`
+  and explicit `--scope` selection (`stopped-containers`, `build-cache`,
+  `dangling-images`, `old-tags`, `orphans`) while protecting running,
+  current/rollback, template, and approved-revision images plus user/shared
+  volumes and toolchain caches; database-dependent scopes fail closed.
+- Missing-environment-image recovery UX: starts, restarts, and pinned recreation
+  of servers whose local runtime/toolchain artifact is gone now fail closed with
+  `artifact_missing` plus bounded recovery metadata instead of silently
+  substituting a newer image; server views offer a prefilled **Deploy new
+  server from current environment** path that preserves eligible data volumes,
+  and admin revision views expose per-image artifact availability before
+  cleanup.
+
+### Changed
+
+- Existing servers remain pinned to their approved launch revision; a changed
+  environment template applies only to new deployments. Admin revision
+  availability probes are read-only and expose no local image IDs or host
+  paths.
+
 ## [2.5.1] - 2026-12-19
 
 ### Fixed

@@ -20,18 +20,23 @@ import type { LucideIcon } from 'lucide-react'
 import { ApiError } from '../../lib/api'
 import {
   MANIFEST_MAX_BYTES,
+  artifactRecoveryInfo,
   blankVolumeChoices,
   buildExplicitBindings,
   parseManifestInput,
   provenanceErrorMessage,
+  type RecoveryDeployPrefill,
   type VolumeChoice,
 } from '../../lib/server-provenance'
 import { isQueuedServer } from '../../lib/server-queue'
+import { isServerPlan } from '../../lib/plan-availability'
 import {
   useRecreateServer,
   useRecreationCatalog,
   useValidateRecreation,
 } from '../../hooks/use-server-provenance'
+import { useServerActions } from '../../hooks/use-servers'
+import { useEnvironments } from '../../hooks/use-environments'
 import { useAuthStore } from '../../stores/auth-store'
 import { useToastStore } from '../../stores/toast-store'
 import type {
@@ -53,6 +58,7 @@ import { Input } from '../ui/input'
 import { Label } from '../ui/label'
 import { Select, SelectItem } from '../ui/select'
 import { Textarea } from '../ui/textarea'
+import { DeployServerDialog } from './deploy-server-dialog'
 import { cn, formatBytes, formatPlanResource, parseMemoryString } from '../../lib/utils'
 
 interface Props {
@@ -140,6 +146,9 @@ function RecreationForm({
   const catalog = useRecreationCatalog(true)
   const validate = useValidateRecreation()
   const recreate = useRecreateServer()
+  const { createServer } = useServerActions()
+  const { data: environmentData } = useEnvironments({ is_active: true, limit: 100 })
+  const [recoveryDeployOpen, setRecoveryDeployOpen] = useState(false)
   const [raw, setRaw] = useState('')
   const [preview, setPreview] = useState<RecreationPreview | null>(null)
   const [source, setSource] = useState<RecreationSource | null>(null)
@@ -156,7 +165,9 @@ function RecreationForm({
   const dialogRef = useRef<HTMLDivElement>(null)
   const currentAccount = () => mounted.current && useAuthStore.getState().user?.id === ownerId
   const plans = catalog.plans.data ?? []
+  const serverPlans = plans.filter(isServerPlan)
   const volumes = catalog.volumes.data ?? []
+  const environments = environmentData?.data ?? []
   const plan = plans.find((item) => item.id === planId)
   const busy = validating || recreate.isPending
   const byteCount = new TextEncoder().encode(raw).byteLength
@@ -165,6 +176,55 @@ function RecreationForm({
       ? (failure.queueId ?? null)
       : null
   const canRetryValidation = !!sourceLaunchId && !preview && !busy
+  const recoveryInfo = artifactRecoveryInfo(failure)
+  let recoveryPrefill: RecoveryDeployPrefill | null = null
+  if (
+    recoveryInfo &&
+    recoveryInfo.recovery.can_deploy_current &&
+    recoveryInfo.recovery.environment_id
+  ) {
+    const environment = environments.find(
+      (item) => item.id === recoveryInfo.recovery.environment_id && item.is_active
+    )
+    if (environments.length === 0 || environment) {
+      const planIdForRecovery =
+        recoveryInfo.recovery.plan_eligible &&
+        recoveryInfo.recovery.plan_id &&
+        (serverPlans.length === 0 ||
+          serverPlans.some((item) => item.id === recoveryInfo.recovery.plan_id))
+          ? recoveryInfo.recovery.plan_id
+          : undefined
+      recoveryPrefill = {
+        name: '',
+        environment_id: environment?.id ?? recoveryInfo.recovery.environment_id,
+        plan_id: planIdForRecovery,
+        volume_mounts: (preview?.volume_requirements ?? []).map((requirement, index) => {
+          const choice = choices[index]
+          const selected =
+            choice?.selection && choice.selection !== 'fresh'
+              ? volumes.find(
+                  (volume) => volume.id === choice.selection && volume.status === 'active'
+                )
+              : undefined
+          const freshBytes =
+            choice?.selection === 'fresh'
+              ? Math.ceil(Number(choice.sizeGiB) * 1024 ** 3)
+              : undefined
+          return {
+            volume_id: selected?.id ?? '',
+            mount_path: requirement.mount_path,
+            mode: requirement.mode,
+            max_size_bytes:
+              freshBytes && Number.isSafeInteger(freshBytes) && freshBytes > 0
+                ? freshBytes
+                : undefined,
+          }
+        }),
+        recoveryNotice:
+          'Deploying a new server from the current environment. The previous server, its launch history and data volumes stay unchanged; choose a new name and review plan and storage before deploying.',
+      }
+    }
+  }
 
   useEffect(() => {
     mounted.current = true
@@ -459,8 +519,18 @@ function RecreationForm({
                 </div>
                 <div className="min-w-0 space-y-2.5">
                   <p className="text-sm">{provenanceErrorMessage(failure)}</p>
-                  {(existingRequestId || canRetryValidation) && (
+                  {(existingRequestId || canRetryValidation || recoveryPrefill) && (
                     <div className="flex flex-wrap gap-2">
+                      {recoveryPrefill && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => setRecoveryDeployOpen(true)}
+                        >
+                          Deploy new server from current environment
+                        </Button>
+                      )}
                       {existingRequestId && (
                         <Button
                           type="button"
@@ -828,6 +898,49 @@ function RecreationForm({
         </form>
         <DialogClose onClick={() => onOpenChange(false)} />
       </DialogContent>
+      {recoveryPrefill && (
+        <DeployServerDialog
+          open={recoveryDeployOpen}
+          onOpenChange={setRecoveryDeployOpen}
+          plans={serverPlans}
+          environments={environments}
+          volumes={volumes}
+          initialValues={recoveryPrefill}
+          isPending={createServer.isPending}
+          error={createServer.error}
+          onViewQueued={(request) => {
+            setRecoveryDeployOpen(false)
+            onOpenChange(false)
+            void navigate({
+              to: '/servers',
+              search: { tab: 'queue', request },
+            })
+          }}
+          onDeploy={(data) => {
+            createServer.mutate(data, {
+              onSuccess: (result) => {
+                if (useAuthStore.getState().user?.id !== ownerId) return
+                setRecoveryDeployOpen(false)
+                onOpenChange(false)
+                useToastStore.getState().addToast({
+                  type: isQueuedServer(result) ? 'info' : 'success',
+                  title: isQueuedServer(result) ? 'Request queued' : 'Environment recreated',
+                  message: isQueuedServer(result) ? result.message : `${result.name} is ready.`,
+                  duration: 8000,
+                })
+                if (isQueuedServer(result)) {
+                  void navigate({
+                    to: '/servers',
+                    search: { tab: 'queue', request: result.queue_id },
+                  })
+                } else {
+                  void navigate({ to: '/servers/$serverId', params: { serverId: result.id } })
+                }
+              },
+            })
+          }}
+        />
+      )}
     </Dialog>
   )
 }

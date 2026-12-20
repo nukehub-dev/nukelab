@@ -20,6 +20,9 @@ import {
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import {
+  revisionArtifactAvailability,
+  revisionArtifactAvailabilityLabel,
+  revisionArtifactStatus,
   revisionLimitationLabel,
   revisionManifestDigest,
   revisionPlatform,
@@ -69,6 +72,7 @@ function RevokedPill() {
 function ImageSummary({ label, image }: { label: string; image: EnvironmentRevisionImage }) {
   const Icon = label === 'Runtime' ? Box : Wrench
   const digest = revisionManifestDigest(image)
+  const availability = revisionArtifactAvailability(image)
   return (
     <div className="min-w-0 rounded-lg border border-border/50 bg-background/40 p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -88,6 +92,21 @@ function ImageSummary({ label, image }: { label: string; image: EnvironmentRevis
             <ShieldAlert className="h-3 w-3 shrink-0" />
           )}
           {image.registry_verified ? 'Registry verified' : 'Not registry verified'}
+        </span>
+      </div>
+      <div className="mt-2">
+        <span
+          data-testid="revision-image-availability"
+          className={cn(
+            'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium',
+            availability === 'available' &&
+              'border-emerald-500/20 bg-emerald-500/10 text-emerald-400',
+            availability === 'missing' && 'border-red-500/20 bg-red-500/10 text-red-400',
+            availability === 'unavailable' && 'border-amber-500/20 bg-amber-500/10 text-amber-400',
+            availability === 'unknown' && 'border-border/60 bg-muted/40 text-muted-foreground'
+          )}
+        >
+          {revisionArtifactAvailabilityLabel(availability)}
         </span>
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
@@ -283,6 +302,7 @@ export function EnvironmentRevisionCard({
 }: EnvironmentRevisionCardProps) {
   const [configurationOpen, setConfigurationOpen] = useState(false)
   const configuration = revision.configuration
+  const artifactStatus = revisionArtifactStatus(revision)
   const configurationSummary = [
     configuration.packages.length ? `${configuration.packages.length} packages` : null,
     configuration.ports.length ? `${configuration.ports.length} ports` : null,
@@ -313,6 +333,24 @@ export function EnvironmentRevisionCard({
                 <CopyButton value={revision.id} label="Copy revision ID" />
               </span>
               <PortabilityPill revision={revision} />
+              {artifactStatus === 'missing' && (
+                <span
+                  data-testid="revision-artifact-status"
+                  className="inline-flex items-center gap-1 rounded-full border border-red-500/20 bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-400"
+                >
+                  <AlertTriangle className="h-3 w-3 shrink-0" />
+                  Artifacts missing locally
+                </span>
+              )}
+              {artifactStatus === 'unavailable' && (
+                <span
+                  data-testid="revision-artifact-status"
+                  className="inline-flex items-center gap-1 rounded-full border border-amber-500/20 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-400"
+                >
+                  <AlertTriangle className="h-3 w-3 shrink-0" />
+                  Artifact availability unavailable
+                </span>
+              )}
               {revision.revoked && <RevokedPill />}
             </div>
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">

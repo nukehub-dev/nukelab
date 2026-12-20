@@ -4,6 +4,7 @@
 import { ApiError, api } from './api'
 import { PERMISSIONS } from '../stores/auth-store'
 import type {
+  EnvironmentRevisionArtifactAvailability,
   EnvironmentRevisionImage,
   EnvironmentRevisionPage,
   EnvironmentRevisionPortability,
@@ -95,6 +96,42 @@ export function canSubmitRevisionAction({
 
 export function revisionPortabilityLabel(portability: EnvironmentRevisionPortability): string {
   return portability === 'registry_verified' ? 'Registry verified' : 'Local only'
+}
+
+export function revisionArtifactAvailability(
+  image: EnvironmentRevisionImage | null | undefined
+): EnvironmentRevisionArtifactAvailability {
+  return image?.availability ?? 'unknown'
+}
+
+export function revisionArtifactAvailabilityLabel(
+  availability: EnvironmentRevisionArtifactAvailability
+): string {
+  switch (availability) {
+    case 'available':
+      return 'Available locally'
+    case 'missing':
+      return 'Missing locally'
+    case 'unavailable':
+      return 'Availability unavailable'
+    default:
+      return 'Availability not checked'
+  }
+}
+
+/** Prefer the server summary, deriving from image statuses for older payloads. */
+export function revisionArtifactStatus(
+  revision: EnvironmentRevisionSummary
+): EnvironmentRevisionArtifactAvailability {
+  if (revision.artifact_status) return revision.artifact_status
+  const statuses = [
+    revision.runtime.availability ?? 'unknown',
+    ...(revision.toolchain ? [revision.toolchain.availability ?? 'unknown'] : []),
+  ]
+  if (statuses.includes('missing')) return 'missing'
+  if (statuses.includes('unavailable')) return 'unavailable'
+  if (statuses.every((status) => status === 'available')) return 'available'
+  return 'unknown'
 }
 
 export function revisionPlatform(image: EnvironmentRevisionImage | null | undefined): string {
@@ -202,6 +239,15 @@ export function filterEnvironmentRevisions(
   )
 }
 
+export function countRevisionsWithMissingArtifacts(
+  revisions: EnvironmentRevisionSummary[]
+): number {
+  return revisions.filter((revision) => {
+    const status = revisionArtifactStatus(revision)
+    return status === 'missing' || status === 'unavailable'
+  }).length
+}
+
 export function revisionLimitationLabel(limitation: string): string {
   const labels: Record<string, string> = {
     local_only_artifact: 'Artifacts are local only; portability cannot be guaranteed.',
@@ -250,6 +296,7 @@ const REVISION_ERROR_MESSAGES: Record<string, string> = {
   platform_unavailable: 'The registry has no manifest for this platform.',
   artifact_mismatch: 'The local artifact does not match the verified digest.',
   artifact_missing: 'The verified image digest is not available locally.',
+  artifact_unavailable: 'The container runtime could not inspect local artifacts.',
   revision_unavailable: 'The current artifacts could not be resolved to a revision.',
   configuration_changed: 'The environment configuration changed. Reload and try again.',
   audit_unavailable: 'The audit entry could not be recorded, so no change was made.',

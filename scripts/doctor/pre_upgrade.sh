@@ -89,6 +89,140 @@ _doctor_pre_service_image() {
     ' <<< "$block"
 }
 
+# Print the active Compose configuration files in merge order. COMPOSE_ARGS is
+# what the effective rendering actually used; fall back to COMPOSE_OVERLAYS
+# only when no -f list is available.
+_doctor_pre_config_files() {
+    local -a files=()
+    local i entry
+    if [ ${#COMPOSE_ARGS[@]} -gt 0 ]; then
+        for ((i = 0; i < ${#COMPOSE_ARGS[@]}; i++)); do
+            entry="${COMPOSE_ARGS[$i]}"
+            case "$entry" in
+                -f | --file)
+                    if [ $((i + 1)) -lt ${#COMPOSE_ARGS[@]} ]; then
+                        files+=("${COMPOSE_ARGS[$((i + 1))]}")
+                        i=$((i + 1))
+                    fi
+                    ;;
+                --file=*)
+                    files+=("${entry#*=}")
+                    ;;
+            esac
+        done
+    fi
+    if [ ${#files[@]} -eq 0 ] && [ -n "${COMPOSE_OVERLAYS:-}" ]; then
+        read -ra files <<< "$COMPOSE_OVERLAYS"
+    fi
+    if [ ${#files[@]} -eq 0 ] && [ -n "${COMPOSE_FILE:-}" ]; then
+        files+=("$COMPOSE_FILE")
+    fi
+    local -a env_overlays=()
+    if [ -n "${COMPOSE_OVERLAYS:-}" ]; then
+        read -ra env_overlays <<< "$COMPOSE_OVERLAYS"
+        files+=("${env_overlays[@]}")
+    fi
+    local seen=" " file
+    for file in "${files[@]}"; do
+        [ -n "$file" ] || continue
+        case "$seen" in
+            *" ${file} "*) continue ;;
+        esac
+        if [ ! -f "$file" ] && [ ! -f "${DIR:-.}/${file}" ]; then
+            continue
+        fi
+        seen="${seen}${file} "
+        printf '%s\n' "$file"
+    done
+}
+
+_doctor_pre_config_file_read_path() {
+    local file="$1"
+    if [ -f "$file" ]; then
+        printf '%s\n' "$file"
+        return 0
+    fi
+    case "$file" in
+        /*) return 1 ;;
+        *) [ -f "${DIR:-.}/${file}" ] && printf '%s\n' "${DIR:-.}/${file}" && return 0 ;;
+    esac
+    return 1
+}
+
+# Read the image declaration for a service from one Compose/overlay file.
+# Interpolation is intentionally left unresolved; the rendered config is the
+# authority for the effective reference.
+_doctor_pre_file_service_image() {
+    local file="$1" service="$2"
+    local read_path=""
+    read_path=$(_doctor_pre_config_file_read_path "$file" 2> /dev/null || true)
+    [ -n "$read_path" ] || return 1
+    awk -v svc="$service" '
+        function trim(value) {
+            sub(/^[[:space:]]+/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            if (value ~ /^".*"$/ || value ~ /^\x27.*\x27$/) {
+                value = substr(value, 2, length(value) - 2)
+            }
+            return value
+        }
+        /^services:[[:space:]]*(#.*)?$/ { in_services = 1; next }
+        in_services && /^[^[:space:]#]/ { exit }
+        in_services && /^[[:space:]]*#/ { next }
+        in_services && /^[[:space:]]*$/ { next }
+        in_services {
+            match($0, /^[[:space:]]*/)
+            ind = RLENGTH
+            rest = substr($0, ind + 1)
+            if (!service_indent_set) {
+                service_indent = ind
+                service_indent_set = 1
+            }
+            if (ind == service_indent && rest ~ /^[A-Za-z0-9_.-]+:/) {
+                current = rest
+                sub(/:.*/, "", current)
+                prop_indent = -1
+                next
+            }
+            if (current == svc) {
+                if (ind <= service_indent) {
+                    current = ""
+                    next
+                }
+                if (rest ~ /^image:[[:space:]]*/) {
+                    if (prop_indent == -1 || ind == prop_indent) {
+                        value = rest
+                        sub(/^image:[[:space:]]*/, "", value)
+                        sub(/[[:space:]]+#.*$/, "", value)
+                        value = trim(value)
+                        if (value != "") {
+                            print value
+                            exit
+                        }
+                    }
+                }
+                if (prop_indent == -1 && rest != "") {
+                    prop_indent = ind
+                }
+            }
+        }
+    ' "$read_path"
+}
+
+# Print the file/overlay that supplied the effective image for one service:
+# the last active Compose file declaring an image for that service.
+_doctor_pre_service_image_source() {
+    local service="$1" file last=""
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        if [ -n "$(_doctor_pre_file_service_image "$file" "$service" 2> /dev/null)" ]; then
+            last="$file"
+        fi
+    done < <(_doctor_pre_config_files)
+    [ -n "$last" ] || return 1
+    printf '%s\n' "$last"
+}
+
 _doctor_pre_env_has_key() {
     local block="$1" key="$2"
     awk -v key="$key" '
@@ -131,7 +265,12 @@ _doctor_pre_expected_version() {
 
 _doctor_pre_ref_is_digest() {
     case "$1" in
-        *"@sha256:"*) return 0 ;;
+        *"@sha256:"*)
+            return 0
+            ;;
+        sha256:*)
+            [[ "${1#sha256:}" =~ ^[0-9a-f]{64}$ ]] && return 0
+            ;;
     esac
     return 1
 }
@@ -278,9 +417,9 @@ _doctor_pre_check_config() {
 
 _doctor_pre_check_images() {
     local -a services=(backend frontend celery-worker celery-beat)
-    local service ref image_id
+    local service ref image_id source
     local failed=false
-    local -A ids=() refs=()
+    local -A ids=() refs=() sources=()
     local expected
 
     _DOCTOR_PRE_BACKEND_IMAGE_ID=""
@@ -302,17 +441,21 @@ _doctor_pre_check_images() {
             continue
         fi
         refs["$service"]="$ref"
+        source=$(_doctor_pre_service_image_source "$service" || true)
+        [ -n "$source" ] || source="unknown"
+        sources["$service"]="$source"
+        _doctor_info "Service ${service} effective image: ${ref} (source: ${source})"
 
         if ! _doctor_pre_ref_is_pinned "$ref"; then
             _DOCTOR_PRE_IMAGES_STATE="fail"
-            _doctor_fail "Candidate image reference is not pinned for service: ${service}; use a release tag other than latest or a digest"
+            _doctor_fail "Candidate image reference is not pinned for service: ${service}; use a release tag other than latest or a digest; effective_ref=${ref} source=${source}"
             failed=true
             continue
         fi
 
         if ! image_id=$(_doctor_pre_inspect_image "$ref"); then
             _DOCTOR_PRE_IMAGES_STATE="fail"
-            _doctor_fail "Candidate image is missing locally for service: ${service}; pull or build the candidate before downtime"
+            _doctor_fail "Candidate image is missing locally for service: ${service}; pull or build the candidate before downtime; effective_ref=${ref} source=${source}"
             failed=true
             continue
         fi
@@ -336,13 +479,13 @@ _doctor_pre_check_images() {
         local app_version=""
         if ! app_version=$(_doctor_pre_image_app_version "$backend_id"); then
             failed=true
-            _doctor_fail "Candidate backend image does not report APP_VERSION for service: backend"
+            _doctor_fail "Candidate backend image does not report APP_VERSION for service: backend; effective_ref=${refs[backend]:-unknown} source=${sources[backend]:-unknown}"
         elif [ -z "$app_version" ]; then
             failed=true
-            _doctor_fail "Candidate backend image has no baked release version for service: backend; expected=${expected}"
+            _doctor_fail "Candidate backend image has no baked release version for service: backend; expected=${expected}; effective_ref=${refs[backend]:-unknown} source=${sources[backend]:-unknown}"
         elif [ "$app_version" != "$expected" ]; then
             failed=true
-            _doctor_fail "Candidate backend image release version does not match the requested release: expected=${expected} observed=${app_version} for service: backend"
+            _doctor_fail "Candidate backend image release version does not match the requested release: expected=${expected} observed=${app_version} for service: backend; effective_ref=${refs[backend]:-unknown} source=${sources[backend]:-unknown}"
         else
             _doctor_pass "Candidate backend image baked release version matches the requested release: ${app_version}"
         fi
@@ -353,12 +496,14 @@ _doctor_pre_check_images() {
 
     local frontend_id="${ids[frontend]:-}"
     if [ -n "$frontend_id" ]; then
-        local evidence
+        local evidence observed_label="none"
+        observed_label=$(_doctor_pre_image_release_label "$frontend_id" 2> /dev/null || printf 'none')
+        [ -n "$observed_label" ] || observed_label="none"
         if evidence=$(_doctor_pre_frontend_release_evidence "$frontend_id" "${refs[frontend]:-}" "$expected"); then
             _doctor_pass "Candidate frontend image matches the requested release: ${expected} (verified by local ${evidence})"
         else
             failed=true
-            _doctor_fail "Candidate frontend image does not match the requested release: expected=${expected} for service: frontend; provide an image with the matching OCI version label, or an unlabeled image with a matching local release tag"
+            _doctor_fail "Candidate frontend image does not match the requested release: expected=${expected} for service: frontend; observed_label=${observed_label} effective_ref=${refs[frontend]:-unknown} source=${sources[frontend]:-unknown}; provide an image with the matching OCI version label, or an unlabeled image with a matching local release tag"
         fi
     fi
 
@@ -449,6 +594,32 @@ _doctor_pre_check_settings() {
         _DOCTOR_PRE_SETTINGS_STATE="pass"
         _doctor_pass "Rendered settings include required keys for backend, celery-worker and celery-beat"
     fi
+    _doctor_pre_advise_legacy_worker_overlay
+}
+
+_doctor_pre_advise_legacy_worker_overlay() {
+    local service block
+    for service in backend celery-worker celery-beat; do
+        block=$(_doctor_pre_service_block "$service" || true)
+        if [ -z "$block" ] || ! _doctor_pre_env_has_key "$block" SESSION_SECRET; then
+            return 0
+        fi
+    done
+    local file base read_path
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        base="$(basename "$file")"
+        read_path=$(_doctor_pre_config_file_read_path "$file" 2> /dev/null || true)
+        case "$base" in
+            *worker-session*) ;;
+            *worker*)
+                [ -n "$read_path" ] || continue
+                grep -q 'SESSION_SECRET' "$read_path" 2> /dev/null || continue
+                ;;
+            *) continue ;;
+        esac
+        _doctor_warn "Legacy worker-session overlay detected: ${file}; release Compose already supplies SESSION_SECRET to backend, celery-worker and celery-beat; remove it manually after worker heartbeat and Beat verification"
+    done < <(_doctor_pre_config_files)
 }
 
 _doctor_pre_current_revision() {

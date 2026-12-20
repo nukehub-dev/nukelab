@@ -272,7 +272,15 @@ async def test_recreation_uses_current_admission_policy_and_never_falls_back_to_
     ]
     response = await client.post("/api/servers/recreate", headers=auth(user_token), json=body)
     assert response.status_code == expected, response.text
-    assert response.json()["detail"]["code"] == code
+    detail = response.json()["detail"]
+    assert detail["code"] == code
+    if failure == "artifact_missing":
+        recovery = detail["recovery"]
+        assert recovery["missing_artifacts"] == ["runtime"]
+        assert recovery["template_active"] is True
+        assert recovery["can_deploy_current"] is True
+        assert recovery["runtime_reference"] == "approved:latest"
+        assert history["actual_runtime"]["local_id"] not in response.text
     assert [
         await db_session.scalar(select(func.count()).select_from(model))
         for model in (Server, Volume, ServerQueue)

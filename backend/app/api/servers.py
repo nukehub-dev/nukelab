@@ -385,6 +385,9 @@ def _launch_http_error(error):
     detail = {"code": code}
     if isinstance(error, QueueError) and error.queue_id is not None:
         detail["queue_id"] = str(error.queue_id)
+    recovery = getattr(error, "recovery", None)
+    if isinstance(recovery, dict) and recovery:
+        detail["recovery"] = recovery
     return HTTPException(status_code=status_code, detail=detail)
 
 

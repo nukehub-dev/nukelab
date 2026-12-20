@@ -1505,3 +1505,1030 @@ _nukelab_version() {
     fi
     echo "0.0.0-dev"
 }
+
+# ─── Storage Inventory Helpers ──────────────────────────────────────────────
+# Read-only inventory shared by `nukelabctl storage` and `nukelabctl clean`.
+# Nothing here pulls images, starts/stops containers, prunes resources, or
+# writes to the engine/database. Engine and database probes are bounded and
+# discard stderr. Collected metadata never includes environment variables,
+# owner identifiers, mounts, or credentials.
+
+_STORAGE_SCHEMA="nukelab.storage/v1"
+
+_storage_reset() {
+    _STORAGE_DATA_ROOT=""
+    _STORAGE_ENGINE_AVAILABLE=false
+    _STORAGE_SYSTEM_DF_AVAILABLE=false
+    _STORAGE_CONTAINERS_AVAILABLE=false
+    _STORAGE_IMAGES_AVAILABLE=false
+    _STORAGE_VOLUMES_AVAILABLE=false
+    _STORAGE_DB_AVAILABLE=false
+    _STORAGE_TEMPLATES_AVAILABLE=false
+    _STORAGE_REVISIONS_AVAILABLE=false
+    _STORAGE_ORPHAN_DB_AVAILABLE=false
+    _STORAGE_NOW_EPOCH=$(date +%s)
+    _STORAGE_HOST_PATHS=()
+    _STORAGE_SYSTEM_DF=()
+    _STORAGE_CONTAINER_IDS=()
+    _STORAGE_IMAGE_IDS=()
+    _STORAGE_VOLUME_NAMES=()
+    _STORAGE_DB_VOLUME_ORDER=()
+    declare -gA _STORAGE_PROTECTED_KEYS=()
+    declare -gA _STORAGE_DB_VOLUME_IDS_BY_NAME=()
+    declare -gA _STORAGE_DB_VOLUME_NAMES_BY_ID=()
+    declare -gA _STORAGE_DB_VOLUME_SIZE=()
+    declare -gA _STORAGE_DB_VOLUME_QUOTA=()
+    declare -gA _STORAGE_DB_VOLUME_STATUS=()
+    declare -gA _STORAGE_DB_VOLUME_LAST_MOUNTED=()
+    declare -gA _STORAGE_CONTAINER_NAME=()
+    declare -gA _STORAGE_CONTAINER_IMAGE=()
+    declare -gA _STORAGE_CONTAINER_RUNNING=()
+    declare -gA _STORAGE_CONTAINER_COMPOSE=()
+    declare -gA _STORAGE_CONTAINER_MANAGED=()
+    declare -gA _STORAGE_CONTAINER_SERVER_ID=()
+    declare -gA _STORAGE_CONTAINER_JOB_ID=()
+    declare -gA _STORAGE_CONTAINER_BATCH_PREP=()
+    declare -gA _STORAGE_CONTAINER_LAUNCH_ID=()
+    declare -gA _STORAGE_CONTAINER_RECOVERY=()
+    declare -gA _STORAGE_CONTAINER_TOOLCHAIN_LOCK=()
+    declare -gA _STORAGE_CONTAINER_TOOLCHAIN_POPULATE=()
+    declare -gA _STORAGE_CONTAINER_VOLUME_ID=()
+    declare -gA _STORAGE_CONTAINER_MOUNTS=()
+    declare -gA _STORAGE_CONTAINER_CLASS=()
+    declare -gA _STORAGE_CONTAINER_PROTECTED=()
+    declare -gA _STORAGE_CONTAINER_IMAGE_IDS=()
+    declare -gA _STORAGE_RUNNING_IMAGE_IDS=()
+    declare -gA _STORAGE_IMAGE_REFS=()
+    declare -gA _STORAGE_IMAGE_DIGESTS=()
+    declare -gA _STORAGE_IMAGE_UNTAGGED_REPOS=()
+    declare -gA _STORAGE_IMAGE_SIZE=()
+    declare -gA _STORAGE_IMAGE_CREATED=()
+    declare -gA _STORAGE_IMAGE_CLASS=()
+    declare -gA _STORAGE_IMAGE_PROTECTED=()
+    declare -gA _STORAGE_IMAGE_SEEN=()
+    declare -gA _STORAGE_VOLUME_MANAGED=()
+    declare -gA _STORAGE_VOLUME_LABEL_ID=()
+    declare -gA _STORAGE_VOLUME_COMPOSE=()
+    declare -gA _STORAGE_VOLUME_TOOLCHAIN_IMMUTABLE=()
+    declare -gA _STORAGE_VOLUME_TOOLCHAIN_IMAGE=()
+    declare -gA _STORAGE_VOLUME_CLASS=()
+    declare -gA _STORAGE_VOLUME_PROTECTED=()
+    declare -gA _STORAGE_VOLUME_USERS=()
+    declare -gA _STORAGE_EXISTING_SERVER_IDS=()
+    declare -gA _STORAGE_EXISTING_JOB_IDS=()
+    declare -gA _STORAGE_EXISTING_LAUNCH_IDS=()
+    declare -gA _STORAGE_EXISTING_VOLUME_REF_IDS=()
+    declare -gA _STORAGE_EXISTING_VOLUME_REF_NAMES=()
+}
+
+_storage_norm() {
+    local value="$1"
+    case "$value" in
+        "<no value>" | "<nil>" | "null") printf '' ;;
+        *) printf '%s' "$value" ;;
+    esac
+}
+
+_storage_is_uuid() {
+    [[ "${1:-}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]
+}
+
+_storage_is_volume_name() {
+    [[ "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$ ]]
+}
+
+_storage_json_escape() {
+    local value="${1:-}"
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    value="${value//$'\n'/\\n}"
+    value="${value//$'\r'/\\r}"
+    value="${value//$'\t'/\\t}"
+    printf '%s' "$value"
+}
+
+_storage_human_bytes() {
+    local bytes="${1:-0}"
+    [[ "$bytes" =~ ^[0-9]+$ ]] || bytes=0
+    if [ "$bytes" -lt 1024 ]; then
+        printf '%d B' "$bytes"
+    elif [ "$bytes" -lt 1048576 ]; then
+        awk -v b="$bytes" 'BEGIN { printf "%.2f KiB", b / 1024 }'
+    elif [ "$bytes" -lt 1073741824 ]; then
+        awk -v b="$bytes" 'BEGIN { printf "%.2f MiB", b / 1048576 }'
+    elif [ "$bytes" -lt 1099511627776 ]; then
+        awk -v b="$bytes" 'BEGIN { printf "%.2f GiB", b / 1073741824 }'
+    else
+        awk -v b="$bytes" 'BEGIN { printf "%.2f TiB", b / 1099511627776 }'
+    fi
+}
+
+_storage_human_age() {
+    local seconds="${1:-0}"
+    [[ "$seconds" =~ ^[0-9]+$ ]] || {
+        printf 'unknown'
+        return 0
+    }
+    if [ "$seconds" -lt 60 ]; then
+        printf '%ds' "$seconds"
+    elif [ "$seconds" -lt 3600 ]; then
+        printf '%dm' $((seconds / 60))
+    elif [ "$seconds" -lt 86400 ]; then
+        printf '%dh' $((seconds / 3600))
+    else
+        printf '%dd' $((seconds / 86400))
+    fi
+}
+
+# Bounded, SELECT-only query through the stack's postgres service. Callers only
+# pass fixed SQL or validated UUID/volume-name literals. Returns nonzero when
+# the database is unavailable or the query fails; stderr is discarded.
+_storage_psql() {
+    local sql="$1"
+    [ -n "${COMPOSE:-}" ] || return 1
+    local -a compose_args=()
+    if declare -p COMPOSE_ARGS > /dev/null 2>&1; then
+        compose_args=("${COMPOSE_ARGS[@]}")
+    fi
+    # COMPOSE may be a multi-word command ("docker compose"); the split is
+    # intentional, matching the rest of the management scripts.
+    local _rc=0
+    # shellcheck disable=SC2086
+    _nukelab_timeout 15 $COMPOSE ${compose_args[@]+"${compose_args[@]}"} exec -T postgres \
+        psql -X -q -t -A -F '|' -v ON_ERROR_STOP=1 \
+        -U "${DATABASE_USER:-nukelab}" -d "${DATABASE_NAME:-nukelab}" \
+        -c "$sql" 2> /dev/null < /dev/null || _rc=$?
+    return "$_rc"
+}
+
+_storage_add_protected_key() {
+    local raw="${1:-}" reason="${2:-approved_revision}"
+    raw="${raw,,}"
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    raw="${raw%"${raw##*[![:space:]]}"}"
+    [ -n "$raw" ] || return 0
+    [ "$raw" = "<none>" ] && return 0
+    if [ -z "${_STORAGE_PROTECTED_KEYS[$raw]:-}" ]; then
+        _STORAGE_PROTECTED_KEYS["$raw"]="$reason"
+    fi
+    local repo=""
+    if [[ "$raw" == *@* ]]; then
+        repo="${raw%%@*}"
+    elif [[ "$raw" != sha256:* ]]; then
+        repo="$raw"
+        if [[ "$raw" =~ ^(.+):([^:/]+)$ ]]; then
+            repo="${BASH_REMATCH[1]}"
+        elif [ "$raw" = "$repo" ]; then
+            local latest_key="${raw}:latest"
+            if [ -z "${_STORAGE_PROTECTED_KEYS[$latest_key]:-}" ]; then
+                _STORAGE_PROTECTED_KEYS["$latest_key"]="$reason"
+            fi
+        fi
+    fi
+    if [ -n "$repo" ] && [ -z "${_STORAGE_PROTECTED_KEYS[$repo]:-}" ]; then
+        _STORAGE_PROTECTED_KEYS["$repo"]="$reason"
+    fi
+    return 0
+}
+
+_storage_image_protection_reason() {
+    local key lower repo
+    for key in "$@"; do
+        [ -n "$key" ] || continue
+        lower="${key,,}"
+        if [ -n "${_STORAGE_PROTECTED_KEYS[$lower]:-}" ]; then
+            printf '%s\n' "${_STORAGE_PROTECTED_KEYS[$lower]}"
+            return 0
+        fi
+        if [[ "$lower" != sha256:* && "$lower" != *@* ]]; then
+            repo="$lower"
+            if [[ "$lower" =~ ^(.+):([^:/]+)$ ]]; then
+                repo="${BASH_REMATCH[1]}"
+            fi
+            if [ -n "${_STORAGE_PROTECTED_KEYS[$repo]:-}" ]; then
+                printf '%s\n' "${_STORAGE_PROTECTED_KEYS[$repo]}"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+_storage_protection_metadata_complete() {
+    [ "$_STORAGE_DB_AVAILABLE" = true ] \
+        && [ "$_STORAGE_TEMPLATES_AVAILABLE" = true ] \
+        && [ "$_STORAGE_REVISIONS_AVAILABLE" = true ]
+}
+
+_storage_load_db_metadata() {
+    local out=""
+    local id name size quota status last_mounted
+    if out=$(_storage_psql "SELECT id::text, name, COALESCE(size_bytes, 0)::text, CASE WHEN max_size_bytes IS NULL THEN '' ELSE max_size_bytes::text END, COALESCE(status, ''), COALESCE(FLOOR(EXTRACT(EPOCH FROM last_mounted_at))::bigint, 0)::text FROM volumes ORDER BY COALESCE(size_bytes, 0) DESC, name"); then
+        _STORAGE_DB_AVAILABLE=true
+        while IFS='|' read -r id name size quota status last_mounted || [[ -n "$id" ]]; do
+            [ -n "$name" ] || continue
+            _STORAGE_DB_VOLUME_ORDER+=("$name")
+            _STORAGE_DB_VOLUME_IDS_BY_NAME["$name"]="$id"
+            _STORAGE_DB_VOLUME_NAMES_BY_ID["${id,,}"]="$name"
+            _STORAGE_DB_VOLUME_SIZE["$name"]="${size:-0}"
+            _STORAGE_DB_VOLUME_QUOTA["$name"]="${quota:-}"
+            _STORAGE_DB_VOLUME_STATUS["$name"]="${status:-}"
+            _STORAGE_DB_VOLUME_LAST_MOUNTED["$name"]="${last_mounted:-0}"
+        done <<< "$out"
+    fi
+
+    local image tool_image
+    if out=$(_storage_psql "SELECT COALESCE(image, ''), COALESCE(tool_image, '') FROM environment_templates"); then
+        _STORAGE_TEMPLATES_AVAILABLE=true
+        while IFS='|' read -r image tool_image || [[ -n "$image" ]]; do
+            [ -n "$image" ] && _storage_add_protected_key "$image" environment_template
+            [ -n "$tool_image" ] && _storage_add_protected_key "$tool_image" environment_template
+        done <<< "$out"
+    fi
+
+    local rl rv rr tl tv tr ci cti key
+    if out=$(_storage_psql "SELECT COALESCE(runtime_identity->>'local_id', ''), COALESCE(runtime_identity->>'verified_reference', ''), COALESCE(runtime_identity->>'requested_reference', ''), COALESCE(toolchain_identity->>'local_id', ''), COALESCE(toolchain_identity->>'verified_reference', ''), COALESCE(toolchain_identity->>'requested_reference', ''), COALESCE(configuration->>'image', ''), COALESCE(configuration->>'tool_image', '') FROM environment_revisions"); then
+        _STORAGE_REVISIONS_AVAILABLE=true
+        while IFS='|' read -r rl rv rr tl tv tr ci cti || [[ -n "$rl" ]]; do
+            for key in "$rl" "$rv" "$rr" "$tl" "$tv" "$tr" "$ci" "$cti"; do
+                [ -n "$key" ] && _storage_add_protected_key "$key" approved_revision
+            done
+        done <<< "$out"
+    fi
+    return 0
+}
+
+_storage_collect_engine() {
+    if ! command -v "$CONTAINER_ENGINE" > /dev/null 2>&1; then
+        return 0
+    fi
+    local root="" alt=""
+    if root=$(_nukelab_timeout 10 "$CONTAINER_ENGINE" info --format '{{.DockerRootDir}}' 2> /dev/null < /dev/null); then
+        _STORAGE_ENGINE_AVAILABLE=true
+    fi
+    root=$(_storage_norm "$root")
+    if [ -z "$root" ] || [ "$root" = "unavailable" ]; then
+        root=""
+        if alt=$(_nukelab_timeout 10 "$CONTAINER_ENGINE" info --format '{{.Store.GraphRoot}}' 2> /dev/null < /dev/null); then
+            _STORAGE_ENGINE_AVAILABLE=true
+            alt=$(_storage_norm "$alt")
+            [ "$alt" = "unavailable" ] && alt=""
+            root="$alt"
+        fi
+    fi
+    _STORAGE_DATA_ROOT="$root"
+    if [ "$_STORAGE_ENGINE_AVAILABLE" != true ]; then
+        if _nukelab_timeout 10 "$CONTAINER_ENGINE" info > /dev/null 2>&1 < /dev/null; then
+            _STORAGE_ENGINE_AVAILABLE=true
+        fi
+    fi
+    return 0
+}
+
+_storage_collect_filesystems() {
+    local -a paths=()
+    local -A seen=()
+    local path
+    for path in "$DIR" "/data" "${VOLUME_STORAGE_PATH:-}" "$_STORAGE_DATA_ROOT"; do
+        [ -n "$path" ] || continue
+        [ -z "${seen[$path]:-}" ] || continue
+        seen["$path"]=1
+        paths+=("$path")
+    done
+
+    for path in "${paths[@]}"; do
+        if [ ! -e "$path" ]; then
+            _STORAGE_HOST_PATHS+=("$path|0|0|0|0||")
+            continue
+        fi
+        local line="" total="" used="" avail="" cap="" mnt=""
+        line=$(df -Pk "$path" 2> /dev/null | awk 'NR==2 {print $2 "|" $3 "|" $4 "|" $5 "|" $6}') || line=""
+        if [ -z "$line" ]; then
+            _STORAGE_HOST_PATHS+=("$path|1|0|0|0||")
+            continue
+        fi
+        IFS='|' read -r total used avail cap mnt <<< "$line"
+        [[ "$total" =~ ^[0-9]+$ ]] || total=0
+        [[ "$used" =~ ^[0-9]+$ ]] || used=0
+        [[ "$avail" =~ ^[0-9]+$ ]] || avail=0
+        [ -n "$mnt" ] || mnt="$path"
+        _STORAGE_HOST_PATHS+=("$path|1|$((total * 1024))|$((used * 1024))|$((avail * 1024))|$cap|$mnt")
+    done
+    return 0
+}
+
+_storage_collect_system_df() {
+    local out=""
+    if out=$(_nukelab_timeout 20 "$CONTAINER_ENGINE" system df --format '{{.Type}}|{{.TotalCount}}|{{.Active}}|{{.Size}}|{{.Reclaimable}}' 2> /dev/null < /dev/null) && [ -n "$out" ]; then
+        local type total active size reclaim
+        while IFS='|' read -r type total active size reclaim || [[ -n "$type" ]]; do
+            [ -n "$type" ] || continue
+            [ "${type^^}" = "TYPE" ] && continue
+            type=$(_storage_norm "$type")
+            total=$(_storage_norm "$total")
+            active=$(_storage_norm "$active")
+            size=$(_storage_norm "$size")
+            reclaim=$(_storage_norm "$reclaim")
+            _STORAGE_SYSTEM_DF+=("$type|$total|$active|$size|$reclaim")
+        done <<< "$out"
+        _STORAGE_SYSTEM_DF_AVAILABLE=true
+        return 0
+    fi
+
+    # Fallback for engines whose `system df --format` differs: parse the plain
+    # table without relying on Docker's reclaimable value for any decision.
+    local raw=""
+    if raw=$(_nukelab_timeout 20 "$CONTAINER_ENGINE" system df 2> /dev/null < /dev/null) && [ -n "$raw" ]; then
+        local line type rest total active size reclaim
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            type=""
+            rest=""
+            case "$line" in
+                Images[[:space:]]*)
+                    type="Images"
+                    rest="${line#Images}"
+                    ;;
+                Containers[[:space:]]*)
+                    type="Containers"
+                    rest="${line#Containers}"
+                    ;;
+                "Local Volumes"[[:space:]]*)
+                    type="Local Volumes"
+                    rest="${line#Local Volumes}"
+                    ;;
+                "Build Cache"[[:space:]]*)
+                    type="Build Cache"
+                    rest="${line#Build Cache}"
+                    ;;
+                *) continue ;;
+            esac
+            read -r total active size reclaim <<< "$rest"
+            _STORAGE_SYSTEM_DF+=("$type|$total|$active|$size|$reclaim")
+        done <<< "$raw"
+        if [ ${#_STORAGE_SYSTEM_DF[@]} -gt 0 ]; then
+            _STORAGE_SYSTEM_DF_AVAILABLE=true
+        fi
+    fi
+    return 0
+}
+
+_storage_collect_containers() {
+    local ids_out=""
+    if ! ids_out=$(_nukelab_timeout 15 "$CONTAINER_ENGINE" ps -aq 2> /dev/null < /dev/null); then
+        return 0
+    fi
+    local -a ids=()
+    local line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [ -n "$line" ] && ids+=("$line")
+    done <<< "$ids_out"
+    _STORAGE_CONTAINERS_AVAILABLE=true
+    [ ${#ids[@]} -gt 0 ] || return 0
+
+    local fmt='{{.Id}}|{{.Image}}|{{.Name}}|{{.State.Running}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "nukelab.managed"}}|{{index .Config.Labels "nukelab.server.id"}}|{{index .Config.Labels "nukelab.job.id"}}|{{index .Config.Labels "nukelab.batch.prep"}}|{{index .Config.Labels "nukelab.launch.id"}}|{{index .Config.Labels "nukelab.recovery.operation"}}|{{index .Config.Labels "nukelab.toolchain.lock"}}|{{index .Config.Labels "nukelab.toolchain.populate"}}|{{index .Config.Labels "nukelab.volume.id"}}|{{range .Mounts}}{{.Name}},{{end}}'
+    local out=""
+    if ! out=$(_nukelab_timeout 20 "$CONTAINER_ENGINE" inspect --format "$fmt" "${ids[@]}" 2> /dev/null < /dev/null); then
+        # One container may have disappeared between ps and inspect; retry
+        # individually and keep the ones that still exist.
+        out=""
+        local id one
+        for id in "${ids[@]}"; do
+            one=""
+            if one=$(_nukelab_timeout 10 "$CONTAINER_ENGINE" inspect --format "$fmt" "$id" 2> /dev/null < /dev/null); then
+                out+="$one"$'\n'
+            fi
+        done
+        [ -n "$out" ] || return 0
+    fi
+
+    local cid image cname running compose managed server_id job_id batch_prep launch_id
+    local recovery toolchain_lock toolchain_populate volume_id mounts_raw
+    while IFS='|' read -r cid image cname running compose managed server_id job_id batch_prep launch_id recovery toolchain_lock toolchain_populate volume_id mounts_raw || [[ -n "$cid" ]]; do
+        [ -n "$cid" ] || continue
+        cid="${cid,,}"
+        image=$(_storage_norm "${image,,}")
+        cname="${cname#/}"
+        cname=$(_storage_norm "$cname")
+        running=$(_storage_norm "$running")
+        compose=$(_storage_norm "$compose")
+        managed=$(_storage_norm "$managed")
+        server_id=$(_storage_norm "$server_id")
+        job_id=$(_storage_norm "$job_id")
+        batch_prep=$(_storage_norm "$batch_prep")
+        launch_id=$(_storage_norm "$launch_id")
+        recovery=$(_storage_norm "$recovery")
+        toolchain_lock=$(_storage_norm "$toolchain_lock")
+        toolchain_populate=$(_storage_norm "$toolchain_populate")
+        volume_id=$(_storage_norm "$volume_id")
+        mounts_raw=$(_storage_norm "$mounts_raw")
+        if [ "$running" = "true" ] || [ "$running" = "True" ] || [ "$running" = "1" ]; then
+            running=true
+        else
+            running=false
+        fi
+        mounts_raw="${mounts_raw%,}"
+
+        _STORAGE_CONTAINER_IDS+=("$cid")
+        _STORAGE_CONTAINER_NAME["$cid"]="$cname"
+        _STORAGE_CONTAINER_IMAGE["$cid"]="$image"
+        _STORAGE_CONTAINER_RUNNING["$cid"]="$running"
+        _STORAGE_CONTAINER_COMPOSE["$cid"]="$compose"
+        _STORAGE_CONTAINER_MANAGED["$cid"]="$managed"
+        _STORAGE_CONTAINER_SERVER_ID["$cid"]="$server_id"
+        _STORAGE_CONTAINER_JOB_ID["$cid"]="$job_id"
+        _STORAGE_CONTAINER_BATCH_PREP["$cid"]="$batch_prep"
+        _STORAGE_CONTAINER_LAUNCH_ID["$cid"]="$launch_id"
+        _STORAGE_CONTAINER_RECOVERY["$cid"]="$recovery"
+        _STORAGE_CONTAINER_TOOLCHAIN_LOCK["$cid"]="$toolchain_lock"
+        _STORAGE_CONTAINER_TOOLCHAIN_POPULATE["$cid"]="$toolchain_populate"
+        _STORAGE_CONTAINER_VOLUME_ID["$cid"]="$volume_id"
+        _STORAGE_CONTAINER_MOUNTS["$cid"]="$mounts_raw"
+
+        if [ -n "$image" ]; then
+            _STORAGE_CONTAINER_IMAGE_IDS["$image"]=1
+            if [ "$running" = "true" ]; then
+                _STORAGE_RUNNING_IMAGE_IDS["$image"]=1
+            fi
+        fi
+        if [ -n "$mounts_raw" ]; then
+            local -a mounts=()
+            local mount
+            IFS=',' read -ra mounts <<< "$mounts_raw"
+            for mount in "${mounts[@]}"; do
+                [ -n "$mount" ] || continue
+                _STORAGE_VOLUME_USERS["$mount"]+="$cid"$'\n'
+            done
+        fi
+    done <<< "$out"
+    return 0
+}
+
+_storage_collect_images() {
+    local out=""
+    local fmt6='{{.ID}}|{{.Repository}}|{{.Tag}}|{{.CreatedSince}}|{{.Size}}|{{.Digest}}'
+    local fmt5='{{.ID}}|{{.Repository}}|{{.Tag}}|{{.CreatedSince}}|{{.Size}}'
+    local has_digest=true
+    if out=$(_nukelab_timeout 30 "$CONTAINER_ENGINE" images -a --no-trunc --format "$fmt6" 2> /dev/null < /dev/null); then
+        _STORAGE_IMAGES_AVAILABLE=true
+    elif out=$(_nukelab_timeout 30 "$CONTAINER_ENGINE" images -a --no-trunc --format "$fmt5" 2> /dev/null < /dev/null); then
+        _STORAGE_IMAGES_AVAILABLE=true
+        has_digest=false
+    else
+        return 0
+    fi
+    [ -n "$out" ] || return 0
+
+    local id repo tag created size digest
+    while IFS='|' read -r id repo tag created size digest || [[ -n "$id" ]]; do
+        [ -n "$id" ] || continue
+        id="${id,,}"
+        if [ -z "${_STORAGE_IMAGE_SEEN[$id]:-}" ]; then
+            _STORAGE_IMAGE_SEEN["$id"]=1
+            _STORAGE_IMAGE_IDS+=("$id")
+            _STORAGE_IMAGE_SIZE["$id"]="${size:-}"
+            _STORAGE_IMAGE_CREATED["$id"]="${created:-}"
+            _STORAGE_IMAGE_REFS["$id"]=""
+            _STORAGE_IMAGE_DIGESTS["$id"]=""
+            _STORAGE_IMAGE_UNTAGGED_REPOS["$id"]=""
+        fi
+        if $has_digest; then
+            digest=$(_storage_norm "${digest:-}")
+        else
+            digest=""
+        fi
+        repo=$(_storage_norm "${repo:-}")
+        tag=$(_storage_norm "${tag:-}")
+        if [ -n "$digest" ] && [[ "$digest" == sha256:* ]]; then
+            _STORAGE_IMAGE_DIGESTS["$id"]+="$digest"$'\n'
+        fi
+        if [ -n "$repo" ] && [ "$repo" != "<none>" ]; then
+            if [ -n "$tag" ] && [ "$tag" != "<none>" ]; then
+                _STORAGE_IMAGE_REFS["$id"]+="${repo}:${tag}|${repo}|${tag}"$'\n'
+            else
+                _STORAGE_IMAGE_UNTAGGED_REPOS["$id"]+="$repo"$'\n'
+            fi
+        fi
+    done <<< "$out"
+    return 0
+}
+
+_storage_collect_volumes() {
+    local names_out=""
+    if ! names_out=$(_nukelab_timeout 15 "$CONTAINER_ENGINE" volume ls -q 2> /dev/null < /dev/null); then
+        return 0
+    fi
+    local -a names=()
+    local line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [ -n "$line" ] && names+=("$line")
+    done <<< "$names_out"
+    _STORAGE_VOLUMES_AVAILABLE=true
+    [ ${#names[@]} -gt 0 ] || return 0
+
+    local fmt='{{.Name}}|{{.Driver}}|{{index .Labels "nukelab.managed"}}|{{index .Labels "nukelab.volume.id"}}|{{index .Labels "com.docker.compose.project"}}|{{index .Labels "nukelab.toolchain.immutable"}}|{{index .Labels "nukelab.toolchain.image"}}'
+    local out=""
+    if ! out=$(_nukelab_timeout 20 "$CONTAINER_ENGINE" volume inspect --format "$fmt" "${names[@]}" 2> /dev/null < /dev/null); then
+        out=""
+        local name one
+        for name in "${names[@]}"; do
+            one=""
+            if one=$(_nukelab_timeout 10 "$CONTAINER_ENGINE" volume inspect --format "$fmt" "$name" 2> /dev/null < /dev/null); then
+                out+="$one"$'\n'
+            fi
+        done
+        [ -n "$out" ] || return 0
+    fi
+
+    local vname driver managed volume_id compose toolchain_immutable toolchain_image
+    while IFS='|' read -r vname driver managed volume_id compose toolchain_immutable toolchain_image || [[ -n "$vname" ]]; do
+        [ -n "$vname" ] || continue
+        vname=$(_storage_norm "$vname")
+        driver=$(_storage_norm "$driver")
+        managed=$(_storage_norm "$managed")
+        volume_id=$(_storage_norm "$volume_id")
+        compose=$(_storage_norm "$compose")
+        toolchain_immutable=$(_storage_norm "$toolchain_immutable")
+        toolchain_image=$(_storage_norm "$toolchain_image")
+        _STORAGE_VOLUME_NAMES+=("$vname")
+        _STORAGE_VOLUME_MANAGED["$vname"]="$managed"
+        _STORAGE_VOLUME_LABEL_ID["$vname"]="$volume_id"
+        _STORAGE_VOLUME_COMPOSE["$vname"]="$compose"
+        _STORAGE_VOLUME_TOOLCHAIN_IMMUTABLE["$vname"]="$toolchain_immutable"
+        _STORAGE_VOLUME_TOOLCHAIN_IMAGE["$vname"]="$toolchain_image"
+    done <<< "$out"
+    return 0
+}
+
+_storage_sql_in_list() {
+    local first=true value
+    for value in "$@"; do
+        if $first; then
+            first=false
+        else
+            printf ','
+        fi
+        printf "'%s'" "$value"
+    done
+}
+
+_storage_sql_like_clauses() {
+    local column="$1" first=true value
+    shift
+    for value in "$@"; do
+        if $first; then
+            first=false
+        else
+            printf ' OR '
+        fi
+        printf "%s LIKE '%%%s%%'" "$column" "$value"
+    done
+}
+
+_storage_collect_orphan_refs() {
+    _STORAGE_ORPHAN_DB_AVAILABLE=false
+    declare -gA _STORAGE_EXISTING_SERVER_IDS=()
+    declare -gA _STORAGE_EXISTING_JOB_IDS=()
+    declare -gA _STORAGE_EXISTING_LAUNCH_IDS=()
+    declare -gA _STORAGE_EXISTING_VOLUME_REF_IDS=()
+    declare -gA _STORAGE_EXISTING_VOLUME_REF_NAMES=()
+
+    local -A cand_server=() cand_job=() cand_launch=() cand_volume=() cand_volume_name=()
+    local cid value vname
+    for cid in "${_STORAGE_CONTAINER_IDS[@]}"; do
+        value="${_STORAGE_CONTAINER_SERVER_ID[$cid]:-}"
+        if [ -n "$value" ] && _storage_is_uuid "$value"; then
+            cand_server["${value,,}"]=1
+        fi
+        for value in "${_STORAGE_CONTAINER_JOB_ID[$cid]:-}" "${_STORAGE_CONTAINER_BATCH_PREP[$cid]:-}"; do
+            if [ -n "$value" ] && _storage_is_uuid "$value"; then
+                cand_job["${value,,}"]=1
+            fi
+        done
+        value="${_STORAGE_CONTAINER_LAUNCH_ID[$cid]:-}"
+        if [ -n "$value" ] && _storage_is_uuid "$value"; then
+            cand_launch["${value,,}"]=1
+        fi
+        value="${_STORAGE_CONTAINER_VOLUME_ID[$cid]:-}"
+        if [ -n "$value" ] && _storage_is_uuid "$value"; then
+            cand_volume["${value,,}"]=1
+        fi
+    done
+    for vname in "${_STORAGE_VOLUME_NAMES[@]}"; do
+        value="${_STORAGE_VOLUME_LABEL_ID[$vname]:-}"
+        if [ -n "$value" ] && _storage_is_uuid "$value"; then
+            cand_volume["${value,,}"]=1
+        fi
+        if [ -n "${_STORAGE_VOLUME_MANAGED[$vname]:-}" ] || [ -n "$value" ]; then
+            if _storage_is_volume_name "$vname"; then
+                cand_volume_name["$vname"]=1
+            fi
+        fi
+    done
+
+    [ "$_STORAGE_DB_AVAILABLE" = true ] || return 0
+    if [ ${#cand_server[@]} -eq 0 ] && [ ${#cand_job[@]} -eq 0 ] \
+        && [ ${#cand_launch[@]} -eq 0 ] && [ ${#cand_volume[@]} -eq 0 ]; then
+        _STORAGE_ORPHAN_DB_AVAILABLE=true
+        return 0
+    fi
+
+    local -a parts=()
+    local list
+    if [ ${#cand_server[@]} -gt 0 ]; then
+        list=$(_storage_sql_in_list "${!cand_server[@]}")
+        parts+=("SELECT 'server|' || id::text FROM servers WHERE id IN ($list)")
+    fi
+    if [ ${#cand_job[@]} -gt 0 ]; then
+        list=$(_storage_sql_in_list "${!cand_job[@]}")
+        parts+=("SELECT 'job|' || id::text FROM batch_jobs WHERE id IN ($list)")
+    fi
+    if [ ${#cand_launch[@]} -gt 0 ]; then
+        list=$(_storage_sql_in_list "${!cand_launch[@]}")
+        parts+=("SELECT 'launch|' || id::text FROM server_launch_operations WHERE id IN ($list)")
+    fi
+    if [ ${#cand_volume[@]} -gt 0 ]; then
+        local vlist vlike alike mlike pmlike nlist
+        vlist=$(_storage_sql_in_list "${!cand_volume[@]}")
+        alike=$(_storage_sql_like_clauses "input_volumes::text" "${!cand_volume[@]}")
+        vlike=$(_storage_sql_like_clauses "volume_snapshot::text" "${!cand_volume[@]}")
+        mlike=$(_storage_sql_like_clauses "mounts::text" "${!cand_volume[@]}")
+        pmlike=$(_storage_sql_like_clauses "previous_mounts::text" "${!cand_volume[@]}")
+        parts+=("SELECT 'volume_ref|' || id::text FROM servers WHERE volume_id IN ($vlist)")
+        parts+=("SELECT 'volume_ref|' || volume_id::text FROM server_volumes WHERE volume_id IN ($vlist)")
+        parts+=("SELECT 'volume_ref|' || id::text FROM batch_jobs WHERE volume_id IN ($vlist) OR $alike OR $vlike")
+        parts+=("SELECT 'volume_ref|' || id::text FROM batch_job_groups WHERE volume_id IN ($vlist) OR $alike")
+        parts+=("SELECT 'volume_ref|' || volume_id::text FROM volume_operations WHERE volume_id IN ($vlist)")
+        parts+=("SELECT 'volume_ref|' || id::text FROM server_launch_operations WHERE $mlike OR $pmlike")
+        parts+=("SELECT 'volume_ref|' || source_volume_id::text FROM volume_backups WHERE source_volume_id IN ($vlist)")
+        parts+=("SELECT 'volume_ref|' || destination_volume_id::text FROM volume_restores WHERE destination_volume_id IN ($vlist)")
+        if [ ${#cand_volume_name[@]} -gt 0 ]; then
+            nlist=$(_storage_sql_in_list "${!cand_volume_name[@]}")
+            parts+=("SELECT 'volume_ref_name|' || volume_name FROM volume_backups WHERE volume_name IN ($nlist)")
+            parts+=("SELECT 'volume_ref_name|' || destination_name FROM volume_restores WHERE destination_name IN ($nlist)")
+        fi
+    fi
+
+    local sql="" part
+    for part in "${parts[@]}"; do
+        [ -n "$sql" ] && sql+=$'\nUNION ALL\n'
+        sql+="$part"
+    done
+    local out=""
+    if ! out=$(_storage_psql "$sql"); then
+        return 0
+    fi
+    local kind ref
+    while IFS='|' read -r kind ref || [[ -n "$kind" ]]; do
+        [ -n "$kind" ] || continue
+        case "$kind" in
+            server) _STORAGE_EXISTING_SERVER_IDS["${ref,,}"]=1 ;;
+            job) _STORAGE_EXISTING_JOB_IDS["${ref,,}"]=1 ;;
+            launch) _STORAGE_EXISTING_LAUNCH_IDS["${ref,,}"]=1 ;;
+            volume_ref) _STORAGE_EXISTING_VOLUME_REF_IDS["${ref,,}"]=1 ;;
+            volume_ref_name) _STORAGE_EXISTING_VOLUME_REF_NAMES["$ref"]=1 ;;
+        esac
+    done <<< "$out"
+    _STORAGE_ORPHAN_DB_AVAILABLE=true
+    return 0
+}
+
+_storage_classify_containers() {
+    local cid class protected refs_present invalid any_existing value managed
+    for cid in "${_STORAGE_CONTAINER_IDS[@]}"; do
+        class=""
+        protected=""
+        managed="${_STORAGE_CONTAINER_MANAGED[$cid]:-}"
+        if [ -n "${_STORAGE_CONTAINER_COMPOSE[$cid]:-}" ]; then
+            class="compose_service"
+            protected="compose_project"
+        elif [ -n "${_STORAGE_CONTAINER_RECOVERY[$cid]:-}" ] \
+            || [ -n "${_STORAGE_CONTAINER_TOOLCHAIN_LOCK[$cid]:-}" ] \
+            || [ -n "${_STORAGE_CONTAINER_TOOLCHAIN_POPULATE[$cid]:-}" ]; then
+            class="protected_helper"
+            protected="active_helper_label"
+        else
+            refs_present=false
+            invalid=false
+            any_existing=false
+            value="${_STORAGE_CONTAINER_SERVER_ID[$cid]:-}"
+            if [ -n "$value" ]; then
+                refs_present=true
+                if _storage_is_uuid "$value"; then
+                    if [ -n "${_STORAGE_EXISTING_SERVER_IDS[${value,,}]:-}" ]; then
+                        any_existing=true
+                    fi
+                else
+                    invalid=true
+                fi
+            fi
+            for value in "${_STORAGE_CONTAINER_JOB_ID[$cid]:-}" "${_STORAGE_CONTAINER_BATCH_PREP[$cid]:-}"; do
+                if [ -n "$value" ]; then
+                    refs_present=true
+                    if _storage_is_uuid "$value"; then
+                        if [ -n "${_STORAGE_EXISTING_JOB_IDS[${value,,}]:-}" ]; then
+                            any_existing=true
+                        fi
+                    else
+                        invalid=true
+                    fi
+                fi
+            done
+            value="${_STORAGE_CONTAINER_LAUNCH_ID[$cid]:-}"
+            if [ -n "$value" ]; then
+                refs_present=true
+                if _storage_is_uuid "$value"; then
+                    if [ -n "${_STORAGE_EXISTING_LAUNCH_IDS[${value,,}]:-}" ]; then
+                        any_existing=true
+                    fi
+                else
+                    invalid=true
+                fi
+            fi
+            value="${_STORAGE_CONTAINER_VOLUME_ID[$cid]:-}"
+            if [ -n "$value" ] && ! _storage_is_uuid "$value"; then
+                invalid=true
+            fi
+
+            if $invalid; then
+                class="nukelab_managed_unknown"
+                protected="unclassified_reference"
+            elif $refs_present; then
+                if $any_existing; then
+                    class="nukelab_managed"
+                    protected="live_reference"
+                elif [ "$_STORAGE_ORPHAN_DB_AVAILABLE" = true ]; then
+                    class="orphan_container"
+                    protected=""
+                else
+                    class="nukelab_managed_unknown"
+                    protected="orphan_db_unavailable"
+                fi
+            elif [ "$managed" = "true" ]; then
+                class="nukelab_managed_unknown"
+                protected="no_reference_label"
+            else
+                class="external_container"
+                protected=""
+            fi
+        fi
+        _STORAGE_CONTAINER_CLASS["$cid"]="$class"
+        _STORAGE_CONTAINER_PROTECTED["$cid"]="$protected"
+    done
+    return 0
+}
+
+_storage_classify_volumes() {
+    local vname class protected vid lower_vid
+    for vname in "${_STORAGE_VOLUME_NAMES[@]}"; do
+        class=""
+        protected=""
+        vid="${_STORAGE_VOLUME_LABEL_ID[$vname]:-}"
+        lower_vid="${vid,,}"
+        if [ "${_STORAGE_VOLUME_TOOLCHAIN_IMMUTABLE[$vname]:-}" = "true" ] \
+            || [ -n "${_STORAGE_VOLUME_TOOLCHAIN_IMAGE[$vname]:-}" ] \
+            || [[ "$vname" == nukelab-toolchain-* ]]; then
+            class="toolchain_cache"
+            protected="toolchain_cache"
+        elif [ -n "${_STORAGE_DB_VOLUME_IDS_BY_NAME[$vname]:-}" ] \
+            || { [ -n "$vid" ] && [ -n "${_STORAGE_DB_VOLUME_NAMES_BY_ID[$lower_vid]:-}" ]; }; then
+            class="db_user_volume"
+            protected="db_user_volume"
+        elif [ -n "${_STORAGE_VOLUME_COMPOSE[$vname]:-}" ]; then
+            class="shared_compose_volume"
+            protected="shared_compose_volume"
+        elif [ -n "$vid" ]; then
+            if ! _storage_is_uuid "$vid"; then
+                class="nukelab_managed_volume"
+                protected="unclassified_reference"
+            elif [ "$_STORAGE_ORPHAN_DB_AVAILABLE" != true ]; then
+                class="nukelab_managed_volume"
+                protected="orphan_db_unavailable"
+            elif [ -n "${_STORAGE_EXISTING_VOLUME_REF_IDS[$lower_vid]:-}" ] \
+                || [ -n "${_STORAGE_EXISTING_VOLUME_REF_NAMES[$vname]:-}" ]; then
+                class="recovery_referenced_volume"
+                protected="recovery_reference"
+            else
+                class="orphan_volume"
+                protected=""
+            fi
+        elif [ "${_STORAGE_VOLUME_MANAGED[$vname]:-}" = "true" ]; then
+            class="nukelab_managed_volume"
+            protected="unclassified_managed_volume"
+        else
+            class="external_volume"
+            protected=""
+        fi
+        _STORAGE_VOLUME_CLASS["$vname"]="$class"
+        _STORAGE_VOLUME_PROTECTED["$vname"]="$protected"
+    done
+    return 0
+}
+
+_storage_repo_is_nukelab_app() {
+    case "${1##*/}" in
+        nukelab-backend | nukelab-backend-test | nukelab-frontend | nukelab-auth-sidecar | nukelab-volume-helper)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+_storage_repo_is_environment_template() {
+    local repo="$1" base="${1##*/}"
+    case "$base" in
+        nukelab-environment-* | nukelab-environments-* | nukelab-workspace* | nukelab-radiation-transport*)
+            return 0
+            ;;
+    esac
+    if [[ "$repo" == nukelab/* || "$repo" == nukelab-* ]]; then
+        _storage_repo_is_nukelab_app "$repo" && return 1
+        return 0
+    fi
+    return 1
+}
+
+_storage_is_release_tag() {
+    [[ "${1:-}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([._+-][A-Za-z0-9._-]+)?$ ]]
+}
+
+_storage_current_version() {
+    local version="${NUKELAB_VERSION:-}"
+    if [ -z "$version" ]; then
+        version=$(_nukelab_version 2> /dev/null || true)
+    fi
+    printf '%s\n' "${version#v}"
+}
+
+_storage_classify_images() {
+    local id class protected reason meta_complete=false
+    _storage_protection_metadata_complete && meta_complete=true
+    local current_version
+    current_version=$(_storage_current_version)
+    local current_tag="${NUKELAB_IMAGE_TAG:-}"
+
+    for id in "${_STORAGE_IMAGE_IDS[@]}"; do
+        class=""
+        protected=""
+        if [ -n "${_STORAGE_RUNNING_IMAGE_IDS[$id]:-}" ]; then
+            class="running"
+            protected="running_service"
+        else
+            local -a refs=() repos=() tags=()
+            local ref repo tag
+            while IFS='|' read -r ref repo tag || [[ -n "$ref" ]]; do
+                [ -n "$ref" ] || continue
+                refs+=("$ref")
+                repos+=("$repo")
+                tags+=("$tag")
+            done <<< "${_STORAGE_IMAGE_REFS[$id]:-}"
+
+            local -a digests=() untagged_repos=()
+            local digest untagged_repo
+            while IFS= read -r digest || [[ -n "$digest" ]]; do
+                [ -n "$digest" ] && digests+=("$digest")
+            done <<< "${_STORAGE_IMAGE_DIGESTS[$id]:-}"
+            while IFS= read -r untagged_repo || [[ -n "$untagged_repo" ]]; do
+                [ -n "$untagged_repo" ] && untagged_repos+=("$untagged_repo")
+            done <<< "${_STORAGE_IMAGE_UNTAGGED_REPOS[$id]:-}"
+
+            reason=""
+            if reason=$(_storage_image_protection_reason "$id"); then
+                :
+            else
+                reason=""
+            fi
+            local idx
+            if [ -z "$reason" ]; then
+                for idx in "${!refs[@]}"; do
+                    if reason=$(_storage_image_protection_reason "${refs[$idx]}" "${repos[$idx]}"); then
+                        break
+                    fi
+                    reason=""
+                done
+            fi
+            if [ -z "$reason" ]; then
+                for idx in "${!repos[@]}"; do
+                    for digest in "${digests[@]}"; do
+                        if reason=$(_storage_image_protection_reason "${repos[$idx]}@${digest}"); then
+                            break 2
+                        fi
+                        reason=""
+                    done
+                done
+            fi
+            if [ -z "$reason" ]; then
+                for untagged_repo in "${untagged_repos[@]}"; do
+                    if reason=$(_storage_image_protection_reason "$untagged_repo"); then
+                        break
+                    fi
+                    reason=""
+                    for digest in "${digests[@]}"; do
+                        if reason=$(_storage_image_protection_reason "${untagged_repo}@${digest}"); then
+                            break 2
+                        fi
+                        reason=""
+                    done
+                done
+            fi
+
+            case "$reason" in
+                approved_revision | environment_template)
+                    class="$reason"
+                    protected="$reason"
+                    ;;
+            esac
+
+            if [ -z "$protected" ]; then
+                for repo in "${repos[@]}" "${untagged_repos[@]}"; do
+                    [ -n "$repo" ] || continue
+                    if _storage_repo_is_environment_template "$repo"; then
+                        class="environment_template"
+                        protected="environment_template"
+                        break
+                    fi
+                done
+            fi
+
+            if [ -z "$protected" ]; then
+                local has_app=false is_current=false is_release=false
+                local tag_no_v version_no_v
+                for idx in "${!refs[@]}"; do
+                    repo="${repos[$idx]}"
+                    tag="${tags[$idx]}"
+                    if _storage_repo_is_nukelab_app "$repo"; then
+                        has_app=true
+                        tag_no_v="${tag#v}"
+                        version_no_v="${current_version#v}"
+                        if [ "$tag" = "latest" ] \
+                            || { [ -n "$current_tag" ] && [ "$tag" = "$current_tag" ]; } \
+                            || { [ -n "$version_no_v" ] && [ "$tag_no_v" = "$version_no_v" ]; } \
+                            || { [ -n "${NUKELAB_VERSION:-}" ] && [ "$tag_no_v" = "${NUKELAB_VERSION#v}" ]; }; then
+                            is_current=true
+                        fi
+                        if _storage_is_release_tag "$tag"; then
+                            is_release=true
+                        fi
+                    fi
+                done
+                if $has_app; then
+                    if $is_current; then
+                        class="current_release"
+                        protected="current_release_image"
+                    elif $is_release; then
+                        class="rollback"
+                        protected="rollback_image"
+                    else
+                        class="old_tag"
+                        if [ -n "${_STORAGE_CONTAINER_IMAGE_IDS[$id]:-}" ]; then
+                            protected="container_image"
+                        elif [ "$meta_complete" != true ]; then
+                            protected="revision_metadata_unavailable"
+                        fi
+                    fi
+                elif [ ${#refs[@]} -eq 0 ]; then
+                    if [ ${#untagged_repos[@]} -gt 0 ]; then
+                        class="other"
+                        if [ -n "${_STORAGE_CONTAINER_IMAGE_IDS[$id]:-}" ]; then
+                            protected="container_image"
+                        else
+                            protected="untagged_image"
+                        fi
+                    else
+                        class="dangling"
+                        if [ -n "${_STORAGE_CONTAINER_IMAGE_IDS[$id]:-}" ]; then
+                            protected="container_image"
+                        elif [ "$meta_complete" != true ]; then
+                            protected="revision_metadata_unavailable"
+                        fi
+                    fi
+                else
+                    class="other"
+                    if [ -n "${_STORAGE_CONTAINER_IMAGE_IDS[$id]:-}" ]; then
+                        protected="container_image"
+                    fi
+                fi
+            fi
+        fi
+        _STORAGE_IMAGE_CLASS["$id"]="$class"
+        _STORAGE_IMAGE_PROTECTED["$id"]="$protected"
+    done
+    return 0
+}
+
+# Collect the complete read-only storage inventory into the _STORAGE_* globals.
+_nukelab_storage_collect() {
+    _storage_reset
+    _storage_collect_engine
+    _storage_collect_filesystems
+    if [ "$_STORAGE_ENGINE_AVAILABLE" = true ]; then
+        _storage_load_db_metadata
+        _storage_collect_system_df
+        _storage_collect_containers
+        _storage_collect_images
+        _storage_collect_volumes
+    fi
+    _storage_collect_orphan_refs
+    _storage_classify_containers
+    _storage_classify_volumes
+    _storage_classify_images
+}

@@ -145,6 +145,29 @@ describe('EnvironmentRevisionsPanel filters', () => {
     expect(html).toContain('Load more')
   })
 
+  it('warns operators about loaded revisions whose local artifacts are missing', () => {
+    mockState.page = {
+      items: [
+        revision({
+          id: '77777777-7777-4777-8777-777777777777',
+          artifact_status: 'missing',
+          runtime: {
+            ...revision().runtime,
+            availability: 'missing',
+          },
+        }),
+      ],
+      pagination: { limit: 10, offset: 0, total: 1, has_more: false },
+    }
+    const html = renderPanel()
+
+    expect(html).toContain('data-testid="revision-missing-artifacts-count"')
+    expect(html).toContain('Artifacts missing or unavailable 1')
+    expect(html).toContain('data-testid="revision-missing-artifacts-notice"')
+    expect(html).toContain('Existing servers keep their pinned approved revision')
+    expect(html).toContain('fail closed')
+  })
+
   it('shows a clear-filters action when no loaded revision matches', () => {
     const html = renderToStaticMarkup(<RevisionFilterEmptyState onClear={() => undefined} />)
 

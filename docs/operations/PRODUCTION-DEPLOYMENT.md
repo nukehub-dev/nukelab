@@ -151,6 +151,14 @@ Container Registry instead:
 4. Follow the [rollback runbook](#rollback-runbook) to return to a verified
    previous release.
 
+For host and Docker storage visibility and safe cleanup, use
+`./nukelabctl storage [--json]` and `./nukelabctl clean --dry-run`; see
+[Storage visibility, cleanup, and orphan reporting](OPERATIONS.md#14-storage-visibility-cleanup-and-orphan-reporting).
+Never use blanket `docker system prune -a --volumes`, `docker volume prune`,
+or `docker image prune -a` on a NukeLab host: those commands bypass approved
+environment revisions, template images, rollback references, and user-volume
+protection.
+
 When neither variable is pinned, deploys keep the source-build behavior.
 
 ---
@@ -161,11 +169,16 @@ When neither variable is pinned, deploys keep the source-build behavior.
 this procedure as a detached, resumable controller job (preflight → stage →
 drain → barrier → checkpoint → migrate → readiness → open) with a durable
 record under `/var/backups/nukelab/upgrades/`; `--dry-run` previews it
-without mutation, `--status` shows progress, `--resume` continues after
-agreement checks, and `--rollback` performs the image-only rollback below.
-The manual procedure that follows remains the reference for the exact
-guarantees, gates, and stop conditions the controller implements, and the
-fallback if the controller cannot run.
+without mutation, `--prepare` captures the running previous-release identity
+and site-overlay snapshot before target edits, `--status` shows progress,
+`--resume` continues after agreement checks, and `--rollback` performs the
+image-only rollback below. The record captures the running backend
+`APP_VERSION`, service image IDs/refs/digests, effective config file hashes,
+the active `COMPOSE_OVERLAYS` list, and private redacted copies/hashes of the
+active overlays; disagreements between `.env` pins and the running stack are
+recorded and the running identity wins. The manual procedure that follows
+remains the reference for the exact guarantees, gates, and stop conditions
+the controller implements, and the fallback if the controller cannot run.
 
 Use this procedure for a pinned upgrade where the deployed and candidate
 images use the same Alembic head. Keep ingress closed until local readiness
@@ -257,34 +270,54 @@ read -r -p 'Shared Alembic revision: ' SHARED_ALEMBIC_REVISION
 
 ### Stage the candidate and run live preflight
 
-1. Before changing `.env`, record the currently deployed pins for the private
-   cutover record:
+1. Capture the running previous release and overlay snapshot before editing
+   `.env` or any site overlay. The controller records the effective running
+   identities from the containers and rendered Compose, plus the active
+   `COMPOSE_OVERLAYS` files, and records any disagreement with `.env` pins:
 
    ```bash
-   PREVIOUS_NUKELAB_VERSION=$(sed -n 's/^NUKELAB_VERSION=//p' .env)
-   PREVIOUS_NUKELAB_IMAGE_TAG=$(sed -n 's/^NUKELAB_IMAGE_TAG=//p' .env)
+   RECORD_DIR="/var/backups/nukelab/upgrades/2.6.0-$(date -u +%Y%m%dT%H%M%SZ)"
+   COMPOSE="$NUKELAB_COMPOSE_BASE" ./nukelabctl upgrade --prepare \
+       --record-dir "$RECORD_DIR" \
+       --target-version "$TARGET_RELEASE" \
+       --previous-version "$PREVIOUS_RELEASE" \
+       --expected-revision "$SHARED_ALEMBIC_REVISION"
    ```
 
-2. Set `NUKELAB_VERSION` in `.env` to the value of `TARGET_RELEASE`. For a
-   tag-pinned deployment, set `NUKELAB_IMAGE_TAG` to the same value. For a
-   digest-pinned deployment, set the verified candidate image digests in the
-   site overlay. Keep `AUTO_CREATE_TABLES=false`.
+   `--prepare` does not stop or restart anything. It writes a private record
+   containing the previous release, image IDs/refs/digests, config/overlay
+   hashes and redacted overlay copies; literal secret values are redacted and
+   a redacted snapshot must be restored manually before an image-only rollback.
+   If `.env` or an overlay was already pre-edited to the target, the running
+   identity is still recorded as previous and the pin disagreement is logged.
 
-3. Stage the candidate images without restarting anything:
+2. Stage the candidate images without restarting anything and without writing
+   target pins into `.env` before the previous capture. Use process environment
+   overrides for tag pins:
 
    ```bash
-   COMPOSE="$NUKELAB_COMPOSE_BASE" ./nukelabctl --skip-port-check update
+   NUKELAB_VERSION="$TARGET_RELEASE" NUKELAB_IMAGE_TAG="$TARGET_RELEASE" \
+     COMPOSE="$NUKELAB_COMPOSE_BASE" \
+     ./nukelabctl --skip-port-check update
    ```
 
-   `--skip-port-check` is required because the old stack legitimately owns
-   8080/8443 during staging. `update` only pulls or builds and verifies that the
-   pinned candidate images are present and the effective configuration renders;
-   it never recreates containers. Use `update --build` when the site builds its
-   own images. When it prints `Update complete! Run './nukelabctl restart' to
-   apply changes.`, **do not run `restart`**: continue with preflight and the
-   targeted commands below.
+   For a digest-pinned deployment, update the site overlay to the verified
+   candidate image digests (or append a candidate overlay via
+   `COMPOSE_OVERLAYS`) after `--prepare` captured the previous overlay, then
+   stage with the same `update` command. `--skip-port-check` is required because
+   the old stack legitimately owns 8080/8443 during staging. `update` only
+   pulls or builds and verifies that the pinned candidate images are present and
+   the effective configuration renders; it never recreates containers. Use
+   `update --build` when the site builds its own images. When it prints
+   `Update complete! Run './nukelabctl restart' to apply changes.`, **do not
+   run `restart`**: continue with preflight and either resume the prepared
+   controller record (`./nukelabctl upgrade --resume --record-dir "$RECORD_DIR"`)
+   or the targeted commands below. A manual fallback that writes target pins
+   to `.env` before running must still preserve the old overlay snapshot; the
+   controller records `.env` pins separately from running identities and
+   refuses image-only rollback when the overlay still pins candidate digests.
 
-4. Run the read-only preflight while the old stack is live:
+3. Run the read-only preflight while the old stack is live:
 
    ```bash
    COMPOSE="$NUKELAB_COMPOSE_BASE" \
@@ -295,15 +328,27 @@ read -r -p 'Shared Alembic revision: ' SHARED_ALEMBIC_REVISION
    backend, frontend, celery-worker and celery-beat, one backend image ID across
    backend, worker and Beat, the backend's baked `APP_VERSION` matching
    `TARGET_RELEASE`, the current schema revision known to the candidate, the
-   effective proxy configuration, and a clear live-work guard. It accepts the
-   frontend when its `org.opencontainers.image.version` label matches the
-   requested release. For an unlabeled image, the expected-version tag in the
-   effective frontend repository must resolve locally to the same image ID.
-   This applies to tagged and digest-pinned references. A conflicting label
-   fails preflight even when the local tag matches.
+   effective proxy configuration, and a clear live-work guard. It reports for
+   each app service the effective image reference and the active Compose/overlay
+   file that supplied it; on a version or digest mismatch it names the expected
+   version, observed baked version/label, effective reference and source overlay
+   so the operator updates the candidate overlay rather than only `.env`. It
+   accepts the frontend when its `org.opencontainers.image.version` label
+   matches the requested release. For an unlabeled image, the expected-version
+   tag in the effective frontend repository must resolve locally to the same
+   image ID. This applies to tagged and digest-pinned references. A conflicting
+   label fails preflight even when the local tag matches. A legacy
+   worker-session `SESSION_SECRET` overlay produces an advisory warning because
+   the release Compose already supplies the key to backend, worker and Beat;
+   remove that overlay manually only after worker heartbeat and Beat checks pass.
 
    Confirm the reported current revision and candidate Alembic head both
    equal `SHARED_ALEMBIC_REVISION` before continuing.
+
+4. The controller's `--dry-run` is mutation-free and evaluates the same
+   effective references and overlay provenance; use it to preview an upgraded
+   configuration or to confirm an offending overlay is identified before
+   downtime.
 
 5. Drain the reported work. Stop user servers and new submissions through the
    normal product controls, let queued launches, batch jobs, backups and restores
@@ -735,7 +780,8 @@ exited `0` with ingress closed. Then:
    If the deployment previously used a worker-only Compose overlay to supply
    `SESSION_SECRET`, keep that overlay until this release is deployed and
    verified. Release Compose passes `SESSION_SECRET` to backend,
-   `celery-worker` and `celery-beat`; remove the overlay only after the worker
+   `celery-worker` and `celery-beat`; preflight emits a legacy overlay
+   advisory, and the overlay is removed manually only after the worker
    heartbeat and Beat presence checks pass. Transient first-connection resets are
    retried, and `DOCTOR_POST_UPGRADE_TIMEOUT_SECONDS` (default `300`) bounds the
    whole run. A deployment without batch jobs reports its batch tables as not
@@ -755,11 +801,17 @@ worker and Beat image IDs to `$RECORD_DIR/cutover.txt`.
 
 `scripts/ci/upgrade-rehearsal.sh` runs the documented forward and fallback path
 on an isolated Docker stack with the production Compose CLI version, PgBouncer,
-the previous release images, the candidate images, and a seeded PostgreSQL and
-volume fixture. It runs in strict mode by default: after preparing and
-verifying the previous stack, the forward phase drives the shipped
-`./nukelabctl upgrade` controller (foreground, private record directory under
-the rehearsal work directory) through its preflight, stage, drain, barrier,
+the previous release images, the candidate images, a digest-pinned site overlay
+fixture (previous digests on the previous stack, candidate digests for the
+target) and a pre-edited `.env` target pin case, plus a seeded PostgreSQL and
+volume fixture. It proves that `upgrade --dry-run` names the offending overlay,
+`upgrade --prepare` captures the running previous identity instead of the
+pre-edited pins, forward and rollback restore previous pins/overlays, and the
+upgrade record contains no secret values. It runs in strict mode by default:
+after preparing and verifying the previous stack, the forward phase drives the
+shipped `./nukelabctl upgrade` controller (foreground, private record
+directory under the rehearsal work directory) through its preflight, stage,
+drain, barrier,
 checkpoint, migrate, readiness and open phases, and a skip, fallback to the
 hand-stepped path, or failure fails the rehearsal. The harness pre-stages the
 pinned local images, so the controller's stage pull/build is skipped while
@@ -904,7 +956,12 @@ distinct from manual `backups/pre-migrate-*.dump` snapshots.
 When the live schema matches the previous release's verified Alembic head,
 switch back to the recorded previous images and keep the live database and
 volumes, including writes accepted after the checkpoint. Keep the verified
-checkpoint and checksum available for recovery.
+checkpoint and checksum available for recovery. `./nukelabctl upgrade --rollback`
+verifies that the effective backend, frontend, worker and Beat image
+refs/digests resolve to the recorded previous images before stopping anything,
+restores previous overlay files and env pins from the record, and refuses with
+an explicit error when an overlay still pins candidate digests, a snapshot was
+redacted, or the schema changed and requires checkpoint restore.
 
 1. Resolve [the Compose command](#resolve-one-compose-command) and load the
    `close_ingress` and `open_and_verify_ingress` function definitions
@@ -923,12 +980,16 @@ checkpoint and checksum available for recovery.
    and PostgreSQL, Redis and PgBouncer (when enabled) remain running.
 4. Restore **both** previous `NUKELAB_VERSION` and `NUKELAB_IMAGE_TAG` values
    from the cutover record, including unsetting a value if it was previously
-   absent. Restore any previous digest pins in the site overlay. Render
+   absent. Restore any previous digest pins in the site overlay from the
+   controller record (the `./nukelabctl upgrade --rollback` path restores the
+   recorded previous overlay files and pins automatically and refuses when an
+   active overlay still pins candidate digests, when a snapshot was redacted,
+   or when the schema changed and requires checkpoint restore). Render
    Compose and compare the effective backend, worker, Beat and frontend
-   image IDs with the previous IDs in the record. If an image reference is
-   missing locally, load or pull the verified previous artifact and check its
-   ID before proceeding. Rerun the previous release's preflight with the
-   application services stopped:
+   image refs/digests and image IDs with the previous values in the record.
+   If an image reference is missing locally, load or pull the verified
+   previous artifact and check its ID before proceeding. Rerun the previous
+   release's preflight with the application services stopped:
 
    ```bash
    COMPOSE="$NUKELAB_COMPOSE_BASE" \

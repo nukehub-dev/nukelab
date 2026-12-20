@@ -69,6 +69,48 @@ An unrecorded server with a valid selection captures its first approved revision
 for a new recreation and records only that observed generation. No historic proof
 is backfilled from today's template.
 
+### Missing environment artifacts and recovery
+
+Existing servers keep their pinned approved revision. Before admission mutates a
+server or records another launch generation, start/restart verify that the
+pinned runtime and toolchain artifacts are locally usable. A missing artifact
+fails closed with `artifact_missing` (or `artifact_unavailable` for a transient
+runtime/driver failure); nothing is pulled or substituted for a pinned local
+reference, the server's state and launch history stay unchanged, and no new
+operation or reservation is created. An inactive or deleted template fails with
+`revision_unavailable`. Local-only pinned identities are never re-resolved to a
+newer tag or image.
+
+Artifact and revision failures on an existing server include a bounded `recovery`
+object in the error detail for the UI: the pinned revision/environment IDs and
+sanitized display name, whether the template is still active, plan eligibility,
+the missing artifact kinds and safe requested references (never local image IDs,
+host paths, environment values, or secrets), `can_deploy_current`, a bounded
+reason code, and the source server's mount paths/modes with only valid volume IDs
+and availability flags. Foreign or unavailable volumes omit their volume ID while
+preserving the container mount path.
+
+The server detail and server-list error UI explains the pinned-image failure and
+offers **Deploy new server from current environment** when the current template is
+still deployable. That action opens the ordinary deploy dialog prefilled with the
+current template, the same plan when still eligible, and each existing data volume
+only where it remains valid for the actor; unavailable volumes leave their path
+and mode for a current or fresh choice. The new server requires a fresh name and
+passes the same plan, quota, admission, volume validation, mount guards, and
+launch-record capture as any other deployment. The old stopped server and its
+launch history are not rewritten, deleted, or refreshed automatically. Recreate
+errors use the same recovery path without importing source volume IDs.
+
+Admin **Environments → Revisions** reports local artifact availability
+(`available`, `missing`, `unavailable` or `unknown`) per runtime/toolchain image
+using a read-only local check; responses expose no local IDs or host paths.
+Operators can see revisions whose old images are missing or unavailable before
+storage cleanup and revoke obsolete revisions first. Verification and revocation
+semantics are unchanged: verifying resolves current references through the
+registry, while revoking only blocks new selections and preserves history and
+running servers; existing pinned servers still fail closed until a new server is
+deployed from the current environment.
+
 Replacement holds the larger old/new resource reservation and the union of mount
 and GPU guards until the exact predecessor is verified gone. Runtime mutations
 check managed owner/server labels. Reserved names derive from the stable server

@@ -48,6 +48,7 @@ The dev and production stacks use the same container names; only one may run at 
 ./nukelabctl update         # Pull images and rebuild/re-pull; run restart to apply
 ./nukelabctl update --cache # Reuse layer cache
 ./nukelabctl upgrade --target-version <target>  # Pinned upgrade controller (detached, resumable)
+./nukelabctl upgrade --prepare --record-dir <dir> --target-version <target>  # Capture running previous release + overlays before target edits
 ./nukelabctl upgrade --dry-run --target-version <target>  # Preview phases + preflight, no mutation
 ./nukelabctl upgrade --record-dir <dir> --target-version <target>  # Explicit record directory (default under /var/backups/nukelab/upgrades/)
 # (--expected-version belongs to `doctor`, not `upgrade`; run `./nukelabctl upgrade --help` for all options)
@@ -62,15 +63,38 @@ Pinning `NUKELAB_VERSION` or `NUKELAB_IMAGE_TAG` switches `start` and
 `update` to pulling the tagged `ghcr.io/nukehub-dev/nukelab-backend` and
 `-frontend` images. `update --build` forces a source rebuild in pull mode.
 
+`upgrade --prepare` captures the running previous-release identity
+(backend `APP_VERSION`, service image IDs/refs/digests), effective Compose
+files, and redacted copies/hashes of active site overlays before any `.env` or
+overlay edits. Preflight reports each app service's effective image and source
+overlay, and `--rollback` restores recorded overlays/pins and refuses mismatched
+effective images or redacted snapshots. See the
+[upgrade runbook](../operations/PRODUCTION-DEPLOYMENT.md#upgrade-runbook).
+
 ### Maintenance
 
 ```bash
-./nukelabctl clean          # Remove stopped containers, dangling images/volumes, build cache
+./nukelabctl storage        # Read-only host, Docker, image, and volume report
+./nukelabctl storage --json # Machine-readable storage report
+./nukelabctl clean --dry-run  # Preview safe cleanup plan without changes
+./nukelabctl clean          # Safely remove stopped containers, builder cache, dangling images
+./nukelabctl clean --scope build-cache --yes
+./nukelabctl clean --scope dangling-images,old-tags --dry-run
+./nukelabctl clean --scope orphans --dry-run
 ./nukelabctl remove         # Remove containers but keep volumes and data
 ./nukelabctl reset          # ⚠️ Delete all stack data, containers, and volumes
 ```
 
-`clean` and `reset` ask for confirmation unless `--yes` is supplied.
+`clean` defaults to stopped NukeLab service containers, builder cache, and
+unprotected dangling images; `--scope` can select `stopped-containers`,
+`build-cache`, `dangling-images`, `old-tags`, or `orphans`. Protected running,
+current/rollback, environment-template/approved-revision images, user volumes,
+shared compose volumes, and toolchain caches are never removed. `clean` and
+`reset` ask for confirmation unless `--yes` is supplied. Orphan detection is
+report-only by default; `--scope orphans` requires explicit confirmation and
+reachable database metadata. Never use `docker system prune -a --volumes`,
+`docker volume prune`, or `docker image prune -a`; see
+[storage visibility and safe cleanup](../operations/OPERATIONS.md#14-storage-visibility-cleanup-and-orphan-reporting).
 
 ### Environment files
 
@@ -165,6 +189,7 @@ Production requires `init-user-auth-keys` before the backend starts.
 ### Diagnostics
 
 ```bash
+./nukelabctl storage         # Read-only host/Docker/volume storage report (--json supported)
 ./nukelabctl doctor          # Check host readiness (tolerates a stopped stack)
 ./nukelabctl doctor --pre-upgrade
 ./nukelabctl doctor --post-upgrade

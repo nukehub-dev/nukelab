@@ -3,6 +3,8 @@
 
 export type EnvironmentRevisionPortability = 'registry_verified' | 'local_only'
 export type EnvironmentRevisionVolumeMode = 'read_only' | 'read_write'
+export type EnvironmentRevisionArtifactAvailability =
+  'available' | 'missing' | 'unavailable' | 'unknown'
 
 export interface EnvironmentRevisionImage {
   registry_verified: boolean
@@ -13,6 +15,7 @@ export interface EnvironmentRevisionImage {
   manifest_digest: string | null
   index_digest: string | null
   descriptor_media_type: string | null
+  availability?: EnvironmentRevisionArtifactAvailability
 }
 
 export interface EnvironmentRevisionVolume {
@@ -40,6 +43,7 @@ export interface EnvironmentRevisionSummary {
   created_at: string | null
   runtime: EnvironmentRevisionImage
   toolchain: EnvironmentRevisionImage | null
+  artifact_status?: EnvironmentRevisionArtifactAvailability
   configuration: EnvironmentRevisionConfiguration
   limitations: string[]
 }

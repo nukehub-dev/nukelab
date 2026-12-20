@@ -57,6 +57,29 @@ describe('EnvironmentRevisionCard', () => {
     expect(html).not.toContain('>Revoke<')
   })
 
+  it('shows local artifact availability per image without exposing local IDs', () => {
+    const html = renderToStaticMarkup(
+      <EnvironmentRevisionCard
+        revision={revision({
+          artifact_status: 'missing',
+          runtime: { ...revision().runtime, availability: 'missing' },
+          toolchain: {
+            ...revision().runtime,
+            availability: 'unavailable',
+            manifest_digest: null,
+          },
+        })}
+        canManage={false}
+      />
+    )
+
+    expect(html).toContain('data-testid="revision-artifact-status"')
+    expect(html).toContain('Artifacts missing locally')
+    expect(html).toContain('Missing locally')
+    expect(html).toContain('Availability unavailable')
+    expect(html).not.toContain('sha256:')
+  })
+
   it('shows the verified platform and manifest digest for a portable revision', () => {
     const html = renderToStaticMarkup(
       <EnvironmentRevisionCard

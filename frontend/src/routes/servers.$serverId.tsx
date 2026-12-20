@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2023-2026 NukeHub Developers
 // SPDX-License-Identifier: BSD-2-Clause
 
-import { createFileRoute, useRouter } from '@tanstack/react-router'
-import { useMemo, useState } from 'react'
+import { createFileRoute, useNavigate, useRouter } from '@tanstack/react-router'
+import { useEffect, useMemo, useState } from 'react'
 import { motion } from 'framer-motion'
 import {
   ArrowLeft,
@@ -38,8 +38,18 @@ import { useAuthStore } from '../stores/auth-store'
 import { LogViewer } from '../components/log-viewer'
 import { TasksTable } from '../components/tasks-table'
 import { ScheduleDialog } from '../components/server/schedule-dialog'
-import { ServerProvenancePanel } from '../components/server/server-provenance-panel'
+import {
+  EnvironmentRecoveryNotice,
+  ServerProvenancePanel,
+} from '../components/server/server-provenance-panel'
+import { DeployServerDialog } from '../components/server/deploy-server-dialog'
 import { useServerMetrics } from '../hooks/use-server-metrics'
+import { useEnvironments } from '../hooks/use-environments'
+import { usePlans } from '../hooks/use-plans'
+import { useVolumes } from '../hooks/use-volumes'
+import { isServerPlan } from '../lib/plan-availability'
+import { isQueuedServer } from '../lib/server-queue'
+import { artifactRecoveryInfo, buildRecoveryDeployPrefill } from '../lib/server-provenance'
 import { formatDate, formatBytes, formatPlanResource, cn } from '../lib/utils'
 import { counterRate } from '../lib/metrics-rates'
 import { parseMemoryToBytes } from '../lib/task-rates'
@@ -200,6 +210,7 @@ function ExternalUrlLink({
 
 function ServerDetailPage() {
   const { serverId } = Route.useParams()
+  const navigate = useNavigate()
   const router = useRouter()
   const { data: servers = [] } = useServers()
   const {
@@ -212,10 +223,23 @@ function ServerDetailPage() {
     startServerAsync,
     promptAccessReason,
     isOperationPending,
+    createServer,
+    startServerError,
+    startServerErrorServerId,
+    restartServerError,
+    restartServerErrorServerId,
     dialog: reasonDialog,
   } = useServerActionsWithReason()
   const user = useAuthStore((state) => state.user)
   const canAccessOthersServers = useAuthStore((state) => state.canAccessOthersServers())
+  const { data: envData } = useEnvironments({ is_active: true, limit: 100 })
+  const { data: plansData } = usePlans({ is_active: true, limit: 100 })
+  const { data: volumesData } = useVolumes()
+  const plans = useMemo(() => (plansData?.data || []).filter(isServerPlan), [plansData])
+  const environments = useMemo(() => envData?.data || [], [envData])
+  const volumes = useMemo(() => volumesData || [], [volumesData])
+  const [recoveryDeployOpen, setRecoveryDeployOpen] = useState(false)
+  const [dismissedRecovery, setDismissedRecovery] = useState<unknown>(null)
   const canAccessServer = (s: typeof server) =>
     !user || !s || s.user_id === user.id || canAccessOthersServers
   const isOwnServer = (s: typeof server) => !user || !s || s.user_id === user.id
@@ -238,6 +262,34 @@ function ServerDetailPage() {
 
   const { confirm, dialog } = useConfirmDialog()
   const [showScheduleDialog, setShowScheduleDialog] = useState(false)
+  const startFailure =
+    startServerError && startServerErrorServerId === serverId ? startServerError : null
+  const restartFailure =
+    restartServerError && restartServerErrorServerId === serverId ? restartServerError : null
+  const recoveryError = artifactRecoveryInfo(startFailure)
+    ? startFailure
+    : artifactRecoveryInfo(restartFailure)
+      ? restartFailure
+      : null
+  const recoveryInfo = artifactRecoveryInfo(recoveryError)
+  const recoveryPrefill =
+    recoveryInfo && server
+      ? buildRecoveryDeployPrefill({
+          recovery: recoveryInfo.recovery,
+          server,
+          plans,
+          environments,
+          volumes,
+        })
+      : null
+  const showRecovery = Boolean(recoveryInfo && server && dismissedRecovery !== recoveryError)
+
+  useEffect(() => {
+    queueMicrotask(() => {
+      setRecoveryDeployOpen(false)
+      setDismissedRecovery(null)
+    })
+  }, [serverId, user?.id])
 
   // Refresh server last_activity while the detail page is open, visible, the
   // server is running, and the user recently interacted with the page. The
@@ -493,6 +545,14 @@ function ServerDetailPage() {
           </button>
         </div>
       </motion.div>
+
+      {showRecovery && recoveryInfo && (
+        <EnvironmentRecoveryNotice
+          error={recoveryError}
+          onDeployCurrent={recoveryPrefill ? () => setRecoveryDeployOpen(true) : undefined}
+          onDismiss={() => setDismissedRecovery(recoveryError)}
+        />
+      )}
 
       {/* Server Details */}
       <motion.div
@@ -960,6 +1020,40 @@ function ServerDetailPage() {
         open={showScheduleDialog}
         onOpenChange={setShowScheduleDialog}
         serverId={serverId}
+      />
+
+      <DeployServerDialog
+        open={recoveryDeployOpen && showRecovery}
+        onOpenChange={setRecoveryDeployOpen}
+        plans={plans}
+        environments={environments}
+        volumes={volumes}
+        defaultUsername={user?.username}
+        defaultPlanId={user?.preferences?.default_plan as string | undefined}
+        defaultEnvironmentId={user?.preferences?.default_environment as string | undefined}
+        initialValues={recoveryPrefill}
+        isPending={createServer.isPending}
+        error={createServer.error}
+        onViewQueued={(request) => {
+          setRecoveryDeployOpen(false)
+          void navigate({ to: '/servers', search: { tab: 'queue', request } })
+        }}
+        onDeploy={(data) => {
+          createServer.mutate(data, {
+            onSuccess: (result) => {
+              if (useAuthStore.getState().user?.id !== user?.id) return
+              setRecoveryDeployOpen(false)
+              if (isQueuedServer(result)) {
+                void navigate({
+                  to: '/servers',
+                  search: { tab: 'queue', request: result.queue_id },
+                })
+              } else {
+                void navigate({ to: '/servers/$serverId', params: { serverId: result.id } })
+              }
+            },
+          })
+        }}
       />
 
       {activeTab === 'logs' && (

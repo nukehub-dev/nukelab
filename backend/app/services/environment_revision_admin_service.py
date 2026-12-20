@@ -12,6 +12,7 @@ flips ``revoked`` under a template-row lock; there is no un-revoke path.
 from __future__ import annotations
 
 import re
+from collections.abc import Awaitable, Callable
 from pathlib import PurePosixPath
 from typing import Any, Protocol
 from uuid import UUID
@@ -57,6 +58,7 @@ MAX_PORTS = 256
 MAX_ENVIRONMENT_NAMES = 256
 MAX_VOLUMES = 32
 MAX_LIMITATIONS = 16
+MAX_ARTIFACT_PROBES = 200
 
 LOCAL_ONLY_ARTIFACT = "local_only_artifact"
 REGISTRY_VERIFICATION_REQUIRED = "registry_verification_required"
@@ -92,6 +94,10 @@ class RegistryResolverLike(Protocol):
 
 class RegistryArtifactsLike(Protocol):
     async def ensure_local(self, verified: VerifiedImage) -> ImageIdentity: ...
+
+
+class LocalImageProbeLike(Protocol):
+    async def image_exists(self, image: str) -> bool: ...
 
 
 class RevisionAdminError(Exception):
@@ -159,6 +165,7 @@ class EnvironmentRevisionAdminService:
         *,
         limit: int,
         offset: int,
+        probe_factory: Callable[[], Awaitable[LocalImageProbeLike | None]] | None = None,
     ) -> EnvironmentRevisionPage:
         conditions = (EnvironmentRevision.template_id == environment_id,)
         total = int(
@@ -184,7 +191,10 @@ class EnvironmentRevisionAdminService:
             .scalars()
             .all()
         )
-        items = [self.summary(revision) for revision in rows]
+        availability = await self._availability_map(rows, probe_factory)
+        items = [
+            self.summary(revision, availability=availability.get(revision.id)) for revision in rows
+        ]
         return EnvironmentRevisionPage(
             items=items,
             pagination=EnvironmentRevisionPagination(
@@ -194,6 +204,79 @@ class EnvironmentRevisionAdminService:
                 has_more=offset + len(items) < total,
             ),
         )
+
+    @staticmethod
+    def _local_id_for(value: Any) -> str | None:
+        try:
+            return ImageIdentity.model_validate(value).local_id
+        except (TypeError, ValueError):
+            return None
+
+    async def _availability_map(
+        self,
+        revisions: list[EnvironmentRevision],
+        probe_factory: Callable[[], Awaitable[LocalImageProbeLike | None]] | None,
+    ) -> dict[UUID, dict[str, str]]:
+        identities: dict[UUID, tuple[str | None, str | None, bool]] = {}
+        wanted: list[str] = []
+        seen: set[str] = set()
+        for revision in revisions:
+            runtime_id = self._local_id_for(revision.runtime_identity)
+            has_toolchain = revision.toolchain_identity is not None
+            toolchain_id = (
+                self._local_id_for(revision.toolchain_identity) if has_toolchain else None
+            )
+            identities[revision.id] = (runtime_id, toolchain_id, has_toolchain)
+            for local_id in (runtime_id, toolchain_id):
+                if (
+                    local_id is not None
+                    and local_id not in seen
+                    and len(wanted) < MAX_ARTIFACT_PROBES
+                ):
+                    seen.add(local_id)
+                    wanted.append(local_id)
+        probe = None
+        if wanted and probe_factory is not None:
+            try:
+                probe = await probe_factory()
+            except Exception:
+                probe = None
+        probed: dict[str, str] = {}
+        for local_id in wanted:
+            if probe_factory is None:
+                probed[local_id] = "unknown"
+            elif probe is None:
+                probed[local_id] = "unavailable"
+            else:
+                try:
+                    exists = await probe.image_exists(local_id)
+                except Exception:
+                    probed[local_id] = "unavailable"
+                else:
+                    probed[local_id] = (
+                        "available"
+                        if exists is True
+                        else "missing"
+                        if exists is False
+                        else "unavailable"
+                    )
+        result: dict[UUID, dict[str, str]] = {}
+        for revision_id, (runtime_id, toolchain_id, has_toolchain) in identities.items():
+            runtime_status = (
+                probed.get(runtime_id, "unknown") if runtime_id is not None else "unavailable"
+            )
+            toolchain_status = None
+            if has_toolchain:
+                toolchain_status = (
+                    probed.get(toolchain_id, "unknown")
+                    if toolchain_id is not None
+                    else "unavailable"
+                )
+            result[revision_id] = {
+                "runtime": runtime_status,
+                "toolchain": toolchain_status,
+            }
+        return result
 
     def require_registry_references(self, template: EnvironmentTemplate) -> None:
         """Reject local-ID references before any registry or runtime construction."""
@@ -240,7 +323,7 @@ class EnvironmentRevisionAdminService:
                 getattr(error, "code", "revision_unavailable"), status_code=409
             ) from None
 
-        summary = self.summary(revision)
+        summary = self.verified_summary(revision)
         await self._audit_verify(
             template=template,
             revision=revision,
@@ -360,19 +443,38 @@ class EnvironmentRevisionAdminService:
             already_revoked=False,
         )
 
-    def summary(self, revision: EnvironmentRevision) -> EnvironmentRevisionSummary:
+    def verified_summary(self, revision: EnvironmentRevision) -> EnvironmentRevisionSummary:
+        return self.summary(
+            revision,
+            availability={
+                "runtime": "available",
+                "toolchain": "available" if revision.toolchain_identity is not None else None,
+            },
+        )
+
+    def summary(
+        self,
+        revision: EnvironmentRevision,
+        *,
+        availability: dict[str, str | None] | None = None,
+    ) -> EnvironmentRevisionSummary:
         limitations: list[str] = []
+        availability = availability or {}
         configuration, configuration_limits = _configuration_summary(revision.configuration)
         limitations.extend(configuration_limits)
         runtime, runtime_limits = _image_summary(
-            revision.runtime_identity, limitation=RUNTIME_IDENTITY_NOT_DISPLAYABLE
+            revision.runtime_identity,
+            limitation=RUNTIME_IDENTITY_NOT_DISPLAYABLE,
+            availability=availability.get("runtime", "unknown"),
         )
         limitations.extend(runtime_limits)
         if revision.toolchain_identity is None:
             toolchain = None
         else:
             toolchain, toolchain_limits = _image_summary(
-                revision.toolchain_identity, limitation=TOOLCHAIN_IDENTITY_NOT_DISPLAYABLE
+                revision.toolchain_identity,
+                limitation=TOOLCHAIN_IDENTITY_NOT_DISPLAYABLE,
+                availability=availability.get("toolchain", "unknown"),
             )
             limitations.extend(toolchain_limits)
 
@@ -388,6 +490,22 @@ class EnvironmentRevisionAdminService:
                 limitations.append(REGISTRY_VERIFICATION_REQUIRED)
             else:
                 limitations.append(LOCAL_ONLY_ARTIFACT)
+        image_statuses = [
+            status
+            for status in (
+                runtime.availability,
+                toolchain.availability if toolchain is not None else None,
+            )
+            if status is not None
+        ]
+        if "missing" in image_statuses:
+            artifact_status = "missing"
+        elif "unavailable" in image_statuses:
+            artifact_status = "unavailable"
+        elif image_statuses and all(status == "available" for status in image_statuses):
+            artifact_status = "available"
+        else:
+            artifact_status = "unknown"
         return EnvironmentRevisionSummary(
             id=revision.id,
             template_id=revision.template_id,
@@ -398,6 +516,7 @@ class EnvironmentRevisionAdminService:
             created_at=revision.created_at,
             runtime=runtime,
             toolchain=toolchain,
+            artifact_status=artifact_status,
             configuration=configuration,
             limitations=_bounded_limitations(limitations),
         )
@@ -515,18 +634,21 @@ def _registry_failure(error: RegistryError) -> RevisionAdminError:
     return RevisionAdminError(error.code, status_code=status_code)
 
 
-def _image_summary(value: Any, *, limitation: str) -> tuple[RevisionImageSummary, list[str]]:
+def _image_summary(
+    value: Any, *, limitation: str, availability: str = "unknown"
+) -> tuple[RevisionImageSummary, list[str]]:
     if value is None:
-        return RevisionImageSummary(), []
+        return RevisionImageSummary(availability=availability), []
     try:
         image = ImageIdentity.model_validate(value)
     except (TypeError, ValueError):
-        return RevisionImageSummary(), [limitation]
+        return RevisionImageSummary(availability="unavailable"), [limitation]
     summary = RevisionImageSummary(
         registry_verified=image.registry_verified,
         os=image.os,
         architecture=image.architecture,
         variant=image.variant,
+        availability=availability,
     )
     if not image.registry_verified:
         return summary, []
@@ -542,6 +664,7 @@ def _image_summary(value: Any, *, limitation: str) -> tuple[RevisionImageSummary
             manifest_digest=image.manifest_digest,
             index_digest=image.index_digest,
             descriptor_media_type=image.descriptor_media_type,
+            availability=availability,
         ),
         [],
     )

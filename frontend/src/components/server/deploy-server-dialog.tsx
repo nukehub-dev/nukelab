@@ -26,6 +26,7 @@ import {
   resolveDeployMountPath,
 } from '../../lib/deploy-defaults'
 import { PERMISSIONS, useAuthStore } from '../../stores/auth-store'
+import type { RecoveryDeployPrefill } from '../../lib/server-provenance'
 import type { Environment, Plan } from '../../types/api'
 import type { Volume } from '../../hooks/use-volumes'
 
@@ -57,6 +58,7 @@ interface DeployServerDialogProps {
   defaultUsername?: string
   defaultPlanId?: string
   defaultEnvironmentId?: string
+  initialValues?: RecoveryDeployPrefill | null
   isPending: boolean
   error?: Error | null
   onViewQueued?: (queueId: string) => void
@@ -72,6 +74,7 @@ export function DeployServerDialog({
   defaultUsername = 'user',
   defaultPlanId,
   defaultEnvironmentId,
+  initialValues,
   isPending,
   error,
   onDeploy,
@@ -109,17 +112,45 @@ export function DeployServerDialog({
   useEffect(() => {
     const opening = open && !wasOpen.current
     wasOpen.current = open
-    if (opening) {
-      const planId = deployDefaults.planId
-      const envId = deployDefaults.environmentId
-      queueMicrotask(() => {
-        setDeployForm({ name: '', plan_id: planId, environment_id: envId })
-        setSelectionTouched({ plan: false, environment: false })
-        setVolumeMounts([{ volume_id: '', mount_path: '', mode: 'read_write', max_size_gb: 10 }])
-        setVisibleError(null)
+    if (!opening) return
+    const presetPlanId = initialValues?.plan_id
+    const planId =
+      presetPlanId && (plans.length === 0 || plans.some((plan) => plan.id === presetPlanId))
+        ? presetPlanId
+        : deployDefaults.planId
+    const presetEnvironmentId = initialValues?.environment_id
+    const envId =
+      presetEnvironmentId &&
+      (environments.length === 0 ||
+        environments.some((env) => env.id === presetEnvironmentId && env.is_active))
+        ? presetEnvironmentId
+        : deployDefaults.environmentId
+    const mounts = initialValues?.volume_mounts?.length
+      ? initialValues.volume_mounts.map((mount) => {
+          const volume = volumes.find((item) => item.id === mount.volume_id)
+          const sizeBytes = mount.max_size_bytes ?? volume?.max_size_bytes ?? undefined
+          return {
+            volume_id: mount.volume_id,
+            mount_path: mount.mount_path,
+            mode: mount.mode,
+            max_size_gb: sizeBytes ? Math.max(1, Math.round(sizeBytes / 1024 ** 3)) : 10,
+          }
+        })
+      : [{ volume_id: '', mount_path: '', mode: 'read_write' as const, max_size_gb: 10 }]
+    queueMicrotask(() => {
+      setDeployForm({
+        name: initialValues?.name ?? '',
+        plan_id: planId,
+        environment_id: envId,
       })
-    }
-  }, [open, deployDefaults])
+      setSelectionTouched({
+        plan: Boolean(initialValues?.plan_id),
+        environment: Boolean(initialValues?.environment_id),
+      })
+      setVolumeMounts(mounts)
+      setVisibleError(null)
+    })
+  }, [open, deployDefaults, initialValues, plans, environments, volumes])
 
   // A deep link can open the dialog before the catalog queries settle. Fill a
   // safe default once it arrives, but only while the field is untouched and
@@ -293,6 +324,16 @@ export function DeployServerDialog({
           className="space-y-4 mt-4"
           noValidate
         >
+          {initialValues?.recoveryNotice && (
+            <div
+              role="status"
+              data-testid="deploy-recovery-notice"
+              className="flex items-start gap-2 rounded-lg border border-sky-500/25 bg-sky-500/10 p-3 text-xs text-muted-foreground"
+            >
+              <Info className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" aria-hidden="true" />
+              <p>{initialValues.recoveryNotice}</p>
+            </div>
+          )}
           {prerequisitesMissing && (
             <div
               role="alert"

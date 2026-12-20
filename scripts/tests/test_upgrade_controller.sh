@@ -124,20 +124,98 @@ cid_for_svc() {
     esac
 }
 
+_overlay_service_images() {
+    local file="$1"
+    awk '
+        function trim(value) {
+            sub(/^[[:space:]]+/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            if (value ~ /^".*"$/ || value ~ /^\x27.*\x27$/) {
+                value = substr(value, 2, length(value) - 2)
+            }
+            return value
+        }
+        /^services:[[:space:]]*(#.*)?$/ { in_services = 1; next }
+        in_services && /^[^[:space:]#]/ { exit }
+        in_services && /^[[:space:]]*#/ { next }
+        in_services && /^[[:space:]]*$/ { next }
+        in_services {
+            match($0, /^[[:space:]]*/)
+            ind = RLENGTH
+            rest = substr($0, ind + 1)
+            if (!service_indent_set) {
+                service_indent = ind
+                service_indent_set = 1
+            }
+            if (ind == service_indent && rest ~ /^[A-Za-z0-9_.-]+:/) {
+                current = rest
+                sub(/:.*/, "", current)
+                prop_indent = -1
+                next
+            }
+            if (current != "") {
+                if (ind <= service_indent) {
+                    current = ""
+                    next
+                }
+                if (rest ~ /^image:[[:space:]]*/) {
+                    if (prop_indent == -1 || ind == prop_indent) {
+                        value = rest
+                        sub(/^image:[[:space:]]*/, "", value)
+                        sub(/[[:space:]]+#.*$/, "", value)
+                        value = trim(value)
+                        if (value != "") {
+                            print current "|" value
+                            current = ""
+                        }
+                    }
+                }
+                if (prop_indent == -1 && rest != "") {
+                    prop_indent = ind
+                }
+            }
+        }
+    ' "$file"
+}
+
 render_config() {
-    cat << 'EOF'
+    local tag="${NUKELAB_IMAGE_TAG:-2.4.1}"
+    local backend_image="ghcr.io/nukehub-dev/nukelab-backend:${tag}"
+    local frontend_image="ghcr.io/nukehub-dev/nukelab-frontend:${tag}"
+    local i file svc img
+    for ((i = 0; i < ${#COMPOSE_ARGS[@]}; i++)); do
+        if [ "${COMPOSE_ARGS[$i]}" = "-f" ]; then
+            file="${COMPOSE_ARGS[$((i + 1))]}"
+            i=$((i + 1))
+        else
+            continue
+        fi
+        [ "$file" = "$ROOT/compose.yml" ] && continue
+        [ -f "$file" ] || continue
+        while IFS='|' read -r svc img; do
+            case "$svc" in
+                backend) backend_image="$img" ;;
+                frontend) frontend_image="$img" ;;
+                celery-worker) worker_image="$img" ;;
+                celery-beat) beat_image="$img" ;;
+            esac
+        done < <(_overlay_service_images "$file")
+    done
+    local worker_image="${worker_image:-$backend_image}"
+    local beat_image="${beat_image:-$backend_image}"
+    cat << EOF
 name: nukelab
 services:
   backend:
-    image: ghcr.io/nukehub-dev/nukelab-backend:2.5.0
+    image: ${backend_image}
     environment:
       AUTO_CREATE_TABLES: "false"
   frontend:
-    image: ghcr.io/nukehub-dev/nukelab-frontend:2.5.0
+    image: ${frontend_image}
   celery-worker:
-    image: ghcr.io/nukehub-dev/nukelab-backend:2.5.0
+    image: ${worker_image}
   celery-beat:
-    image: ghcr.io/nukehub-dev/nukelab-backend:2.5.0
+    image: ${beat_image}
   postgres:
     image: docker.io/library/postgres:17
   redis:
@@ -242,26 +320,95 @@ testcompose() {
     return 0
 }
 
+RUNNING_BACKEND_REF="ghcr.io/nukehub-dev/nukelab-backend:2.4.1"
+RUNNING_FRONTEND_REF="ghcr.io/nukehub-dev/nukelab-frontend:2.4.1"
+RUNNING_WORKER_REF="$RUNNING_BACKEND_REF"
+RUNNING_BEAT_REF="$RUNNING_BACKEND_REF"
+RUNNING_BACKEND_APP_VERSION="2.4.1"
+
+test_image_id_for_ref() {
+    printf 'sha256:img-%s\n' "$(printf '%s' "$1" | tr -c 'a-zA-Z0-9' '-')"
+}
+
+_running_ref_for_service() {
+    case "$1" in
+        backend) printf '%s\n' "$RUNNING_BACKEND_REF" ;;
+        frontend) printf '%s\n' "$RUNNING_FRONTEND_REF" ;;
+        celery-worker) printf '%s\n' "$RUNNING_WORKER_REF" ;;
+        celery-beat) printf '%s\n' "$RUNNING_BEAT_REF" ;;
+        *) printf 'ref-%s\n' "$1" ;;
+    esac
+}
+
 testengine() {
     printf 'engine:%s\n' "$*" >> "$ENGINE_LOG"
     case "${1:-}" in
         image)
-            local ref="${3:-}"
+            [ "${2:-}" = "inspect" ] || return 1
+            shift 2
+            local ref="" format=""
+            while [ $# -gt 0 ]; do
+                case "$1" in
+                    --format)
+                        format="${2:-}"
+                        shift 2
+                        ;;
+                    --format=*)
+                        format="${1#*=}"
+                        shift
+                        ;;
+                    *)
+                        [ -n "$ref" ] || ref="$1"
+                        shift
+                        ;;
+                esac
+            done
             [ -n "$ref" ] || return 1
             if [ -n "$MISSING_IMAGE_REF" ] && [ "$ref" = "$MISSING_IMAGE_REF" ]; then
                 return 1
             fi
-            printf 'sha256:img-%s\n' "$(printf '%s' "$ref" | tr -c 'a-zA-Z0-9' '-')"
+            case "$format" in
+                *Config.Env*)
+                    printf 'APP_VERSION=%s\n' "$RUNNING_BACKEND_APP_VERSION"
+                    ;;
+                *RepoDigests*)
+                    ;;
+                *Id* | "")
+                    test_image_id_for_ref "$ref"
+                    ;;
+                *)
+                    test_image_id_for_ref "$ref"
+                    ;;
+            esac
             ;;
         inspect)
-            local cid="${2:-}" fmt="${4:-}"
+            local cid="${2:-}" fmt="" arg
+            shift 2
+            while [ $# -gt 0 ]; do
+                case "$1" in
+                    --format)
+                        fmt="${2:-}"
+                        shift 2
+                        ;;
+                    --format=*)
+                        fmt="${1#*=}"
+                        shift
+                        ;;
+                    *) shift ;;
+                esac
+            done
             case "$fmt" in
                 *StartedAt*) echo "2026-01-01T00:00:00Z" ;;
                 *State.Health*) echo "healthy" ;;
-                *'.Image'*)
+                *'Config.Image'* | *'.Image'*)
                     local svc="${cid#cid-}"
                     svc="${svc%-1}"
-                    printf 'imgid-%s|ref-%s\n' "$svc" "$svc"
+                    local ref
+                    ref="$(_running_ref_for_service "$svc")"
+                    printf '%s|%s\n' "$(test_image_id_for_ref "$ref")" "$ref"
+                    ;;
+                *Config.Env*)
+                    printf 'APP_VERSION=%s\n' "$RUNNING_BACKEND_APP_VERSION"
                     ;;
                 *) echo "$cid" ;;
             esac
@@ -323,6 +470,13 @@ reset_case() {
     DOCTOR_PRE_RC=0
     DOCTOR_PRE_BUSY=false
     DOCTOR_POST_RC=0
+    COMPOSE_ARGS=(-f "$ROOT/compose.yml")
+    unset COMPOSE_OVERLAYS
+    RUNNING_BACKEND_REF="ghcr.io/nukehub-dev/nukelab-backend:2.4.1"
+    RUNNING_FRONTEND_REF="ghcr.io/nukehub-dev/nukelab-frontend:2.4.1"
+    RUNNING_WORKER_REF="$RUNNING_BACKEND_REF"
+    RUNNING_BEAT_REF="$RUNNING_BACKEND_REF"
+    RUNNING_BACKEND_APP_VERSION="2.4.1"
     unset AUTO_CREATE_TABLES
 }
 
@@ -665,6 +819,306 @@ fi
 assert_contains "$skip_missing_out" "pinned candidate image(s) are missing locally"
 assert_not_contains "$CTL_LOG" "db-migrate"
 MISSING_IMAGE_REF=""
+
+# ─── Case 9b: digest overlay prepare capture, resume, and rollback restore ──
+
+reset_case
+OLD_BACKEND="ghcr.io/nukehub-dev/nukelab-backend@sha256:$(printf 'a%.0s' {1..64})"
+OLD_FRONTEND="ghcr.io/nukehub-dev/nukelab-frontend@sha256:$(printf 'b%.0s' {1..64})"
+NEW_BACKEND="ghcr.io/nukehub-dev/nukelab-backend@sha256:$(printf 'c%.0s' {1..64})"
+NEW_FRONTEND="ghcr.io/nukehub-dev/nukelab-frontend@sha256:$(printf 'd%.0s' {1..64})"
+SITE_OVERLAY="$WORK/site-images.yml"
+cat > "$SITE_OVERLAY" << EOF
+services:
+  backend:
+    image: ${OLD_BACKEND}
+  celery-worker:
+    image: ${OLD_BACKEND}
+  celery-beat:
+    image: ${OLD_BACKEND}
+  frontend:
+    image: ${OLD_FRONTEND}
+EOF
+cat > "$REPO/.env" << 'EOF'
+APP_ENV=production
+NUKELAB_VERSION=2.5.0
+NUKELAB_IMAGE_TAG=2.5.0
+JWT_SECRET=super-secret-sentinel-value
+DATABASE_USER=nukelab
+DATABASE_NAME=nukelab
+AUTO_CREATE_TABLES=true
+EOF
+COMPOSE_ARGS=(-f "$ROOT/compose.yml" -f "$SITE_OVERLAY")
+export COMPOSE_OVERLAYS="$SITE_OVERLAY"
+RUNNING_BACKEND_REF="$OLD_BACKEND"
+RUNNING_FRONTEND_REF="$OLD_FRONTEND"
+RUNNING_WORKER_REF="$OLD_BACKEND"
+RUNNING_BEAT_REF="$OLD_BACKEND"
+RUNNING_BACKEND_APP_VERSION="2.4.1"
+CURRENT_REV="rev-shared-1"
+PREP_REC="$WORK/records-prep/record1"
+prep_out="$WORK/prepare-digest.out"
+(
+    TARGET="all"
+    EXTRA_ARGS=(--prepare --record-dir "$PREP_REC" --target-version 2.5.0 --previous-version 2.4.1 --expected-revision rev-shared-1)
+    parse_upgrade_args
+    cmd_upgrade
+) > "$prep_out" 2>&1 || {
+    cat "$prep_out" >&2
+    fail "upgrade --prepare must capture the running previous release and overlay snapshot"
+}
+assert_contains "$prep_out" "Upgrade record prepared"
+assert_contains "$PREP_REC/state.env" "PHASE=prepared"
+assert_contains "$PREP_REC/state.env" "PREVIOUS_CAPTURED=true"
+assert_contains "$PREP_REC/state.env" "PREVIOUS_RELEASE=2.4.1"
+assert_contains "$PREP_REC/state.env" "PREVIOUS_VERSION_SOURCE=running-backend"
+assert_contains "$PREP_REC/state.env" "PREVIOUS_ENV_PIN_VERSION=2.5.0"
+assert_contains "$PREP_REC/state.env" "PREVIOUS_ENV_PIN_IMAGE_TAG=2.5.0"
+assert_contains "$PREP_REC/state.env" "PREVIOUS_ENV_PINS_AGREE=false"
+assert_contains "$PREP_REC/state.env" "PREVIOUS_BACKEND_APP_VERSION=2.4.1"
+assert_contains "$PREP_REC/state.env" "PREV_BACKEND_REF=${OLD_BACKEND}"
+assert_contains "$PREP_REC/state.env" "PREV_FRONTEND_REF=${OLD_FRONTEND}"
+assert_contains "$PREP_REC/state.env" "PREVIOUS_NUKELAB_VERSION=2.4.1"
+assert_contains "$PREP_REC/state.env" "PREVIOUS_NUKELAB_IMAGE_TAG=2.4.1"
+assert_contains "$PREP_REC/state.env" "OVERLAY_MANIFEST_PATH=overlays/manifest.env"
+assert_contains "$PREP_REC/overlays/manifest.env" "OVERLAY_0_SOURCE=${SITE_OVERLAY}"
+assert_contains "$PREP_REC/overlays/manifest.env" "OVERLAY_0_REDACTED=false"
+assert_contains "$PREP_REC/config-manifest.env" "CONFIG_1_PATH=${SITE_OVERLAY}"
+PREP_SNAPSHOT="$(find "$PREP_REC/overlays" -type f ! -name manifest.env | head -n 1)"
+[ -n "$PREP_SNAPSHOT" ] || fail "prepare must write an overlay snapshot copy"
+assert_contains "$PREP_SNAPSHOT" "$OLD_BACKEND"
+assert_contains "$PREP_SNAPSHOT" "$OLD_FRONTEND"
+assert_not_contains "$PREP_SNAPSHOT" "$NEW_BACKEND"
+assert_not_contains "$PREP_SNAPSHOT" "super-secret-sentinel-value"
+if grep -R -F -q "super-secret-sentinel-value" "$PREP_REC"; then
+    fail "upgrade record must not contain env secrets"
+fi
+assert_contains "$SITE_OVERLAY" "$OLD_BACKEND"
+
+# Operator edits the site overlay to the candidate digests after capture.
+cat > "$SITE_OVERLAY" << EOF
+services:
+  backend:
+    image: ${NEW_BACKEND}
+  celery-worker:
+    image: ${NEW_BACKEND}
+  celery-beat:
+    image: ${NEW_BACKEND}
+  frontend:
+    image: ${NEW_FRONTEND}
+EOF
+CURRENT_REV="rev-shared-1"
+resume_prep_out="$WORK/resume-prepared.out"
+(
+    TARGET="all"
+    export NUKELAB_UPGRADE_SKIP_STAGE_UPDATE=true
+    EXTRA_ARGS=(--resume --foreground --record-dir "$PREP_REC" --target-version 2.5.0 --previous-version 2.4.1 --expected-revision rev-shared-1 --drain-timeout 5 --drain-poll 0)
+    parse_upgrade_args
+    cmd_upgrade
+) > "$resume_prep_out" 2>&1 || {
+    cat "$resume_prep_out" >&2
+    fail "resume from a prepared record must complete the forward upgrade"
+}
+assert_contains "$resume_prep_out" "Upgrade complete"
+assert_contains "$PREP_REC/state.env" "PHASE=complete"
+assert_contains "$PREP_REC/state.env" "PREVIOUS_RELEASE=2.4.1"
+assert_contains "$PREP_REC/state.env" "PREVIOUS_VERSION_SOURCE=running-backend"
+assert_contains "$PREP_REC/state.env" "PREVIOUS_ENV_PINS_AGREE=false"
+assert_contains "$PREP_REC/state.env" "CANDIDATE_BACKEND_REF=${NEW_BACKEND}"
+assert_contains "$PREP_REC/state.env" "CANDIDATE_FRONTEND_REF=${NEW_FRONTEND}"
+assert_contains "$SITE_OVERLAY" "$NEW_BACKEND"
+assert_contains "$REPO/.env" "NUKELAB_VERSION=2.5.0"
+
+reset_case
+COMPOSE_ARGS=(-f "$ROOT/compose.yml" -f "$SITE_OVERLAY")
+export COMPOSE_OVERLAYS="$SITE_OVERLAY"
+CURRENT_REV="rev-shared-1"
+rollback_prep_out="$WORK/rollback-prepared.out"
+(
+    TARGET="all"
+    EXTRA_ARGS=(--rollback --foreground --record-dir "$PREP_REC")
+    parse_upgrade_args
+    cmd_upgrade
+) > "$rollback_prep_out" 2>&1 || {
+    cat "$rollback_prep_out" >&2
+    fail "image-only rollback must restore the recorded previous overlay and pins"
+}
+assert_contains "$rollback_prep_out" "Rollback complete"
+assert_contains "$SITE_OVERLAY" "$OLD_BACKEND"
+assert_contains "$SITE_OVERLAY" "$OLD_FRONTEND"
+assert_not_contains "$SITE_OVERLAY" "$NEW_BACKEND"
+assert_contains "$REPO/.env" "NUKELAB_VERSION=2.4.1"
+assert_contains "$REPO/.env" "NUKELAB_IMAGE_TAG=2.4.1"
+assert_contains "$PREP_REC/state.env" "PHASE=rolled-back"
+assert_contains "$PREP_REC/state.env" "ROLLBACK_OVERLAYS_RESTORED=true"
+assert_contains "$PREP_REC/state.env" "ROLLBACK_REFERENCE_VERIFIED=true"
+assert_contains "$CTL_LOG" "doctor --pre-upgrade --expected-version 2.4.1"
+if grep -R -F -q "super-secret-sentinel-value" "$PREP_REC"; then
+    fail "upgrade record must remain free of env secrets after rollback"
+fi
+
+# ─── Case 9c: rollback refuses an active candidate-digest overlay ──────────
+
+reset_case
+BAD_REC="$WORK/records-bad-candidate/record1"
+BAD_SITE="$WORK/site-bad-candidate.yml"
+cat > "$BAD_SITE" << EOF
+services:
+  backend:
+    image: ${NEW_BACKEND}
+  celery-worker:
+    image: ${NEW_BACKEND}
+  celery-beat:
+    image: ${NEW_BACKEND}
+  frontend:
+    image: ${NEW_FRONTEND}
+EOF
+cat > "$REPO/.env" << 'EOF'
+APP_ENV=production
+NUKELAB_VERSION=2.5.0
+NUKELAB_IMAGE_TAG=2.5.0
+JWT_SECRET=super-secret-sentinel-value
+DATABASE_USER=nukelab
+DATABASE_NAME=nukelab
+AUTO_CREATE_TABLES=true
+EOF
+COMPOSE_ARGS=(-f "$ROOT/compose.yml" -f "$BAD_SITE")
+export COMPOSE_OVERLAYS="$BAD_SITE"
+RUNNING_BACKEND_REF="$OLD_BACKEND"
+RUNNING_FRONTEND_REF="$OLD_FRONTEND"
+RUNNING_WORKER_REF="$OLD_BACKEND"
+RUNNING_BEAT_REF="$OLD_BACKEND"
+RUNNING_BACKEND_APP_VERSION="2.4.1"
+CURRENT_REV="rev-shared-1"
+(
+    TARGET="all"
+    EXTRA_ARGS=(--prepare --record-dir "$BAD_REC" --target-version 2.5.0 --previous-version 2.4.1 --expected-revision rev-shared-1)
+    parse_upgrade_args
+    cmd_upgrade
+) > "$WORK/prepare-bad.out" 2>&1 || fail "prepare with candidate overlay should be captured for the refusal test"
+(
+    TARGET="all"
+    export NUKELAB_UPGRADE_SKIP_STAGE_UPDATE=true
+    EXTRA_ARGS=(--resume --foreground --record-dir "$BAD_REC" --target-version 2.5.0 --previous-version 2.4.1 --expected-revision rev-shared-1 --drain-timeout 5 --drain-poll 0)
+    parse_upgrade_args
+    cmd_upgrade
+) > "$WORK/forward-bad.out" 2>&1 || fail "forward with candidate overlay should complete for the refusal test"
+reset_case
+COMPOSE_ARGS=(-f "$ROOT/compose.yml" -f "$BAD_SITE")
+export COMPOSE_OVERLAYS="$BAD_SITE"
+CURRENT_REV="rev-shared-1"
+bad_rollback_out="$WORK/rollback-bad.out"
+if (
+    TARGET="all"
+    EXTRA_ARGS=(--rollback --foreground --record-dir "$BAD_REC")
+    parse_upgrade_args
+    cmd_upgrade
+) > "$bad_rollback_out" 2>&1; then
+    fail "rollback must refuse when the recorded/active overlay still pins candidate digests"
+fi
+assert_contains "$bad_rollback_out" "still pins candidate digest"
+assert_contains "$bad_rollback_out" "$BAD_SITE"
+assert_not_contains "$COMPOSE_LOG" " stop "
+
+# ─── Case 9d: overlay secret redaction and explicit rollback refusal ───────
+
+reset_case
+SECRET_REC="$WORK/records-secret/record1"
+SECRET_OVERLAY="$WORK/site-secret.yml"
+cat > "$SECRET_OVERLAY" << 'EOF'
+services:
+  backend:
+    image: ghcr.io/nukehub-dev/nukelab-backend:2.4.1
+  celery-worker:
+    environment:
+      SESSION_SECRET: literal-overlay-secret-sentinel
+      SESSION_SECURE: false
+EOF
+cat > "$REPO/.env" << 'EOF'
+APP_ENV=production
+NUKELAB_VERSION=2.4.1
+NUKELAB_IMAGE_TAG=2.4.1
+JWT_SECRET=super-secret-sentinel-value
+DATABASE_USER=nukelab
+DATABASE_NAME=nukelab
+AUTO_CREATE_TABLES=true
+EOF
+COMPOSE_ARGS=(-f "$ROOT/compose.yml" -f "$SECRET_OVERLAY")
+export COMPOSE_OVERLAYS="$SECRET_OVERLAY"
+RUNNING_BACKEND_REF="ghcr.io/nukehub-dev/nukelab-backend:2.4.1"
+RUNNING_FRONTEND_REF="ghcr.io/nukehub-dev/nukelab-frontend:2.4.1"
+RUNNING_WORKER_REF="$RUNNING_BACKEND_REF"
+RUNNING_BEAT_REF="$RUNNING_BACKEND_REF"
+RUNNING_BACKEND_APP_VERSION="2.4.1"
+CURRENT_REV="rev-shared-1"
+(
+    TARGET="all"
+    EXTRA_ARGS=(--prepare --record-dir "$SECRET_REC" --target-version 2.5.0 --previous-version 2.4.1 --expected-revision rev-shared-1)
+    parse_upgrade_args
+    cmd_upgrade
+) > "$WORK/prepare-secret.out" 2>&1 || fail "prepare must succeed for an overlay with literal secret values"
+SECRET_SNAPSHOT="$(find "$SECRET_REC/overlays" -type f ! -name manifest.env | head -n 1)"
+[ -n "$SECRET_SNAPSHOT" ] || fail "redacted overlay snapshot was not written"
+assert_contains "$SECRET_SNAPSHOT" "SESSION_SECRET: __REDACTED__"
+assert_contains "$SECRET_SNAPSHOT" "SESSION_SECURE: false"
+assert_not_contains "$SECRET_SNAPSHOT" "literal-overlay-secret-sentinel"
+assert_contains "$SECRET_REC/overlays/manifest.env" "OVERLAY_0_REDACTED=true"
+assert_contains "$SECRET_OVERLAY" "literal-overlay-secret-sentinel"
+if grep -R -F -q "literal-overlay-secret-sentinel" "$SECRET_REC"; then
+    fail "redacted overlay snapshot/record must not contain the literal secret"
+fi
+secret_rollback_out="$WORK/rollback-secret.out"
+if (
+    TARGET="all"
+    EXTRA_ARGS=(--rollback --foreground --record-dir "$SECRET_REC")
+    parse_upgrade_args
+    cmd_upgrade
+) > "$secret_rollback_out" 2>&1; then
+    fail "rollback must refuse restoring a redacted overlay snapshot"
+fi
+assert_contains "$secret_rollback_out" "redacted"
+assert_not_contains "$COMPOSE_LOG" " stop "
+
+# ─── Case 9e: rollback refuses when schema requires checkpoint restore ─────
+
+reset_case
+SCHEMA_REC="$WORK/records-schema/record1"
+mkdir -p "$(dirname "$SCHEMA_REC")"
+cp -R "$PREP_REC" "$SCHEMA_REC"
+sed -i \
+    -e 's/^PRE_REVISION=.*/PRE_REVISION=rev-old-head/' \
+    -e 's/^POST_MIGRATE_REVISION=.*/POST_MIGRATE_REVISION=rev-new-head/' \
+    -e 's/^EXPECTED_REVISION=.*/EXPECTED_REVISION=rev-shared-1/' \
+    "$SCHEMA_REC/state.env"
+COMPOSE_ARGS=(-f "$ROOT/compose.yml" -f "$SITE_OVERLAY")
+export COMPOSE_OVERLAYS="$SITE_OVERLAY"
+CURRENT_REV="rev-new-head"
+schema_rollback_out="$WORK/rollback-schema.out"
+if (
+    TARGET="all"
+    EXTRA_ARGS=(--rollback --foreground --record-dir "$SCHEMA_REC")
+    parse_upgrade_args
+    cmd_upgrade
+) > "$schema_rollback_out" 2>&1; then
+    fail "image-only rollback must refuse when the schema changed during the upgrade"
+fi
+assert_contains "$schema_rollback_out" "image-only rollback refused"
+assert_contains "$schema_rollback_out" "schema changed"
+assert_contains "$schema_rollback_out" "restore the recorded checkpoint"
+assert_not_contains "$COMPOSE_LOG" " stop "
+
+# Restore the baseline env fixture for the remaining cases.
+cat > "$REPO/.env" << 'EOF'
+APP_ENV=production
+NUKELAB_VERSION=2.4.1
+NUKELAB_IMAGE_TAG=2.4.1
+JWT_SECRET=super-secret-sentinel-value
+DATABASE_USER=nukelab
+DATABASE_NAME=nukelab
+AUTO_CREATE_TABLES=true
+EOF
+unset COMPOSE_OVERLAYS
+COMPOSE_ARGS=(-f "$ROOT/compose.yml")
 
 # ─── Case 10: worker heartbeat wait succeeds and times out ─────────────────
 

@@ -1006,4 +1006,76 @@ assert_not_contains "$ENGINE_LOG" " traefik "
 assert_no_pull
 MISSING_IMAGE_REF=""
 
+# ─── Case 7: effective image provenance and overlay mismatch details ───────
+
+reset_candidate_refs
+clear_image_maps
+REF_BACKEND="ghcr.io/nukehub-dev/nukelab-backend@sha256:$(printf 'a%.0s' {1..64})"
+REF_WORKER="$REF_BACKEND"
+REF_BEAT="$REF_BACKEND"
+REF_FRONTEND="ghcr.io/nukehub-dev/nukelab-frontend@sha256:$(printf 'b%.0s' {1..64})"
+IMAGE_IDS["$REF_BACKEND"]="sha256:backend-overlay"
+IMAGE_APP_VERSIONS["sha256:backend-overlay"]="2.4.1"
+IMAGE_IDS["$REF_FRONTEND"]="sha256:frontend-overlay"
+IMAGE_LABELS["sha256:frontend-overlay"]="2.4.1"
+DIGEST_OVERLAY="$WORK/site-images.yml"
+cat > "$DIGEST_OVERLAY" << EOF
+services:
+  backend:
+    image: ${REF_BACKEND}
+  celery-worker:
+    image: ${REF_BACKEND}
+  celery-beat:
+    image: ${REF_BACKEND}
+  frontend:
+    image: ${REF_FRONTEND}
+EOF
+COMPOSE_ARGS=(-f "$ROOT/compose.yml")
+COMPOSE_OVERLAYS="$DIGEST_OVERLAY"
+output="$WORK/digest-overlay-provenance.out"
+run_pre_upgrade "$output" || fail "a matching digest-pinned site overlay must pass"
+assert_contains "$output" "Service backend effective image: ${REF_BACKEND} (source: ${DIGEST_OVERLAY})"
+assert_contains "$output" "Service frontend effective image: ${REF_FRONTEND} (source: ${DIGEST_OVERLAY})"
+assert_contains "$output" "images=pass"
+assert_no_pull
+unset COMPOSE_OVERLAYS
+COMPOSE_ARGS=(-f "$ROOT/compose.yml" -f "$DIGEST_OVERLAY")
+
+IMAGE_APP_VERSIONS["sha256:backend-overlay"]="2.4.0"
+IMAGE_LABELS["sha256:frontend-overlay"]="2.4.0"
+output="$WORK/digest-overlay-mismatch.out"
+if run_pre_upgrade "$output"; then
+    fail "a stale digest-pinned site overlay must fail"
+fi
+assert_contains "$output" "Candidate backend image release version does not match the requested release: expected=2.4.1 observed=2.4.0 for service: backend"
+assert_contains "$output" "effective_ref=${REF_BACKEND} source=${DIGEST_OVERLAY}"
+assert_contains "$output" "Candidate frontend image does not match the requested release: expected=2.4.1 for service: frontend"
+assert_contains "$output" "observed_label=2.4.0 effective_ref=${REF_FRONTEND} source=${DIGEST_OVERLAY}"
+assert_contains "$output" "images=fail"
+assert_no_pull
+clear_image_maps
+reset_candidate_refs
+COMPOSE_ARGS=(-f "$ROOT/compose.yml")
+
+# ─── Case 8: legacy worker-session overlay advisory ────────────────────────
+
+WORKER_SESSION_OVERLAY="$WORK/.nukelab-worker-session-2.4.0.yml"
+cat > "$WORKER_SESSION_OVERLAY" << 'EOF'
+services:
+  celery-worker:
+    environment:
+      SESSION_SECRET: "${SESSION_SECRET}"
+  celery-beat:
+    environment:
+      SESSION_SECRET: "${SESSION_SECRET}"
+EOF
+COMPOSE_ARGS=(-f "$ROOT/compose.yml" -f "$WORKER_SESSION_OVERLAY")
+output="$WORK/worker-session-advisory.out"
+run_pre_upgrade "$output" || fail "a legacy worker-session overlay must remain an advisory warning"
+assert_contains "$output" "Legacy worker-session overlay detected: ${WORKER_SESSION_OVERLAY}"
+assert_contains "$output" "remove it manually after worker heartbeat and Beat verification"
+assert_contains "$output" "Pre-upgrade preflight passed with 1 warning(s)"
+assert_contains "$output" "images=pass"
+COMPOSE_ARGS=(-f "$ROOT/compose.yml")
+
 echo "test_doctor_pre_upgrade.sh: all assertions passed"

@@ -109,6 +109,7 @@ REHEARSAL_PROJECT="$PROJECT" \
 
 assert_file "$WORK/compose.rehearsal.yml"
 assert_file "$WORK/compose.rehearsal-images.yml"
+assert_file "$WORK/compose.rehearsal-site.yml"
 assert_file "$WORK/rehearsal.env"
 assert_file "$WORK/summary.env"
 assert_file "$WORK/summary.json"
@@ -124,6 +125,10 @@ assert_contains "$OVERLAY" "name: ${PROJECT}-network" "rehearsal network name"
 assert_contains "$OVERLAY" "127.0.0.1:18080:80" "HTTP host port"
 assert_contains "$OVERLAY" "127.0.0.1:18443:443" "HTTPS host port"
 assert_contains "$WORK/compose.rehearsal-images.yml" 'pull_policy: never' "image pull policy"
+assert_contains "$WORK/compose.rehearsal-site.yml" "ghcr.io/nukehub-dev/nukelab-backend@sha256:" "digest-pinned site backend fixture"
+assert_contains "$WORK/compose.rehearsal-site.yml" "ghcr.io/nukehub-dev/nukelab-frontend@sha256:" "digest-pinned site frontend fixture"
+assert_contains "$WORK/compose.rehearsal-site.yml" "image:" "site overlay image pins"
+assert_contains "$WORK/rehearsal.env" "COMPOSE_OVERLAYS=${WORK}/compose.rehearsal.yml ${WORK}/compose.rehearsal-images.yml ${WORK}/compose.rehearsal-site.yml" "site overlay in COMPOSE_OVERLAYS"
 assert_contains "$WORK/rehearsal.env" "VOLUME_STORAGE_PATH=${WORK}/volumes" "private volume storage"
 assert_contains "$WORK/rehearsal.env" "AUTO_CREATE_TABLES=false" "explicit migrations"
 assert_contains "$WORK/rehearsal.env" "DOCKER_NETWORK=${PROJECT}-network" "spawned network isolation"
@@ -786,6 +791,97 @@ assert_contains "$UPGRADE_CTL_LOG" \
 assert_contains "$UPGRADE_CTL_LOG" "skip=true" "controller stage-skip seam passed"
 assert_contains "$UPGRADE_CTL_LOG" "seconds=123" "controller timeout passed"
 assert_contains "$UPGRADE_CTL_SUMMARY" "REHEARSAL_UPGRADE_CONTROLLER_MODE=nukelabctl-upgrade" "controller mode recorded"
+
+UPGRADE_PREPARE_LOG="$TMP_ROOT/upgrade-prepare-args.log"
+(
+    SUMMARY_ENV="$TMP_ROOT/upgrade-prepare.env"
+    : > "$SUMMARY_ENV"
+    PROJECT="nukelab-rehearsal-contract"
+    UPGRADE_RECORD_DIR="$TMP_ROOT/work/upgrade-record"
+    REHEARSAL_CANDIDATE_VERSION=2.5.0
+    REHEARSAL_PREVIOUS_VERSION=2.4.1
+    REHEARSAL_EXPECTED_HEAD=c21f9e8a7b42
+    REHEARSAL_UPGRADE_TIMEOUT_SECONDS=77
+    _ctl_enabled() { return 0; }
+    _ctl_upgrade_supported() { return 0; }
+    _run_ctl_bounded() {
+        {
+            printf '%s\n' "$*"
+            printf 'seconds=%s\n' "$1"
+        } >> "$UPGRADE_PREPARE_LOG"
+    }
+    _run_upgrade_prepare
+) || fail "shipped upgrade controller --prepare invocation failed with stubs"
+assert_contains "$UPGRADE_PREPARE_LOG" \
+    "upgrade --prepare --record-dir ${TMP_ROOT}/work/upgrade-record --target-version 2.5.0 --previous-version 2.4.1 --target-image-tag rehearsal-nukelab-rehearsal-contract-candidate --expected-revision c21f9e8a7b42" \
+    "controller prepare invocation shape"
+assert_contains "$UPGRADE_PREPARE_LOG" "seconds=77" "prepare timeout passed"
+
+UPGRADE_DRYRUN_LOG="$TMP_ROOT/upgrade-dryrun-args.log"
+(
+    PROJECT="nukelab-rehearsal-contract"
+    REHEARSAL_CANDIDATE_VERSION=2.5.0
+    REHEARSAL_PREVIOUS_VERSION=2.4.1
+    REHEARSAL_EXPECTED_HEAD=c21f9e8a7b42
+    REHEARSAL_UPGRADE_TIMEOUT_SECONDS=88
+    _ctl_enabled() { return 0; }
+    _ctl_upgrade_supported() { return 0; }
+    _run_ctl_bounded() {
+        {
+            printf '%s\n' "$*"
+            printf 'seconds=%s\n' "$1"
+        } >> "$UPGRADE_DRYRUN_LOG"
+    }
+    _run_upgrade_dry_run
+) || fail "shipped upgrade controller dry-run invocation failed with stubs"
+assert_contains "$UPGRADE_DRYRUN_LOG" \
+    "upgrade --dry-run --target-version 2.5.0 --previous-version 2.4.1 --target-image-tag rehearsal-nukelab-rehearsal-contract-candidate --expected-revision c21f9e8a7b42" \
+    "controller dry-run invocation shape"
+assert_contains "$UPGRADE_DRYRUN_LOG" "seconds=88" "dry-run timeout passed"
+
+ROLLBACK_CTL_LOG="$TMP_ROOT/upgrade-rollback-args.log"
+(
+    PROJECT="nukelab-rehearsal-contract"
+    UPGRADE_RECORD_DIR="$TMP_ROOT/work/upgrade-record"
+    REHEARSAL_CANDIDATE_VERSION=2.5.0
+    REHEARSAL_PREVIOUS_VERSION=2.4.1
+    REHEARSAL_EXPECTED_HEAD=c21f9e8a7b42
+    REHEARSAL_UPGRADE_TIMEOUT_SECONDS=99
+    _ctl_enabled() { return 0; }
+    _ctl_upgrade_supported() { return 0; }
+    _run_ctl_bounded() {
+        {
+            printf '%s\n' "$*"
+            printf 'seconds=%s\n' "$1"
+        } >> "$ROLLBACK_CTL_LOG"
+    }
+    _run_upgrade_controller_rollback
+) || fail "shipped upgrade controller rollback invocation failed with stubs"
+assert_contains "$ROLLBACK_CTL_LOG" \
+    "upgrade --foreground --rollback --record-dir ${TMP_ROOT}/work/upgrade-record --target-version 2.5.0 --previous-version 2.4.1 --target-image-tag rehearsal-nukelab-rehearsal-contract-candidate --expected-revision c21f9e8a7b42" \
+    "controller rollback invocation shape"
+assert_contains "$ROLLBACK_CTL_LOG" "seconds=99" "rollback timeout passed"
+
+SECRET_RECORD="$TMP_ROOT/secret-record"
+SECRET_ENV="$TMP_ROOT/secret.env"
+mkdir -p "$SECRET_RECORD"
+printf 'PHASE=prepared\n' > "$SECRET_RECORD/state.env"
+printf 'JWT_SECRET=record-secret-sentinel-123456\n' > "$SECRET_ENV"
+(
+    UPGRADE_RECORD_DIR="$SECRET_RECORD"
+    ENV_FILE="$SECRET_ENV"
+    _assert_upgrade_record_no_secrets
+) || fail "clean upgrade record failed the secret scan"
+printf 'leaked=record-secret-sentinel-123456\n' > "$SECRET_RECORD/leak.txt"
+if (
+    UPGRADE_RECORD_DIR="$SECRET_RECORD"
+    ENV_FILE="$SECRET_ENV"
+    _assert_upgrade_record_no_secrets
+) > "$TMP_ROOT/secret-scan.log" 2>&1; then
+    fail "upgrade record containing a secret value was not rejected"
+fi
+pass "upgrade record secret scan rejects leaked env values"
+rm -f "$SECRET_RECORD/leak.txt"
 
 UPGRADE_UNAVAILABLE_LOG="$TMP_ROOT/upgrade-unavailable.log"
 : > "$UPGRADE_UNAVAILABLE_LOG"

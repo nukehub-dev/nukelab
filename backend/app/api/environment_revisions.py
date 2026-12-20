@@ -73,6 +73,18 @@ def _http_error(error: RevisionAdminError) -> HTTPException:
     return HTTPException(status_code=error.status_code, detail=error.detail())
 
 
+async def _local_image_probe():
+    """Read-only local image probe for admin revision availability; never pulls."""
+    try:
+        return await get_driver()
+    except Exception as exc:
+        logger.warning(
+            "Revision artifact availability probe unavailable (%s)",
+            type(exc).__name__,
+        )
+        return None
+
+
 @router.get("/{environment_id}/revisions", response_model=EnvironmentRevisionPage)
 async def list_environment_revisions(
     environment_id: UUID,
@@ -87,7 +99,12 @@ async def list_environment_revisions(
     service = EnvironmentRevisionAdminService(db, current_user)
     try:
         template = await service.require_environment(environment_id)
-        return await service.list_revisions(template.id, limit=limit, offset=offset)
+        return await service.list_revisions(
+            template.id,
+            limit=limit,
+            offset=offset,
+            probe_factory=_local_image_probe,
+        )
     except RevisionAdminError as error:
         raise _http_error(error) from None
 
@@ -131,7 +148,7 @@ async def verify_environment_artifacts(
         )
     except RevisionAdminError as error:
         raise _http_error(error) from None
-    return VerifyArtifactsResponse(data=service.summary(revision))
+    return VerifyArtifactsResponse(data=service.verified_summary(revision))
 
 
 @admin_router.post("/{revision_id}/revoke", response_model=RevokeRevisionResponse)

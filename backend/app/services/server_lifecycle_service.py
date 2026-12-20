@@ -13,6 +13,7 @@ from app.container.driver import ContainerDriverError
 from app.core.permissions import Permission
 from app.core.security import has_permission
 from app.core.time_utils import utc_now
+from app.models.environment_template import EnvironmentTemplate
 from app.models.server import Server
 from app.models.server_launch_operation import ServerLaunchOperation
 from app.models.server_launch_record import ServerLaunchRecord
@@ -282,6 +283,11 @@ class ServerLifecycleService(ServerLaunchService):
         if action not in ("start", "restart", "update"):
             raise ValueError("Invalid lifecycle action")
         await self._clear_read_transaction()
+        owner_uuid = None
+        revision_id = None
+        inactive_template_id = None
+        inactive_plan_id = None
+        resolved_revision = False
         async with self.db.begin():
             await acquire_admission_lock(self.db)
             server = await self._server(server_id, owner_id, lock=True)
@@ -304,43 +310,92 @@ class ServerLifecycleService(ServerLaunchService):
                     raise LaunchError("permission_revoked", 403)
             owner_uuid = owner.id
             previous = await self._mounts(server, owner.username)
-            if request is None and (not server.plan_id or not server.environment_id):
-                # A legacy container may be resumed, but no approved configuration
-                # can be invented for recreating it.
-                if not server.container_id or action != "start":
-                    raise LaunchError("revision_unavailable")
-                legacy = True
-                revision_id = None
+            legacy_configuration = request is None and (
+                not server.plan_id or not server.environment_id
+            )
+            target_environment_id = (
+                request.environment_id if request is not None else server.environment_id
+            )
+            if not legacy_configuration and target_environment_id is not None:
+                target_template = await self.db.get(
+                    EnvironmentTemplate, target_environment_id, populate_existing=True
+                )
+                if target_template is None or not target_template.is_active:
+                    inactive_template_id = target_environment_id
+                    inactive_plan_id = request.plan_id if request is not None else server.plan_id
+                    latest = await self.db.scalar(
+                        select(ServerLaunchRecord)
+                        .where(
+                            ServerLaunchRecord.server_id == server_id,
+                        )
+                        .order_by(ServerLaunchRecord.generation.desc())
+                        .limit(1)
+                    )
+                    revision_id = (
+                        latest.revision_id
+                        if latest and target_environment_id == server.environment_id
+                        else None
+                    )
+            if inactive_template_id is None:
+                if request is None and (not server.plan_id or not server.environment_id):
+                    # A legacy container may be resumed, but no approved configuration
+                    # can be invented for recreating it.
+                    if not server.container_id or action != "start":
+                        raise LaunchError("revision_unavailable")
+                    legacy = True
+                    revision_id = None
+                else:
+                    legacy = False
+                    if request is None:
+                        body = {
+                            "name": server.name,
+                            "plan_id": str(server.plan_id),
+                            "environment_id": str(server.environment_id),
+                        }
+                        if previous:
+                            body["volume_mounts"] = [
+                                {k: m[k] for k in ("volume_id", "mount_path", "mode")}
+                                for m in previous
+                            ]
+                        request = normalize_launch_request(body, username=owner.username)
+                    await self._policy(owner_uuid, request)
+                    latest = await self.db.scalar(
+                        select(ServerLaunchRecord)
+                        .where(
+                            ServerLaunchRecord.server_id == server_id,
+                        )
+                        .order_by(ServerLaunchRecord.generation.desc())
+                        .limit(1)
+                    )
+                    revision_id = (
+                        latest.revision_id
+                        if latest and request.environment_id == server.environment_id
+                        else None
+                    )
             else:
                 legacy = False
-                if request is None:
-                    body = {
-                        "name": server.name,
-                        "plan_id": str(server.plan_id),
-                        "environment_id": str(server.environment_id),
-                    }
-                    if previous:
-                        body["volume_mounts"] = [
-                            {k: m[k] for k in ("volume_id", "mount_path", "mode")} for m in previous
-                        ]
-                    request = normalize_launch_request(body, username=owner.username)
-                await self._policy(owner_uuid, request)
-                latest = await self.db.scalar(
-                    select(ServerLaunchRecord)
-                    .where(
-                        ServerLaunchRecord.server_id == server_id,
-                    )
-                    .order_by(ServerLaunchRecord.generation.desc())
-                    .limit(1)
-                )
-                revision_id = (
-                    latest.revision_id
-                    if latest and request.environment_id == server.environment_id
-                    else None
-                )
+        if inactive_template_id is not None:
+            recovery = await self._safe_recovery_metadata(
+                owner_uuid,
+                revision_id,
+                template_id=inactive_template_id,
+                plan_id=inactive_plan_id,
+                server_id=server_id,
+            )
+            raise LaunchError("revision_unavailable", 409, recovery=recovery)
         # Resolving an approved selection may pull; never do that inside admission.
         if not legacy and revision_id is None:
             revision_id = await self.resolve_revision(owner_uuid, request)
+            resolved_revision = True
+        if not legacy and not resolved_revision:
+            # A pinned revision keeps its approved identity. Missing local artifacts
+            # fail closed before admission mutates the server or launch history.
+            await self.verify_pinned_revision(
+                owner_uuid,
+                revision_id,
+                plan_id=request.plan_id,
+                server_id=server_id,
+            )
         await self._clear_read_transaction()
         async with self.db.begin():
             await acquire_admission_lock(self.db)

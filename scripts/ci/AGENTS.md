@@ -116,7 +116,12 @@ remain owned by `.github/workflows/` and their respective domains.
   and moves Traefik to high host ports; it refuses the production `nukelab` /
   `nukelab-dev` projects. It resolves one Compose command (honoring a pre-set
   `COMPOSE`) for harness and `nukelabctl` subprocesses and records its
-  executable/version. Strict mode is the default: after `prepare` seeds and
+  executable/version. It also creates a digest-pinned site overlay fixture
+  (previous digests on the previous stack, candidate digests for target) and a
+  pre-edited `.env` target-pin case; strict forward proves `upgrade --prepare`
+  captures running previous identity, `--dry-run` names an offending overlay,
+  forward/rollback restore previous pins/overlays, rollback refuses mismatch,
+  and the upgrade record contains no secret values. Strict mode is the default: after `prepare` seeds and
   verifies the previous stack, `forward` drives the shipped
   `./nukelabctl upgrade --foreground` controller with
   `NUKELAB_UPGRADE_RECORD_DIR=<workdir>/upgrade-record`, the candidate
