@@ -10,6 +10,7 @@ FROM $BASE_IMAGE
 # Install IDE-specific system dependencies.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
+        bubblewrap \
         ffmpeg \
         libx11-dev \
         libxkbfile-dev \
