@@ -14,6 +14,18 @@ section.
 
 ## [Unreleased]
 
+### Changed
+
+- The workspace environment image now includes `bubblewrap` for NukeCAD
+  sandboxed script authoring (the runtime container must also allow
+  unprivileged user namespaces).
+
+### Fixed
+
+- Server creation now accepts existing OAuth usernames containing email
+  characters (`@`, `.`, `+`) or Unicode letters instead of failing with
+  `400 invalid_username`; unsafe path/label characters remain rejected.
+
 ## [2.6.0] - 2026-12-21
 
 ### Added

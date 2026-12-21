@@ -30,6 +30,19 @@ from app.services.quota_service import QuotaService
 from app.services.volume_access_service import VolumeAccessService
 from app.services.volume_service import VolumeService
 
+# OAuth-provisioned accounts can have email-shaped or Unicode usernames
+# (for example ``name@example.com``). Keep the username a single path- and
+# Traefik-label-safe component while allowing those existing identities.
+_USERNAME_RE = re.compile(r"\w[\w.@+-]*", re.UNICODE)
+
+
+def _valid_username(username: str) -> bool:
+    return (
+        bool(username)
+        and len(username.encode("utf-8")) <= 255
+        and _USERNAME_RE.fullmatch(username) is not None
+    )
+
 
 class LaunchValidationError(ValueError):
     def __init__(self, code: str, status_code: int = 400):
@@ -57,7 +70,7 @@ def normalize_launch_request(
     the existing API. An empty multi-mount list uses the legacy/default behavior.
     The configured runtime home alias is resolved before checking path collisions.
     """
-    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", username):
+    if not _valid_username(username):
         raise LaunchValidationError("invalid_username")
     source = request.model_dump(mode="json") if isinstance(request, BaseModel) else dict(request)
     parsed = _LaunchInput.model_validate(source)

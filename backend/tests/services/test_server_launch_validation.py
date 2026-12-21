@@ -121,6 +121,40 @@ def test_username_cannot_inject_default_mount():
         normalize_launch_request(input_request(), username="../other")
 
 
+@pytest.mark.parametrize(
+    "username",
+    [
+        "rahman.sh004@gmail.com",
+        "user+tag@example.org",
+        "zıbım",
+    ],
+)
+def test_existing_oauth_username_shapes_allowed(username):
+    result = normalize_launch_request(input_request(), username=username)
+    assert result.volume_mounts[0].mount_path == f"/home/{username}"
+
+
+@pytest.mark.parametrize(
+    "username",
+    [
+        "",
+        ".",
+        "..",
+        "../other",
+        "a/b",
+        "a\\b",
+        "a b",
+        "a`b",
+        "a:b",
+        "a\x00b",
+        "x" * 256,
+    ],
+)
+def test_unsafe_username_rejected(username):
+    with pytest.raises(LaunchValidationError, match="invalid_username"):
+        normalize_launch_request(input_request(), username=username)
+
+
 def test_normalized_primary_must_be_first_only():
     source = normalize_launch_request(input_request(), username="researcher").model_dump()
     source["volume_mounts"][0]["is_primary"] = False
