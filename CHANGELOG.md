@@ -14,6 +14,8 @@ section.
 
 ## [Unreleased]
 
+## [2.6.1] - 2026-12-21
+
 ### Changed
 
 - The workspace environment image now includes `bubblewrap` for NukeCAD
