@@ -14,11 +14,19 @@ on:
       previous_version:
         description: 'Previously released version to install first'
         type: string
-        default: '2.4.1'
+        default: '2.5.1'
       candidate_version:
         description: 'Candidate version baked into the locally built images'
         type: string
-        default: '2.5.0'
+        default: '2.6.0'
+      previous_head:
+        description: 'Previous release Alembic head'
+        type: string
+        default: 'c21f9e8a7b42'
+      expected_head:
+        description: 'Candidate Alembic head'
+        type: string
+        default: 'c21f9e8a7b42'
       inject:
         description: 'Comma-separated failure injections (optional)'
         type: string
@@ -43,6 +51,8 @@ jobs:
       REHEARSAL_PROJECT: nukelab-rehearsal-ci
       REHEARSAL_PREVIOUS_VERSION: ${{ inputs.previous_version }}
       REHEARSAL_CANDIDATE_VERSION: ${{ inputs.candidate_version }}
+      REHEARSAL_PREVIOUS_HEAD: ${{ inputs.previous_head }}
+      REHEARSAL_EXPECTED_HEAD: ${{ inputs.expected_head }}
     steps:
       - name: Set rehearsal work directory
         run: printf 'REHEARSAL_WORK_DIR=%s/upgrade-rehearsal\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"

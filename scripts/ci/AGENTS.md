@@ -162,8 +162,10 @@ remain owned by `.github/workflows/` and their respective domains.
   (`REHEARSAL_CHECK_WRITER_FAILURE_FALLBACK_BOOT`). The harness then
   independently re-verifies the fixture write, schema head,
   worker heartbeat and public doctor result. `prepare` seeds at
-  `REHEARSAL_PREVIOUS_HEAD` (default `d42cf30ea917`); the candidate head is
-  `REHEARSAL_EXPECTED_HEAD` (default `23fd1dfbcab5`). When the heads differ,
+  `REHEARSAL_PREVIOUS_HEAD` (default `c21f9e8a7b42`); the candidate head is
+  `REHEARSAL_EXPECTED_HEAD` (default `c21f9e8a7b42`). The workflow dispatch
+  exposes both heads plus previous/candidate versions as inputs for
+  schema-changing releases. When the heads differ,
   `fallback` stops the application services and runs
   `./nukelabctl restore --yes --stamp <checkpoint-revision> <checkpoint>`
   from the controller record before booting the previous images — fixture
