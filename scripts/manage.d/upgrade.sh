@@ -841,10 +841,8 @@ _upgrade_redact_overlay() {
             esac
             if $sensitive && [ -n "$value" ]; then
                 case "$value" in
-                    *'$'*)
-                        ;;
-                    true | false | null | "~" | '""' | "''")
-                        ;;
+                    *'$'*) ;;
+                    true | false | null | "~" | '""' | "''") ;;
                     *)
                         out="${prefix}__REDACTED__"
                         redacted=true

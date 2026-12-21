@@ -11,6 +11,14 @@
 
 set -euo pipefail
 
+# Contract checks must be hermetic even when the workflow exports rehearsal
+# controls for later steps.
+unset COMPOSE CONTAINER_ENGINE
+while IFS= read -r _rehearsal_var; do
+    [ -n "$_rehearsal_var" ] && unset "$_rehearsal_var"
+done < <(compgen -e | grep -E '^REHEARSAL_' || true)
+unset _rehearsal_var
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" > /dev/null 2>&1 && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." > /dev/null 2>&1 && pwd)"
 REHEARSAL="$REPO_ROOT/scripts/ci/upgrade-rehearsal.sh"
@@ -864,15 +872,16 @@ assert_contains "$ROLLBACK_CTL_LOG" "seconds=99" "rollback timeout passed"
 
 SECRET_RECORD="$TMP_ROOT/secret-record"
 SECRET_ENV="$TMP_ROOT/secret.env"
+SECRET_SENTINEL="record-secret-sentinel-""123456"
 mkdir -p "$SECRET_RECORD"
 printf 'PHASE=prepared\n' > "$SECRET_RECORD/state.env"
-printf 'JWT_SECRET=record-secret-sentinel-123456\n' > "$SECRET_ENV"
+printf 'JWT_SECRET=%s\n' "$SECRET_SENTINEL" > "$SECRET_ENV"
 (
     UPGRADE_RECORD_DIR="$SECRET_RECORD"
     ENV_FILE="$SECRET_ENV"
     _assert_upgrade_record_no_secrets
 ) || fail "clean upgrade record failed the secret scan"
-printf 'leaked=record-secret-sentinel-123456\n' > "$SECRET_RECORD/leak.txt"
+printf 'leaked=%s\n' "$SECRET_SENTINEL" > "$SECRET_RECORD/leak.txt"
 if (
     UPGRADE_RECORD_DIR="$SECRET_RECORD"
     ENV_FILE="$SECRET_ENV"

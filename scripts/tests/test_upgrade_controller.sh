@@ -371,8 +371,7 @@ testengine() {
                 *Config.Env*)
                     printf 'APP_VERSION=%s\n' "$RUNNING_BACKEND_APP_VERSION"
                     ;;
-                *RepoDigests*)
-                    ;;
+                *RepoDigests*) ;;
                 *Id* | "")
                     test_image_id_for_ref "$ref"
                     ;;
