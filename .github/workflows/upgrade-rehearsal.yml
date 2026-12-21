@@ -65,6 +65,12 @@ jobs:
       - name: Prepare previous and candidate images
         run: |
           set -euo pipefail
+          # The rehearsal starts infrastructure with --pull never; pre-pull the
+          # base runtime images used by compose.yml and compose.pgbouncer.yml.
+          docker pull docker.io/library/postgres:17-alpine
+          docker pull docker.io/library/redis:7-alpine
+          docker pull docker.io/library/traefik:v3.7.19
+          docker pull docker.io/edoburu/pgbouncer:v1.25.2-p0
           docker pull "ghcr.io/nukehub-dev/nukelab-backend:${REHEARSAL_PREVIOUS_VERSION}"
           docker pull "ghcr.io/nukehub-dev/nukelab-frontend:${REHEARSAL_PREVIOUS_VERSION}"
           docker tag \

@@ -121,7 +121,9 @@ remain owned by `.github/workflows/` and their respective domains.
   pre-edited `.env` target-pin case; strict forward proves `upgrade --prepare`
   captures running previous identity, `--dry-run` names an offending overlay,
   forward/rollback restore previous pins/overlays, rollback refuses mismatch,
-  and the upgrade record contains no secret values. Strict mode is the default: after `prepare` seeds and
+  and the upgrade record contains no secret values. The workflow pre-pulls
+  the base runtime images used with `--pull never` (PostgreSQL, Redis,
+  Traefik, PgBouncer) on fresh runners before running the rehearsal. Strict mode is the default: after `prepare` seeds and
   verifies the previous stack, `forward` drives the shipped
   `./nukelabctl upgrade --foreground` controller with
   `NUKELAB_UPGRADE_RECORD_DIR=<workdir>/upgrade-record`, the candidate
