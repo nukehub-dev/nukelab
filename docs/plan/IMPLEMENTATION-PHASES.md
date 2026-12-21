@@ -2,7 +2,7 @@
 
 This document records the original v2.0 implementation plan and current delivery status. Phases 1–5 and 7–10 are complete. Phase 6 (Kubernetes/production hardening) remains partially deferred.
 
-**Last code review:** December 17, 2026. This review checked the capabilities below against the 2.5.0 candidate (all waves merged on `feat/2.5.0`); it did not rerun benchmarks or a production deployment. See [ROADMAP.md](ROADMAP.md) for the current capability gaps.
+**Last code review:** December 21, 2026. This review checked the capabilities below against the 2.6.0 release (`main` at `c6bc0a3`); it did not rerun benchmarks or a production deployment. See [ROADMAP.md](ROADMAP.md) for the current capability gaps.
 
 ## Phase 1: Foundation & Scaffolding
 
@@ -84,6 +84,7 @@ This document records the original v2.0 implementation plan and current delivery
 - Single-run owner batch jobs: durable journal and idempotent admission, exact runtime release proof, hardened no-network execution with `/work` preparation, bounded monitor/cleanup/recovery, plan-level server/job availability, cross-owner operator controls, zero-cost and gated paid hold settlement, and bounded logs/notifications ([BATCH-JOBS.md](../architecture/BATCH-JOBS.md))
 - Supply-chain gates: strict base-image pinning, weekly digest-drift review, and release-only deterministic CycloneDX SBOM plus build-provenance/SBOM attestations (`scripts/security/`, `.github/workflows/security.yml`, `.github/workflows/release.yml`)
 - A disposable Docker SIGKILL drill covered direct API launch, queue-admitted launch, backup, restore and stop.
+- Upgrade, storage, and environment recovery hardening (2.6.0): digest-overlay capture/restore and effective previous-release capture in the upgrade controller, read-only storage reporting plus protected-resource-aware scoped cleanup/orphan reporting, and missing-artifact recovery UX with admin revision availability.
 
 ### Deferred
 
