@@ -14,6 +14,8 @@ section.
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-21
+
 ### Added
 
 - Digest-pinned upgrade hardening: `./nukelabctl upgrade --prepare` captures
